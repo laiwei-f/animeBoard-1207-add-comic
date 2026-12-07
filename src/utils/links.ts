@@ -413,12 +413,16 @@ export function buildHelperUninstallCmd(): string {
   ].join('\r\n') + '\r\n';
 }
 
-export function downloadTextFile(filename: string, text: string, mime = 'application/octet-stream'): void {
-  const blob = new Blob([text], { type: mime });
+export function downloadBlobFile(filename: string, blob: Blob): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
   a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+export function downloadTextFile(filename: string, text: string, mime = 'application/octet-stream'): void {
+  const blob = new Blob([text], { type: mime });
+  downloadBlobFile(filename, blob);
 }

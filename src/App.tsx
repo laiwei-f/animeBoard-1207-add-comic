@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import JSZip from 'jszip';
 import {
   AlignJustify,
   BookImage,
@@ -55,9 +56,17 @@ import type {
   ViewMode,
   VolKind,
 } from './types';
-import { deleteLocalCover, isDataImageUrl, saveLocalCoverFromDataUrl } from './utils/coverStorage';
+import {
+  deleteLocalCover,
+  getAllLocalCoverIds,
+  isDataImageUrl,
+  loadLocalCoverRecord,
+  saveLocalCoverBlob,
+  saveLocalCoverFromDataUrl,
+} from './utils/coverStorage';
 import { formatDate, getNowFormatted } from './utils/date';
 import {
+  downloadBlobFile,
   downloadTextFile,
   getTauriInvoke,
   LOCAL_OPEN_KEY,
@@ -107,6 +116,7 @@ interface ImportCandidate {
   seriesSources: SeriesSource[];
   calendarEvents: CalendarEvent[];
   pureMangaList: PureMangaItem[];
+  covers?: Array<{ coverId: string; blob: Blob }>;
 }
 
 export default function App() {
@@ -1082,8 +1092,8 @@ export default function App() {
     setShelfOpen(true);
   };
 
-  // Export & Import JSON Backup (always keeps cover image binaries separate from JSON)
-  const handleExport = async () => {
+  // Export & Import Backup (pure JSON + optional full ZIP archive with local cover images)
+  const buildBackupPayload = async () => {
     let exportPureManga = pureMangaList;
     const inlineCovers = pureMangaList.filter((m) => isDataImageUrl(m.coverUrl));
 
@@ -1132,63 +1142,187 @@ export default function App() {
     };
     const jsonText = JSON.stringify(payload, null, 2);
     const sizeKb = Math.max(1, Math.round(new Blob([jsonText]).size / 1024));
+    return { jsonText, sanitizedPureManga, sizeKb };
+  };
+
+  const handleExport = async () => {
+    const { jsonText, sizeKb } = await buildBackupPayload();
     downloadTextFile(`追番养肥看板备份_${formatDate(new Date())}.json`, jsonText);
     showToast(`已导出纯数据 JSON 备份（约 ${sizeKb} KB，封面图已独立保存）`);
   };
 
-  const handleImportFile = (file: File) => {
-    const reader = new FileReader();
-    reader.onload = () => {
+  const handleExportZip = async () => {
+    try {
+      showToast('正在打包完整备份压缩包...');
+      const dateStr = formatDate(new Date());
+      const { jsonText, sanitizedPureManga } = await buildBackupPayload();
+
+      const zip = new JSZip();
+      zip.file(`追番养肥看板备份_${dateStr}.json`, jsonText);
+
+      const idbCoverIds = await getAllLocalCoverIds();
+      const coverIdSet = new Set<string>(idbCoverIds);
+      for (const manga of sanitizedPureManga) {
+        const cid = manga.localCoverId || manga.id;
+        if (cid) coverIdSet.add(cid);
+      }
+
+      const coversFolder = zip.folder('manga_covers');
+      let packedCount = 0;
+      for (const cid of Array.from(coverIdSet)) {
+        const rec = await loadLocalCoverRecord(cid);
+        if (rec && rec.blob.size > 0 && coversFolder) {
+          coversFolder.file(`${cid}.${rec.ext}`, rec.blob);
+          packedCount++;
+        }
+      }
+
+      const zipBlob = await zip.generateAsync({
+        type: 'blob',
+        compression: 'DEFLATE',
+        compressionOptions: { level: 6 },
+      });
+      const sizeText =
+        zipBlob.size >= 1024 * 1024
+          ? `${(zipBlob.size / (1024 * 1024)).toFixed(2)} MB`
+          : `${Math.max(1, Math.round(zipBlob.size / 1024))} KB`;
+
+      downloadBlobFile(`追番养肥看板完整备份_${dateStr}.zip`, zipBlob);
+      showToast(`已导出完整压缩包（含 JSON 数据与 ${packedCount} 张封面图，约 ${sizeText}）`);
+    } catch {
+      showToast('完整备份压缩包打包失败，请稍后重试');
+    }
+  };
+
+  const parseBackupJsonObject = (rawText: string) => {
+    const parsed = JSON.parse(rawText || '{}');
+    const nextAnime: AnimeItem[] = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed.animeList)
+      ? parsed.animeList
+      : [];
+    const nextSources: SeriesSource[] = Array.isArray(parsed.seriesSources) ? parsed.seriesSources : [];
+    const nextEvents: CalendarEvent[] = Array.isArray(parsed.calendarEvents) ? parsed.calendarEvents : [];
+    const nextPureManga: PureMangaItem[] = Array.isArray(parsed.pureMangaList) ? parsed.pureMangaList : [];
+    return { nextAnime, nextSources, nextEvents, nextPureManga };
+  };
+
+  const handleImportFile = async (file: File) => {
+    const isZipFile = /\.zip$/i.test(file.name) || file.type.includes('zip');
+    if (isZipFile) {
       try {
-        const parsed = JSON.parse(String(reader.result || '{}'));
-        const nextAnime: AnimeItem[] = Array.isArray(parsed)
-          ? parsed
-          : Array.isArray(parsed.animeList)
-          ? parsed.animeList
-          : [];
-        const nextSources: SeriesSource[] = Array.isArray(parsed.seriesSources) ? parsed.seriesSources : [];
-        const nextEvents: CalendarEvent[] = Array.isArray(parsed.calendarEvents) ? parsed.calendarEvents : [];
-        const nextPureManga: PureMangaItem[] = Array.isArray(parsed.pureMangaList) ? parsed.pureMangaList : [];
-        if (nextAnime.length === 0 && nextSources.length === 0 && nextEvents.length === 0 && nextPureManga.length === 0) {
-          showToast('备份文件中未检测到有效数据');
+        const zip = await JSZip.loadAsync(file);
+        const entries = Object.values(zip.files).filter(
+          (entry) => !entry.dir && !entry.name.startsWith('__MACOSX/')
+        );
+
+        const jsonEntries = entries.filter((entry) => /\.json$/i.test(entry.name));
+        jsonEntries.sort((a, b) => a.name.split('/').length - b.name.split('/').length);
+        const primaryJson = jsonEntries[0];
+        if (!primaryJson) {
+          showToast('压缩包中未找到 JSON 备份文件');
           return;
         }
+
+        const rawJson = await primaryJson.async('text');
+        const { nextAnime, nextSources, nextEvents, nextPureManga } = parseBackupJsonObject(rawJson);
+
+        const mimeByExt: Record<string, string> = {
+          webp: 'image/webp',
+          png: 'image/png',
+          jpg: 'image/jpeg',
+          jpeg: 'image/jpeg',
+          gif: 'image/gif',
+          avif: 'image/avif',
+        };
+        const covers: Array<{ coverId: string; blob: Blob }> = [];
+
+        for (const entry of entries) {
+          const match = entry.name.match(/(?:^|\/)manga_covers\/([^/]+)\.(webp|png|jpe?g|gif|avif)$/i);
+          if (!match) continue;
+          const coverId = match[1];
+          const ext = match[2].toLowerCase();
+          const rawBlob = await entry.async('blob');
+          if (rawBlob.size === 0) continue;
+          const mime = mimeByExt[ext] || 'image/webp';
+          covers.push({
+            coverId,
+            blob: new Blob([rawBlob], { type: mime }),
+          });
+        }
+
+        if (
+          nextAnime.length === 0 &&
+          nextSources.length === 0 &&
+          nextEvents.length === 0 &&
+          nextPureManga.length === 0 &&
+          covers.length === 0
+        ) {
+          showToast('压缩包中未检测到有效备份数据');
+          return;
+        }
+
         setImportCandidate({
           animeList: nextAnime,
           seriesSources: nextSources,
           calendarEvents: nextEvents,
           pureMangaList: nextPureManga,
+          covers,
         });
       } catch {
-        showToast('备份文件解析失败，请确认是否为有效的 JSON 文件');
+        showToast('压缩包解析失败，请确认是否为有效的备份 .zip 文件');
       }
-    };
-    reader.readAsText(file);
+      return;
+    }
+
+    try {
+      const rawText = await file.text();
+      const { nextAnime, nextSources, nextEvents, nextPureManga } = parseBackupJsonObject(rawText);
+      if (
+        nextAnime.length === 0 &&
+        nextSources.length === 0 &&
+        nextEvents.length === 0 &&
+        nextPureManga.length === 0
+      ) {
+        showToast('备份文件中未检测到有效数据');
+        return;
+      }
+      setImportCandidate({
+        animeList: nextAnime,
+        seriesSources: nextSources,
+        calendarEvents: nextEvents,
+        pureMangaList: nextPureManga,
+      });
+    } catch {
+      showToast('备份文件解析失败，请确认是否为有效的 JSON 或 ZIP 文件');
+    }
   };
 
-  const applyImport = (mode: 'merge' | 'overwrite') => {
+  const applyImport = async (mode: 'merge' | 'overwrite') => {
     if (!importCandidate) return;
+    const candidate = importCandidate;
+    setImportCandidate(null);
+
     if (mode === 'overwrite') {
       commitStore(
-        importCandidate.animeList,
-        importCandidate.seriesSources,
-        importCandidate.calendarEvents,
+        candidate.animeList,
+        candidate.seriesSources,
+        candidate.calendarEvents,
         true,
-        importCandidate.pureMangaList
+        candidate.pureMangaList
       );
-      setSelectedId(importCandidate.animeList[0]?.id || '');
-      showToast(`已覆盖导入 ${importCandidate.animeList.length} 部番剧、${importCandidate.pureMangaList.length} 部纯漫画`);
+      setSelectedId(candidate.animeList[0]?.id || '');
     } else {
       const aMap = new Map(animeList.map((a) => [a.id, a]));
-      importCandidate.animeList.forEach((a) => aMap.set(a.id, a));
+      candidate.animeList.forEach((a) => aMap.set(a.id, a));
       const sMap = new Map(seriesSources.map((s) => [s.id, s]));
-      importCandidate.seriesSources.forEach((s) =>
+      candidate.seriesSources.forEach((s) =>
         sMap.set(s.id, { ...s, volumes: normalizeVolumes(s.volumes) })
       );
       const eMap = new Map(calendarEvents.map((e) => [e.id, e]));
-      importCandidate.calendarEvents.forEach((e) => eMap.set(e.id, e));
+      candidate.calendarEvents.forEach((e) => eMap.set(e.id, e));
       const mMap = new Map(pureMangaList.map((m) => [m.id, m]));
-      importCandidate.pureMangaList.forEach((m) => mMap.set(m.id, m));
+      candidate.pureMangaList.forEach((m) => mMap.set(m.id, m));
       commitStore(
         Array.from(aMap.values()),
         Array.from(sMap.values()),
@@ -1196,9 +1330,32 @@ export default function App() {
         true,
         Array.from(mMap.values())
       );
-      showToast(`已合并导入（当前共 ${aMap.size} 部番剧、${mMap.size} 部纯漫画）`);
     }
-    setImportCandidate(null);
+
+    let restoredCovers = 0;
+    const coversToRestore = candidate.covers || [];
+    if (coversToRestore.length > 0) {
+      const batchSize = 6;
+      for (let i = 0; i < coversToRestore.length; i += batchSize) {
+        const batch = coversToRestore.slice(i, i + batchSize);
+        const results = await Promise.all(
+          batch.map((c) => saveLocalCoverBlob(c.coverId, c.blob))
+        );
+        restoredCovers += results.filter(Boolean).length;
+      }
+      window.dispatchEvent(new Event('anime-tracker-covers-updated'));
+    }
+
+    const coverSuffix = restoredCovers > 0 ? `，已恢复 ${restoredCovers} 张本地封面` : '';
+    if (mode === 'overwrite') {
+      showToast(
+        `已覆盖导入 ${candidate.animeList.length} 部番剧、${candidate.pureMangaList.length} 部纯漫画${coverSuffix}`
+      );
+    } else {
+      showToast(
+        `已合并导入 ${candidate.animeList.length} 部番剧、${candidate.pureMangaList.length} 部纯漫画${coverSuffix}`
+      );
+    }
   };
 
   const handleAddPureManga = useCallback(
@@ -1302,7 +1459,8 @@ export default function App() {
             }
             onOpenLocalSettings={() => setLocalSettingsOpen(true)}
             onExport={() => void handleExport()}
-            onImportFile={handleImportFile}
+            onExportZip={() => void handleExportZip()}
+            onImportFile={(file) => void handleImportFile(file)}
             onUndo={handleUndo}
             canUndo={undoStack.length > 0}
             onResetDemo={() => setPendingResetDemo(true)}
@@ -1383,7 +1541,8 @@ export default function App() {
                 setLocalSettingsOpen(true);
               }}
               onExport={() => void handleExport()}
-              onImportFile={handleImportFile}
+              onExportZip={() => void handleExportZip()}
+              onImportFile={(file) => void handleImportFile(file)}
               onUndo={handleUndo}
               canUndo={undoStack.length > 0}
               onResetDemo={() => setPendingResetDemo(true)}
@@ -2447,7 +2606,7 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-5 py-3.5 border-b border-zinc-200 font-semibold text-sm text-zinc-900">
-              导入 JSON 备份数据
+              导入备份数据
             </div>
             <div className="p-5 text-xs text-zinc-600 space-y-2">
               <p>已读取备份文件，包含：</p>
@@ -2456,6 +2615,11 @@ export default function App() {
                 <div>· 系列原作条目：{importCandidate.seriesSources.length} 部</div>
                 <div>· 纯漫画板块条目：{importCandidate.pureMangaList.length} 部</div>
                 <div>· 日历日程事件：{importCandidate.calendarEvents.length} 条</div>
+                {importCandidate.covers && importCandidate.covers.length > 0 && (
+                  <div className="text-emerald-700 font-medium">
+                    · 本地封面图库：{importCandidate.covers.length} 张
+                  </div>
+                )}
               </div>
               <p className="text-zinc-500">请选择导入方式：</p>
             </div>
@@ -2469,14 +2633,14 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={() => applyImport('merge')}
+                onClick={() => void applyImport('merge')}
                 className="px-3.5 py-1.5 text-xs font-medium bg-white border border-zinc-900 text-zinc-900 rounded-lg hover:bg-zinc-100"
               >
                 合并保留现有
               </button>
               <button
                 type="button"
-                onClick={() => applyImport('overwrite')}
+                onClick={() => void applyImport('overwrite')}
                 className="px-3.5 py-1.5 text-xs font-medium bg-zinc-900 text-white rounded-lg hover:bg-zinc-800"
               >
                 全部覆盖导入

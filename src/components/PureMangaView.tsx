@@ -30,6 +30,7 @@ import {
   cacheRemoteCoverLocally,
   deleteLocalCover,
   getAllLocalCoverIds,
+  getCachedLocalCoverUrl,
   invalidateLocalCoverCache,
   loadLocalCoverUrl,
   migrateExistingCoversToWebp,
@@ -118,7 +119,7 @@ function getDataImageKb(src?: string): number {
   return Math.max(1, Math.round(s.length / 1024));
 }
 
-function compressImageFileToDataUrl(file: File, maxDim = 1280, quality = 0.84): Promise<string> {
+function compressImageFileToDataUrl(file: File, maxDim = 640, quality = 0.64): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('read failed'));
@@ -142,29 +143,36 @@ function compressImageFileToDataUrl(file: File, maxDim = 1280, quality = 0.84): 
             resolve(rawUrl);
             return;
           }
-          const scale = Math.min(1, maxDim / Math.max(w, h));
-          const targetW = Math.max(1, Math.round(w * scale));
-          const targetH = Math.max(1, Math.round(h * scale));
-          const canvas = document.createElement('canvas');
-          canvas.width = targetW;
-          canvas.height = targetH;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
+          const renderScaled = (limitDim: number, q: number): string => {
+            const scale = Math.min(1, limitDim / Math.max(w, h));
+            const targetW = Math.max(1, Math.round(w * scale));
+            const targetH = Math.max(1, Math.round(h * scale));
+            const canvas = document.createElement('canvas');
+            canvas.width = targetW;
+            canvas.height = targetH;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return '';
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'medium';
+            ctx.drawImage(img, 0, 0, targetW, targetH);
+            const webp = canvas.toDataURL('image/webp', q);
+            if (webp.startsWith('data:image/webp')) return webp;
+            return canvas.toDataURL('image/jpeg', q);
+          };
+
+          let out = renderScaled(maxDim, quality);
+          if (!out) {
             resolve(rawUrl);
             return;
           }
-          ctx.drawImage(img, 0, 0, targetW, targetH);
-          const webp = canvas.toDataURL('image/webp', quality);
-          if (webp.startsWith('data:image/webp')) {
-            if (file.type === 'image/webp' && webp.length >= rawUrl.length) {
-              resolve(rawUrl);
-            } else {
-              resolve(webp);
+          // Adaptive pass for unusually large/detailed images (~42KB binary ≈ 57KB base64)
+          if (out.length > 58 * 1024) {
+            const pass2 = renderScaled(Math.min(maxDim, 520), Math.min(quality, 0.52));
+            if (pass2 && pass2.length < out.length) {
+              out = pass2;
             }
-            return;
           }
-          const jpeg = canvas.toDataURL('image/jpeg', quality);
-          resolve(jpeg.length < rawUrl.length ? jpeg : rawUrl);
+          resolve(out.length < rawUrl.length || file.type !== 'image/webp' ? out : rawUrl);
         } catch {
           resolve(rawUrl);
         }
@@ -242,9 +250,12 @@ const CoverImage: React.FC<CoverImageProps> = ({
   fit = 'contain',
   onAspectRatio,
 }) => {
-  const [localSrc, setLocalSrc] = useState<string>('');
-  const [localChecked, setLocalChecked] = useState<boolean>(!localCoverId);
-  const [stage, setStage] = useState<'local' | 'direct' | 'proxy' | 'failed'>('direct');
+  const initialCached = localCoverId ? getCachedLocalCoverUrl(localCoverId) : '';
+  const [localSrc, setLocalSrc] = useState<string>(initialCached);
+  const [localChecked, setLocalChecked] = useState<boolean>(!localCoverId || Boolean(initialCached));
+  const [stage, setStage] = useState<'local' | 'direct' | 'proxy' | 'failed'>(
+    initialCached ? 'local' : 'direct'
+  );
 
   useEffect(() => {
     let active = true;
@@ -252,6 +263,14 @@ const CoverImage: React.FC<CoverImageProps> = ({
       setLocalSrc('');
       setLocalChecked(true);
       setStage('direct');
+      return;
+    }
+
+    const memCached = getCachedLocalCoverUrl(localCoverId);
+    if (memCached) {
+      setLocalSrc(memCached);
+      setStage('local');
+      setLocalChecked(true);
       return;
     }
 
@@ -321,6 +340,7 @@ const CoverImage: React.FC<CoverImageProps> = ({
       alt={title || '漫画预览图'}
       referrerPolicy="no-referrer"
       loading="lazy"
+      decoding="async"
       onLoad={(e) => {
         const img = e.currentTarget;
         if (img.naturalWidth > 0 && img.naturalHeight > 0) {
@@ -797,12 +817,35 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
   }, [itemsCoverSignature]);
 
   useEffect(() => {
+    const handleCoversUpdated = () => {
+      void refreshCachedCoverIds();
+      setCoverVersions((prev) => {
+        const next: Record<string, number> = { ...prev };
+        for (const it of items) {
+          const cid = it.localCoverId || it.id;
+          next[cid] = (next[cid] || 0) + 1;
+        }
+        return next;
+      });
+    };
+    window.addEventListener('anime-tracker-covers-updated', handleCoversUpdated);
+    return () => window.removeEventListener('anime-tracker-covers-updated', handleCoversUpdated);
+  }, [items]);
+
+  useEffect(() => {
     const ids = items.map((it) => it.localCoverId || it.id).filter(Boolean);
     if (ids.length === 0) return;
     let cancelled = false;
-    void migrateExistingCoversToWebp(ids).then((count) => {
-      if (!cancelled && count > 0) {
+    void migrateExistingCoversToWebp(ids).then((updatedIds) => {
+      if (!cancelled && updatedIds.length > 0) {
         void refreshCachedCoverIds();
+        setCoverVersions((prev) => {
+          const next = { ...prev };
+          for (const cid of updatedIds) {
+            next[cid] = (next[cid] || 0) + 1;
+          }
+          return next;
+        });
       }
     });
     return () => {

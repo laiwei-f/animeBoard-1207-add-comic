@@ -8,15 +8,18 @@ interface StoredCoverRecord {
   blob: Blob;
   mime: string;
   updatedAt: number;
+  optimizedV?: number;
 }
 
 const objectUrlCache = new Map<string, string>();
 const inFlightLoads = new Map<string, Promise<string | null>>();
 const upgradedToWebpIds = new Set<string>();
 
-const MAX_WEBP_COVER_DIM = 1280;
-const WEBP_COVER_QUALITY = 0.84;
-const MAX_PASSTHROUGH_WEBP_BYTES = 450 * 1024;
+const COVER_OPT_VERSION = 2;
+const MAX_WEBP_COVER_DIM = 640;
+const WEBP_COVER_QUALITY = 0.64;
+const TARGET_COMPACT_WEBP_BYTES = 42 * 1024;
+const MAX_PASSTHROUGH_WEBP_BYTES = 40 * 1024;
 
 let coversIdbPromise: Promise<IDBDatabase | null> | null = null;
 
@@ -178,6 +181,99 @@ export function dataUrlToBlob(dataUrl: string): Blob | null {
   }
 }
 
+async function encodeSourceToWebp(
+  source: CanvasImageSource,
+  srcW: number,
+  srcH: number,
+  maxDim: number,
+  quality: number
+): Promise<Blob | null> {
+  if (!srcW || !srcH || typeof document === 'undefined') return null;
+  const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+  const targetW = Math.max(1, Math.round(srcW * scale));
+  const targetH = Math.max(1, Math.round(srcH * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'medium';
+  ctx.drawImage(source, 0, 0, targetW, targetH);
+  return new Promise((resolve) => {
+    canvas.toBlob(
+      (out) => {
+        if (out && out.size > 0 && out.type === 'image/webp') {
+          resolve(out);
+        } else {
+          resolve(null);
+        }
+      },
+      'image/webp',
+      quality
+    );
+  });
+}
+
+async function decodeImageForWebp(
+  blob: Blob
+): Promise<{ source: CanvasImageSource; width: number; height: number; cleanup: () => void } | null> {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(blob);
+      if (bitmap.width > 0 && bitmap.height > 0) {
+        return {
+          source: bitmap,
+          width: bitmap.width,
+          height: bitmap.height,
+          cleanup: () => {
+            try {
+              bitmap.close();
+            } catch {
+              // ignore
+            }
+          },
+        };
+      }
+      bitmap.close();
+    } catch {
+      // fallback to HTMLImageElement
+    }
+  }
+
+  if (typeof document === 'undefined') return null;
+  return new Promise((resolve) => {
+    let tempUrl = '';
+    try {
+      tempUrl = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h) {
+          URL.revokeObjectURL(tempUrl);
+          resolve(null);
+          return;
+        }
+        resolve({
+          source: img,
+          width: w,
+          height: h,
+          cleanup: () => URL.revokeObjectURL(tempUrl),
+        });
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(tempUrl);
+        resolve(null);
+      };
+      img.src = tempUrl;
+    } catch {
+      if (tempUrl) URL.revokeObjectURL(tempUrl);
+      resolve(null);
+    }
+  });
+}
+
 export async function convertBlobToWebp(
   blob: Blob,
   maxDim = MAX_WEBP_COVER_DIM,
@@ -189,71 +285,55 @@ export async function convertBlobToWebp(
   if (mime === 'image/webp' && blob.size <= MAX_PASSTHROUGH_WEBP_BYTES) return blob;
   if (typeof document === 'undefined') return blob;
 
-  return new Promise((resolve) => {
-    let tempUrl = '';
-    try {
-      tempUrl = URL.createObjectURL(blob);
-      const img = new Image();
-      img.onload = () => {
-        try {
-          const w = img.naturalWidth || img.width;
-          const h = img.naturalHeight || img.height;
-          if (!w || !h) {
-            URL.revokeObjectURL(tempUrl);
-            resolve(blob);
-            return;
-          }
-          const scale = Math.min(1, maxDim / Math.max(w, h));
-          const targetW = Math.max(1, Math.round(w * scale));
-          const targetH = Math.max(1, Math.round(h * scale));
-          const canvas = document.createElement('canvas');
-          canvas.width = targetW;
-          canvas.height = targetH;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
-            URL.revokeObjectURL(tempUrl);
-            resolve(blob);
-            return;
-          }
-          ctx.drawImage(img, 0, 0, targetW, targetH);
-          canvas.toBlob(
-            (out) => {
-              URL.revokeObjectURL(tempUrl);
-              if (out && out.size > 0 && out.type === 'image/webp') {
-                if (mime === 'image/webp' && out.size >= blob.size) {
-                  resolve(blob);
-                } else {
-                  resolve(out);
-                }
-              } else {
-                resolve(blob);
-              }
-            },
-            'image/webp',
-            quality
-          );
-        } catch {
-          URL.revokeObjectURL(tempUrl);
-          resolve(blob);
-        }
-      };
-      img.onerror = () => {
-        URL.revokeObjectURL(tempUrl);
-        resolve(blob);
-      };
-      img.src = tempUrl;
-    } catch {
-      if (tempUrl) URL.revokeObjectURL(tempUrl);
-      resolve(blob);
+  const decoded = await decodeImageForWebp(blob);
+  if (!decoded) return blob;
+
+  try {
+    let best = await encodeSourceToWebp(
+      decoded.source,
+      decoded.width,
+      decoded.height,
+      maxDim,
+      quality
+    );
+    if (!best) return blob;
+
+    // One adaptive compact pass only for unusually large/detailed covers
+    if (best.size > TARGET_COMPACT_WEBP_BYTES) {
+      const tighterDim = Math.min(maxDim, 520);
+      const tighterQuality = Math.min(quality, 0.52);
+      const pass2 = await encodeSourceToWebp(
+        decoded.source,
+        decoded.width,
+        decoded.height,
+        tighterDim,
+        tighterQuality
+      );
+      if (pass2 && pass2.size < best.size) {
+        best = pass2;
+      }
     }
-  });
+
+    if (mime === 'image/webp' && best.size >= blob.size) {
+      return blob;
+    }
+    return best;
+  } finally {
+    decoded.cleanup();
+  }
 }
 
-function shouldConvertBlobToWebp(blob: Blob): boolean {
+function shouldConvertBlobToWebp(blob: Blob, optimizedV?: number): boolean {
+  if (optimizedV === COVER_OPT_VERSION) return false;
   const mime = (blob.type || '').toLowerCase();
   if (mime === 'image/gif') return false;
   if (mime === 'image/webp') return blob.size > MAX_PASSTHROUGH_WEBP_BYTES;
   return true;
+}
+
+export function getCachedLocalCoverUrl(coverId: string): string {
+  if (!coverId) return '';
+  return objectUrlCache.get(coverId) || '';
 }
 
 export function invalidateLocalCoverCache(coverId: string): void {
@@ -275,11 +355,21 @@ export function setMemoryCoverBlob(coverId: string, blob: Blob): string {
   return url;
 }
 
-async function persistCoverBlobInternal(coverId: string, blob: Blob): Promise<boolean> {
+async function persistCoverBlobInternal(
+  coverId: string,
+  blob: Blob,
+  optimizedV = COVER_OPT_VERSION
+): Promise<boolean> {
   const mime = blob.type || 'image/webp';
-  const okIdb = await idbPutCover({ id: coverId, blob, mime, updatedAt: Date.now() });
+  const okIdb = await idbPutCover({
+    id: coverId,
+    blob,
+    mime,
+    updatedAt: Date.now(),
+    optimizedV,
+  });
   setMemoryCoverBlob(coverId, blob);
-  if (mime === 'image/webp' && blob.size <= MAX_PASSTHROUGH_WEBP_BYTES) {
+  if (optimizedV === COVER_OPT_VERSION) {
     upgradedToWebpIds.add(coverId);
   }
 
@@ -401,18 +491,38 @@ export async function cacheRemoteCoverLocally(
   }
 }
 
-async function ensureBlobIsWebpStored(coverId: string, blob: Blob): Promise<Blob> {
-  if (!shouldConvertBlobToWebp(blob) || upgradedToWebpIds.has(coverId)) {
+async function ensureBlobIsWebpStored(
+  coverId: string,
+  blob: Blob,
+  optimizedV?: number
+): Promise<{ blob: Blob; updated: boolean }> {
+  if (!shouldConvertBlobToWebp(blob, optimizedV) || upgradedToWebpIds.has(coverId)) {
     upgradedToWebpIds.add(coverId);
-    return blob;
+    if (optimizedV !== COVER_OPT_VERSION && (blob.type === 'image/webp' || blob.type === 'image/gif')) {
+      await idbPutCover({
+        id: coverId,
+        blob,
+        mime: blob.type || 'image/webp',
+        updatedAt: Date.now(),
+        optimizedV: COVER_OPT_VERSION,
+      });
+    }
+    return { blob, updated: false };
   }
   upgradedToWebpIds.add(coverId);
   const converted = await convertBlobToWebp(blob);
-  if (converted !== blob && converted.type === 'image/webp') {
-    await persistCoverBlobInternal(coverId, converted);
-    return converted;
+  if (converted !== blob && converted.type === 'image/webp' && converted.size < blob.size) {
+    await persistCoverBlobInternal(coverId, converted, COVER_OPT_VERSION);
+    return { blob: converted, updated: true };
   }
-  return blob;
+  await idbPutCover({
+    id: coverId,
+    blob,
+    mime: blob.type || 'image/webp',
+    updatedAt: Date.now(),
+    optimizedV: COVER_OPT_VERSION,
+  });
+  return { blob, updated: false };
 }
 
 export async function loadLocalCoverUrl(coverId: string): Promise<string | null> {
@@ -423,11 +533,11 @@ export async function loadLocalCoverUrl(coverId: string): Promise<string | null>
   const pending = inFlightLoads.get(coverId);
   if (pending) return pending;
 
+  // Return existing local image immediately without blocking initial UI paint on re-compression
   const job = (async (): Promise<string | null> => {
     const rec = await idbGetCover(coverId);
     if (rec && rec.blob && rec.blob.size > 0) {
-      const finalBlob = await ensureBlobIsWebpStored(coverId, rec.blob);
-      return setMemoryCoverBlob(coverId, finalBlob);
+      return setMemoryCoverBlob(coverId, rec.blob);
     }
 
     const invoke = getTauriInvoke();
@@ -440,11 +550,12 @@ export async function loadLocalCoverUrl(coverId: string): Promise<string | null>
           const rawBlob = new Blob([new Uint8Array(payload.data)], {
             type: payload.mime || 'image/jpeg',
           });
-          if (shouldConvertBlobToWebp(rawBlob)) {
-            const finalBlob = await ensureBlobIsWebpStored(coverId, rawBlob);
-            return setMemoryCoverBlob(coverId, finalBlob);
-          }
-          await idbPutCover({ id: coverId, blob: rawBlob, mime: rawBlob.type, updatedAt: Date.now() });
+          await idbPutCover({
+            id: coverId,
+            blob: rawBlob,
+            mime: rawBlob.type,
+            updatedAt: Date.now(),
+          });
           return setMemoryCoverBlob(coverId, rawBlob);
         }
       } catch {
@@ -458,11 +569,12 @@ export async function loadLocalCoverUrl(coverId: string): Promise<string | null>
       if (res.ok) {
         const rawBlob = await res.blob();
         if (rawBlob.size > 0 && rawBlob.type.startsWith('image/')) {
-          if (shouldConvertBlobToWebp(rawBlob)) {
-            const finalBlob = await ensureBlobIsWebpStored(coverId, rawBlob);
-            return setMemoryCoverBlob(coverId, finalBlob);
-          }
-          await idbPutCover({ id: coverId, blob: rawBlob, mime: rawBlob.type, updatedAt: Date.now() });
+          await idbPutCover({
+            id: coverId,
+            blob: rawBlob,
+            mime: rawBlob.type,
+            updatedAt: Date.now(),
+          });
           return setMemoryCoverBlob(coverId, rawBlob);
         }
       }
@@ -480,27 +592,58 @@ export async function loadLocalCoverUrl(coverId: string): Promise<string | null>
   }
 }
 
-export async function migrateExistingCoversToWebp(coverIds: string[]): Promise<number> {
-  let convertedCount = 0;
+export async function loadLocalCoverRecord(
+  coverId: string
+): Promise<{ blob: Blob; ext: string } | null> {
+  if (!coverId) return null;
+  await loadLocalCoverUrl(coverId);
+  const rec = await idbGetCover(coverId);
+  if (!rec || !rec.blob || rec.blob.size === 0) return null;
+  const ensured = await ensureBlobIsWebpStored(coverId, rec.blob, rec.optimizedV);
+  const mime = ensured.blob.type || rec.mime || 'image/webp';
+  return {
+    blob: ensured.blob,
+    ext: extFromMime(mime),
+  };
+}
+
+function yieldIdle(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function migrateExistingCoversToWebp(coverIds: string[]): Promise<string[]> {
+  const updatedIds: string[] = [];
+  // Let initial card paint settle first so loading stays instantaneous
+  await yieldIdle(700);
   for (const coverId of coverIds) {
     if (!coverId || upgradedToWebpIds.has(coverId)) continue;
-    const rec = await idbGetCover(coverId);
-    if (rec && rec.blob && rec.blob.size > 0) {
-      if (shouldConvertBlobToWebp(rec.blob)) {
-        const prevType = rec.blob.type;
-        const out = await ensureBlobIsWebpStored(coverId, rec.blob);
-        if (out.type === 'image/webp' && (prevType !== 'image/webp' || out.size < rec.blob.size)) {
-          convertedCount++;
-        }
-      } else {
-        upgradedToWebpIds.add(coverId);
-      }
-      continue;
+    let rec = await idbGetCover(coverId);
+    if (!rec || !rec.blob || rec.blob.size === 0) {
+      await loadLocalCoverUrl(coverId);
+      rec = await idbGetCover(coverId);
     }
-    const url = await loadLocalCoverUrl(coverId);
-    if (url) convertedCount++;
+    if (!rec || !rec.blob || rec.blob.size === 0) continue;
+
+    if (shouldConvertBlobToWebp(rec.blob, rec.optimizedV)) {
+      const res = await ensureBlobIsWebpStored(coverId, rec.blob, rec.optimizedV);
+      if (res.updated) {
+        updatedIds.push(coverId);
+      }
+      await yieldIdle(30);
+    } else {
+      if (rec.optimizedV !== COVER_OPT_VERSION) {
+        await idbPutCover({
+          id: coverId,
+          blob: rec.blob,
+          mime: rec.blob.type || rec.mime || 'image/webp',
+          updatedAt: Date.now(),
+          optimizedV: COVER_OPT_VERSION,
+        });
+      }
+      upgradedToWebpIds.add(coverId);
+    }
   }
-  return convertedCount;
+  return updatedIds;
 }
 
 export async function deleteLocalCover(coverId?: string): Promise<void> {

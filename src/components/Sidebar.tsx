@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  Archive,
   Bell,
   BookImage,
   BookMarked,
@@ -65,6 +66,7 @@ interface SidebarProps {
   onOpenSourceManager: () => void;
   onOpenLocalSettings: () => void;
   onExport: () => void;
+  onExportZip: () => void;
   onImportFile: (file: File) => void;
   onUndo: () => void;
   canUndo: boolean;
@@ -100,6 +102,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenSourceManager,
   onOpenLocalSettings,
   onExport,
+  onExportZip,
   onImportFile,
   onUndo,
   canUndo,
@@ -619,16 +622,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
               type="button"
               onClick={onExport}
               className="flex items-center gap-1.5 px-2 py-1.5 rounded-md text-xs text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 text-left"
+              title="仅导出纯文本 JSON 数据备份（体积小、不含图片）"
             >
               <Download className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
-              <span className="truncate">导出备份</span>
+              <span className="truncate">导出纯JSON</span>
             </button>
-            <label className="flex items-center gap-1.5 px-2 py-1.5 rounded-md text-xs text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 cursor-pointer">
+            <button
+              type="button"
+              onClick={onExportZip}
+              className="flex items-center gap-1.5 px-2 py-1.5 rounded-md text-xs text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 text-left"
+              title="将 JSON 数据与本地封面图片一起打包为 .zip 完整备份"
+            >
+              <Archive className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+              <span className="truncate">完整压缩包</span>
+            </button>
+            <label
+              className="flex items-center gap-1.5 px-2 py-1.5 rounded-md text-xs text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 cursor-pointer"
+              title="支持导入 .json 纯数据或 .zip 完整压缩包备份"
+            >
               <Upload className="w-3.5 h-3.5 shrink-0 text-indigo-600" />
               <span className="truncate">导入备份</span>
               <input
                 type="file"
-                accept=".json"
+                accept=".json,.zip"
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
@@ -649,14 +665,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </button>
             <button
               type="button"
-              onClick={onResetDemo}
-              className="flex items-center gap-1.5 px-2 py-1.5 rounded-md text-xs text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 text-left"
-            >
-              <RotateCcw className="w-3.5 h-3.5 shrink-0 text-orange-500" />
-              <span className="truncate">恢复示例</span>
-            </button>
-            <button
-              type="button"
               onClick={handleOpenStorageDir}
               className="flex items-center gap-1.5 px-2 py-1.5 rounded-md text-xs text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 text-left"
             >
@@ -673,14 +681,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={onOpenWipeModal}
-            className="mt-3 w-full flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-xs text-rose-700/80 hover:text-rose-700 hover:bg-rose-50 transition-colors"
-          >
-            <Trash2 className="w-3.5 h-3.5 text-rose-500" />
-            <span>一键清空所有数据</span>
-          </button>
+          <div className="mt-2.5 grid grid-cols-2 gap-1 px-1">
+            <button
+              type="button"
+              onClick={onResetDemo}
+              className="flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-xs text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900"
+            >
+              <RotateCcw className="w-3.5 h-3.5 shrink-0 text-orange-500" />
+              <span className="truncate">恢复示例</span>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenWipeModal}
+              className="flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-xs text-rose-700/80 hover:text-rose-700 hover:bg-rose-50 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5 shrink-0 text-rose-500" />
+              <span className="truncate">清空全部数据</span>
+            </button>
+          </div>
           </div>
           )}
         </div>
