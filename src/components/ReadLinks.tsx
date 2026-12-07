@@ -8,7 +8,6 @@ import {
   openExternalOrLocalLink,
   openLocalWithAction,
   resolveOpenAction,
-  safeHref,
   toLocalPathForShell,
 } from '../utils/links';
 import { isLikelyVideoLink } from '../utils/player';
@@ -79,7 +78,7 @@ export const ReadLinks: React.FC<ReadLinksProps> = ({
                   onLinkSelect?.();
                   openExternalOrLocalLink(l.url, localOpenMode, openerCfg, onToast);
                 }}
-                title={`${l.url}（${tip}）`}
+                title={tip}
                 className={`inline-flex items-center gap-1 text-xs font-medium text-amber-900 bg-amber-50/80 hover:bg-amber-100 border border-amber-200/80 transition-colors ${
                   compactIconsOnly ? 'p-1 rounded' : 'px-2 py-0.5 rounded-l'
                 }`}
@@ -172,7 +171,6 @@ export const ReadLinks: React.FC<ReadLinksProps> = ({
           );
         }
 
-        const href = safeHref(l.url);
         const urlPreview = formatUrlPreview(l.url);
         const videoLike = isLikelyVideoLink(l.url, fallbackLabel);
         const webLinksAll = links.filter((x) => x.url && !isLocalPath(x.url));
@@ -201,16 +199,13 @@ export const ReadLinks: React.FC<ReadLinksProps> = ({
 
         return (
           <span key={`${l.url}-${i}`} className="inline-flex items-center">
-            <a
-              href={href || '#'}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(e) => {
-                e.preventDefault();
+            <button
+              type="button"
+              onClick={() => {
                 if (videoLike && player) openInPlayer();
                 else openExternal();
               }}
-              title={videoLike && player ? `程序内播放：${l.url}` : l.url}
+              title={videoLike && player ? `程序内播放：${label}` : undefined}
               className={`inline-flex items-center gap-1.5 text-xs font-medium transition-colors ${
                 videoLike && player
                   ? 'text-indigo-900 hover:text-white bg-indigo-50/90 hover:bg-indigo-600 border border-indigo-200/90 hover:border-indigo-600'
@@ -238,7 +233,7 @@ export const ReadLinks: React.FC<ReadLinksProps> = ({
                   )}
                 </>
               )}
-            </a>
+            </button>
             {!compactIconsOnly && player && (
               <button
                 type="button"

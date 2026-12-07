@@ -32,6 +32,7 @@ import {
   getAllLocalCoverIds,
   invalidateLocalCoverCache,
   loadLocalCoverUrl,
+  migrateExistingCoversToWebp,
   saveLocalCoverFromDataUrl,
 } from '../utils/coverStorage';
 import { getTauriInvoke, openExternalOrLocalLink, safeHref } from '../utils/links';
@@ -111,7 +112,7 @@ function getDataImageKb(src?: string): number {
   return Math.max(1, Math.round(s.length / 1024));
 }
 
-function compressImageFileToDataUrl(file: File, maxDim = 960, quality = 0.85): Promise<string> {
+function compressImageFileToDataUrl(file: File, maxDim = 1280, quality = 0.84): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('read failed'));
@@ -148,10 +149,16 @@ function compressImageFileToDataUrl(file: File, maxDim = 960, quality = 0.85): P
           }
           ctx.drawImage(img, 0, 0, targetW, targetH);
           const webp = canvas.toDataURL('image/webp', quality);
-          const candidate = webp.startsWith('data:image/webp')
-            ? webp
-            : canvas.toDataURL('image/jpeg', quality);
-          resolve(candidate.length < rawUrl.length ? candidate : rawUrl);
+          if (webp.startsWith('data:image/webp')) {
+            if (file.type === 'image/webp' && webp.length >= rawUrl.length) {
+              resolve(rawUrl);
+            } else {
+              resolve(webp);
+            }
+            return;
+          }
+          const jpeg = canvas.toDataURL('image/jpeg', quality);
+          resolve(jpeg.length < rawUrl.length ? jpeg : rawUrl);
         } catch {
           resolve(rawUrl);
         }
@@ -433,7 +440,6 @@ const PureMangaCard: React.FC<PureMangaCardProps> = ({
       <div
         onClick={() => onOpenLink(item.url)}
         className="relative flex-1 min-h-[120px] w-full bg-zinc-50 border-b border-zinc-100 overflow-hidden cursor-pointer flex items-center justify-center"
-        title={`点击阅读「${primaryLabel}」`}
       >
         <CoverImage
           localCoverId={item.localCoverId || item.id}
@@ -590,7 +596,6 @@ const PureMangaCard: React.FC<PureMangaCardProps> = ({
                 type="button"
                 onClick={() => onOpenLink(item.url)}
                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-zinc-100 hover:bg-pink-50 text-[10px] font-medium text-zinc-700 hover:text-pink-700 transition-colors max-w-[84px]"
-                title={`打开「${primaryLabel}」`}
               >
                 <ExternalLink className="w-2.5 h-2.5 shrink-0" />
                 <span className="truncate">{primaryLabel}</span>
@@ -602,7 +607,6 @@ const PureMangaCard: React.FC<PureMangaCardProps> = ({
                   type="button"
                   onClick={() => onOpenLink(lk.url)}
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50/80 hover:bg-sky-100 border border-sky-200/70 text-[10px] font-medium text-sky-800 transition-colors max-w-[80px]"
-                  title={`打开「${lk.label}」`}
                 >
                   <ExternalLink className="w-2.5 h-2.5 shrink-0" />
                   <span className="truncate">{lk.label}</span>
@@ -784,6 +788,20 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
 
   useEffect(() => {
     void refreshCachedCoverIds();
+  }, [itemsCoverSignature]);
+
+  useEffect(() => {
+    const ids = items.map((it) => it.localCoverId || it.id).filter(Boolean);
+    if (ids.length === 0) return;
+    let cancelled = false;
+    void migrateExistingCoversToWebp(ids).then((count) => {
+      if (!cancelled && count > 0) {
+        void refreshCachedCoverIds();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [itemsCoverSignature]);
 
   // Background cache any remote http/https coverUrl locally so preview images live offline separately from JSON

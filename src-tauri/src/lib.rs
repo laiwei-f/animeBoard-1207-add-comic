@@ -752,6 +752,7 @@ async fn cmd_cache_remote_manga_cover(
     cover_id: String,
     image_url: String,
     page_url: String,
+    save_raw_to_disk: Option<bool>,
 ) -> Result<MangaCoverPayload, String> {
     let safe_id = sanitize_cover_id(&cover_id)?;
     let img_trimmed = image_url.trim();
@@ -822,14 +823,16 @@ async fn cmd_cache_remote_manga_cover(
         return Err("目标链接返回的不是受支持的图片格式".to_string());
     };
 
-    for cand in ["webp", "jpg", "jpeg", "png", "gif", "avif"] {
-        let p = covers_dir.join(format!("{safe_id}.{cand}"));
-        if p.exists() {
-            let _ = fs::remove_file(&p);
+    if save_raw_to_disk.unwrap_or(true) {
+        for cand in ["webp", "jpg", "jpeg", "png", "gif", "avif"] {
+            let p = covers_dir.join(format!("{safe_id}.{cand}"));
+            if p.exists() {
+                let _ = fs::remove_file(&p);
+            }
         }
+        let target = covers_dir.join(format!("{safe_id}.{ext}"));
+        fs::write(&target, &bytes).map_err(|e| format!("写入本地封面失败: {e}"))?;
     }
-    let target = covers_dir.join(format!("{safe_id}.{ext}"));
-    fs::write(&target, &bytes).map_err(|e| format!("写入本地封面失败: {e}"))?;
 
     Ok(MangaCoverPayload {
         mime: mime_for_cover_ext(ext).to_string(),
