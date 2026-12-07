@@ -35,7 +35,13 @@ import {
   migrateExistingCoversToWebp,
   saveLocalCoverFromDataUrl,
 } from '../utils/coverStorage';
-import { getTauriInvoke, openExternalOrLocalLink, safeHref } from '../utils/links';
+import {
+  getTauriInvoke,
+  isLocalPath,
+  openExternalOrLocalLink,
+  openTauriBrowserWindow,
+  safeHref,
+} from '../utils/links';
 import { ConfirmDialog } from './WipeConfirmModal';
 
 interface PureMangaViewProps {
@@ -489,7 +495,7 @@ const PureMangaCard: React.FC<PureMangaCardProps> = ({
               className="px-1.5 py-0.5 rounded-md bg-emerald-600/80 backdrop-blur-xs text-[9px] font-medium text-white shrink-0"
               title="预览图已独立保存至本地"
             >
-              本地图
+              本地封面
             </span>
           )}
         </div>
@@ -1338,9 +1344,21 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
   };
 
   const handleOpenLink = (rawUrl: string) => {
+    if (isLocalPath(rawUrl)) {
+      openExternalOrLocalLink(rawUrl, localOpenMode, openerCfg, onToast);
+      return;
+    }
     const href = safeHref(rawUrl);
     if (!href) {
       onToast('该条目的链接无效');
+      return;
+    }
+    if (getTauriInvoke()) {
+      void openTauriBrowserWindow(href, onToast, { appMode: true }, '阅读').then((ok) => {
+        if (!ok) {
+          openExternalOrLocalLink(href, localOpenMode, openerCfg, onToast);
+        }
+      });
       return;
     }
     openExternalOrLocalLink(href, localOpenMode, openerCfg, onToast);

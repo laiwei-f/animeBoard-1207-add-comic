@@ -206,7 +206,8 @@ export async function openTauriPlayerWindow(
 export async function openTauriBrowserWindow(
   url: string,
   onToast?: (msg: string) => void,
-  overrideCfg?: Partial<BrowserPlayerConfig>
+  overrideCfg?: Partial<BrowserPlayerConfig>,
+  actionVerb = '播放'
 ): Promise<boolean> {
   const invoke = getTauriInvoke();
   const href = safeHref(url);
@@ -237,11 +238,11 @@ export async function openTauriBrowserWindow(
       isolateCleanProfile,
     });
     if (browserExe) {
-      onToast?.(`已用 ${browserName}${appMode ? ' (纯净独立窗)' : ''} 打开播放`);
+      onToast?.(`已用 ${browserName}${appMode ? ' (纯净独立窗)' : ''} 打开${actionVerb}`);
     }
     return true;
   } catch (err) {
-    onToast?.(`启动指定浏览器播放失败：${String(err)}`);
+    onToast?.(`启动指定浏览器失败：${String(err)}`);
     return false;
   }
 }

@@ -3,10 +3,13 @@ import { ArrowDown, ArrowUp, BookOpen, ChevronDown, ExternalLink, FileText, Fold
 import { useInAppPlayer } from '../context/PlayerContext';
 import type { LinkItem, OpenerConfig } from '../types';
 import {
+  getPlayerWindowMode,
+  getTauriInvoke,
   isLocalPath,
   localFileKind,
   openExternalOrLocalLink,
   openLocalWithAction,
+  openTauriBrowserWindow,
   resolveOpenAction,
   toLocalPathForShell,
 } from '../utils/links';
@@ -194,6 +197,23 @@ export const ReadLinks: React.FC<ReadLinksProps> = ({
 
         const openExternal = () => {
           onLinkSelect?.();
+          if (
+            getTauriInvoke() &&
+            !isLocalPath(l.url) &&
+            (fallbackLabel === '阅读' || getPlayerWindowMode() === 'browser_app')
+          ) {
+            void openTauriBrowserWindow(
+              l.url,
+              onToast,
+              { appMode: true },
+              fallbackLabel === '阅读' ? '阅读' : '打开'
+            ).then((ok) => {
+              if (!ok) {
+                openExternalOrLocalLink(l.url, localOpenMode, openerCfg, onToast);
+              }
+            });
+            return;
+          }
           openExternalOrLocalLink(l.url, localOpenMode, openerCfg, onToast);
         };
 
