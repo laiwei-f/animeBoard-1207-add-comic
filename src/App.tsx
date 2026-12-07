@@ -87,6 +87,7 @@ import {
   getDefaultPureMangaList,
   getDefaultSeriesSources,
   idbGet,
+  idbPut,
   loadInitialStore,
   scheduleWriteStore,
   STORAGE_KEY,
@@ -339,20 +340,60 @@ export default function App() {
     };
   }, []);
 
-  // Async restore from IndexedDB / Tauri disk if newer
+  // Async restore from IndexedDB / Tauri disk if newer (or on first boot of isolated WebView2Data)
   useEffect(() => {
     let active = true;
     (async () => {
       try {
-        let best: TrackerStore | null = null;
+        let diskStore: TrackerStore | null = null;
+        let hasLocalCache = false;
+        try {
+          hasLocalCache = Boolean(
+            localStorage.getItem(STORAGE_KEY) || localStorage.getItem(`${STORAGE_KEY}_meta`)
+          );
+        } catch {
+          hasLocalCache = false;
+        }
+
         const invoke = getTauriInvoke();
         if (invoke) {
           const rawDisk = (await invoke('cmd_load_data')) as string | null;
           if (rawDisk) {
             const parsed = JSON.parse(rawDisk) as TrackerStore;
-            if (parsed && Array.isArray(parsed.animeList)) best = parsed;
+            if (parsed && Array.isArray(parsed.animeList)) diskStore = parsed;
           }
         }
+
+        if (active && diskStore && !hasLocalCache) {
+          const nextAnime = diskStore.animeList;
+          const nextSources = diskStore.seriesSources || [];
+          const nextEvents = diskStore.calendarEvents || [];
+          const nextPureManga = Array.isArray(diskStore.pureMangaList) ? diskStore.pureMangaList : [];
+          setAnimeList(nextAnime);
+          setSeriesSources(nextSources);
+          setCalendarEvents(nextEvents);
+          setPureMangaList(nextPureManga);
+          try {
+            const serialized = JSON.stringify({
+              animeList: nextAnime,
+              seriesSources: nextSources,
+              calendarEvents: nextEvents,
+              pureMangaList: nextPureManga,
+              savedAt: diskStore.savedAt || Date.now(),
+            });
+            try {
+              localStorage.setItem(STORAGE_KEY, serialized);
+            } catch {
+              // ignore quota
+            }
+            void idbPut(STORAGE_KEY, serialized);
+          } catch {
+            // ignore cache sync errors
+          }
+          return;
+        }
+
+        let best: TrackerStore | null = diskStore;
         const idbRaw = await idbGet(STORAGE_KEY);
         if (idbRaw && typeof idbRaw === 'string') {
           const parsedIdb = JSON.parse(idbRaw) as TrackerStore;

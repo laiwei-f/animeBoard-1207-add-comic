@@ -431,19 +431,30 @@ fn read_network_config_from_path(path: &Path) -> Option<NetworkConfig> {
     serde_json::from_str::<NetworkConfig>(&raw).ok()
 }
 
-fn find_startup_network_config() -> NetworkConfig {
+fn resolve_startup_instance_base_dir() -> Option<PathBuf> {
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {
-            let portable_cfg = exe_dir.join(PORTABLE_FOLDER_NAME).join(NETWORK_CFG_NAME);
-            if let Some(cfg) = read_network_config_from_path(&portable_cfg) {
-                return cfg;
+            let portable_dir = exe_dir.join(PORTABLE_FOLDER_NAME);
+            if is_dir_writable(&portable_dir) {
+                return Some(portable_dir);
             }
         }
     }
 
     #[cfg(target_os = "windows")]
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        let base = PathBuf::from(local_app_data).join(APP_IDENTIFIER);
+        let ver_dir = PathBuf::from(local_app_data)
+            .join(APP_IDENTIFIER)
+            .join("versions")
+            .join(format!("v{}", env!("CARGO_PKG_VERSION")));
+        return Some(ver_dir);
+    }
+
+    None
+}
+
+fn find_startup_network_config() -> NetworkConfig {
+    if let Some(base) = resolve_startup_instance_base_dir() {
         if let Ok(custom_dir) = fs::read_to_string(base.join(STORAGE_CFG_NAME)) {
             let custom = custom_dir.trim();
             if !custom.is_empty() {
@@ -455,6 +466,9 @@ fn find_startup_network_config() -> NetworkConfig {
             }
         }
         if let Some(cfg) = read_network_config_from_path(&base.join(NETWORK_CFG_NAME)) {
+            return cfg;
+        }
+        if let Some(cfg) = read_network_config_from_path(&base.join("data").join(NETWORK_CFG_NAME)) {
             return cfg;
         }
     }
@@ -541,11 +555,30 @@ fn is_dir_writable(dir: &Path) -> bool {
     }
 }
 
-fn storage_cfg_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+fn resolve_instance_base_dir(app: &tauri::AppHandle) -> Result<(PathBuf, bool), String> {
+    // Portable mode: isolate all data, settings, and WebView2 cache inside the .exe's folder
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let portable_dir = exe_dir.join(PORTABLE_FOLDER_NAME);
+            if is_dir_writable(&portable_dir) {
+                return Ok((portable_dir, true));
+            }
+        }
+    }
+
+    // Non-portable fallback (e.g. read-only Program Files): isolate strictly by app version
     let base = app
         .path()
         .app_local_data_dir()
-        .map_err(|e| format!("无法获取应用数据目录: {e}"))?;
+        .map_err(|e| format!("无法定位数据目录: {e}"))?
+        .join("versions")
+        .join(format!("v{}", env!("CARGO_PKG_VERSION")));
+    fs::create_dir_all(&base).map_err(|e| format!("无法创建版本隔离目录: {e}"))?;
+    Ok((base, false))
+}
+
+fn storage_cfg_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let (base, _) = resolve_instance_base_dir(app)?;
     fs::create_dir_all(&base).map_err(|e| format!("无法创建配置目录: {e}"))?;
     Ok(base.join(STORAGE_CFG_NAME))
 }
@@ -562,23 +595,20 @@ fn resolve_storage_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         }
     }
 
-    // Portable mode: prefer a folder beside the standalone .exe when writable
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            let portable_dir = exe_dir.join(PORTABLE_FOLDER_NAME);
-            if is_dir_writable(&portable_dir) {
-                return Ok(portable_dir);
-            }
-        }
+    let (base, is_portable) = resolve_instance_base_dir(app)?;
+    if is_portable {
+        return Ok(base);
     }
 
-    let fallback = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|e| format!("无法定位数据目录: {e}"))?
-        .join("data");
+    let fallback = base.join("data");
     fs::create_dir_all(&fallback).map_err(|e| format!("无法创建数据目录: {e}"))?;
     Ok(fallback)
+}
+
+fn resolve_webview_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = resolve_storage_dir(app)?.join("WebView2Data");
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建独立浏览器缓存目录: {e}"))?;
+    Ok(dir)
 }
 
 #[tauri::command]
@@ -906,9 +936,11 @@ async fn cmd_save_network_config(app: tauri::AppHandle, config: NetworkConfig) -
     fs::write(dir.join(NETWORK_CFG_NAME), json.as_bytes())
         .map_err(|e| format!("保存网络配置失败: {e}"))?;
 
-    if let Ok(local_base) = app.path().app_local_data_dir() {
-        let _ = fs::create_dir_all(&local_base);
-        let _ = fs::write(local_base.join(NETWORK_CFG_NAME), json.as_bytes());
+    if let Ok((inst_base, _)) = resolve_instance_base_dir(&app) {
+        if inst_base != dir {
+            let _ = fs::create_dir_all(&inst_base);
+            let _ = fs::write(inst_base.join(NETWORK_CFG_NAME), json.as_bytes());
+        }
     }
     Ok(())
 }
@@ -1039,7 +1071,7 @@ async fn cmd_open_player_window(
     let app_for_new_win = app.clone();
     let label_for_new_win = label.to_string();
 
-    tauri::WebviewWindowBuilder::new(
+    let mut player_builder = tauri::WebviewWindowBuilder::new(
         &app,
         label,
         tauri::WebviewUrl::External(parsed_url),
@@ -1063,9 +1095,15 @@ async fn cmd_open_player_window(
         }
         tauri::webview::NewWindowResponse::Deny
     })
-    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0")
-    .build()
-    .map_err(|e| format!("创建内置播放窗口失败: {e}"))?;
+    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0");
+
+    if let Ok(webview_dir) = resolve_webview_data_dir(&app) {
+        player_builder = player_builder.data_directory(webview_dir);
+    }
+
+    player_builder
+        .build()
+        .map_err(|e| format!("创建内置播放窗口失败: {e}"))?;
 
     Ok(())
 }
@@ -2228,9 +2266,12 @@ pub fn run() {
         .setup(|app| {
             if let Some(win_cfg) = app.config().app.windows.first() {
                 let subframe_script = contained_fullscreen_script(true);
-                tauri::WebviewWindowBuilder::from_config(app.handle(), win_cfg)?
-                    .initialization_script(&subframe_script)
-                    .build()?;
+                let mut builder = tauri::WebviewWindowBuilder::from_config(app.handle(), win_cfg)?
+                    .initialization_script(&subframe_script);
+                if let Ok(webview_dir) = resolve_webview_data_dir(app.handle()) {
+                    builder = builder.data_directory(webview_dir);
+                }
+                builder.build()?;
             }
             Ok(())
         })

@@ -152,7 +152,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       });
       if (!picked) return;
       const newDir = (await invoke('cmd_change_storage_dir', { newDir: picked })) as string;
-      onToast(`存储目录已更改至：${newDir}`);
+      onToast(`存储目录已更改至：${newDir}（重启程序后将启用新目录的独立缓存）`);
     } catch (err) {
       onToast(`更改存储目录失败：${String(err)}`);
     }
