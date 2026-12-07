@@ -269,6 +269,7 @@ function resolveCandidateUrl(raw: string, baseUrl: string): string {
 
 function extractMetadataFromHtml(html: string, pageUrl: string): {
   title: string;
+  author: string;
   imageUrl: string;
   description: string;
   siteName: string;
@@ -315,6 +316,7 @@ function extractMetadataFromHtml(html: string, pageUrl: string): {
     new URL(pageUrl).hostname.replace(/^www\./i, '');
 
   const description = firstMeta(['og:description', 'twitter:description', 'description']);
+  let author = firstMeta(['author', 'og:book:author', 'book:author', 'article:author', 'dc:creator']);
 
   const imageCandidates: string[] = [];
   const pushImg = (raw?: string) => {
@@ -356,6 +358,25 @@ function extractMetadataFromHtml(html: string, pageUrl: string): {
           }
           if (!title && typeof (obj as Record<string, unknown>).name === 'string') {
             title = cleanText((obj as Record<string, unknown>).name as string);
+          }
+          if (!author) {
+            const authVal = (obj as Record<string, unknown>).author || (obj as Record<string, unknown>).creator;
+            if (typeof authVal === 'string') {
+              author = cleanText(authVal);
+            } else if (Array.isArray(authVal)) {
+              const names = authVal
+                .map((a) =>
+                  typeof a === 'string'
+                    ? cleanText(a)
+                    : a && typeof a === 'object' && typeof (a as Record<string, unknown>).name === 'string'
+                    ? cleanText((a as Record<string, unknown>).name as string)
+                    : ''
+                )
+                .filter(Boolean);
+              if (names.length > 0) author = names.join(', ');
+            } else if (authVal && typeof authVal === 'object' && typeof (authVal as Record<string, unknown>).name === 'string') {
+              author = cleanText((authVal as Record<string, unknown>).name as string);
+            }
           }
         }
       }
@@ -401,6 +422,7 @@ function extractMetadataFromHtml(html: string, pageUrl: string): {
 
   return {
     title,
+    author,
     imageUrl: imageCandidates[0] || '',
     description,
     siteName,
@@ -471,6 +493,7 @@ async function startServer() {
         ok: true,
         url: finalUrl,
         title: meta.title,
+        author: meta.author,
         imageUrl: meta.imageUrl,
         proxiedImageUrl,
         description: meta.description,

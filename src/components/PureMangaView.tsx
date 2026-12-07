@@ -7,7 +7,6 @@ import {
   ExternalLink,
   FolderOpen,
   Globe,
-  HardDrive,
   Image as ImageIcon,
   Link2,
   Loader2,
@@ -23,6 +22,7 @@ import {
   Tag,
   Trash2,
   Upload,
+  User,
   X,
 } from 'lucide-react';
 import type { LinkItem, OpenerConfig, PureMangaItem, PureMangaStatus } from '../types';
@@ -30,6 +30,7 @@ import {
   cacheRemoteCoverLocally,
   deleteLocalCover,
   getAllLocalCoverIds,
+  invalidateLocalCoverCache,
   loadLocalCoverUrl,
   saveLocalCoverFromDataUrl,
 } from '../utils/coverStorage';
@@ -52,6 +53,7 @@ interface PreviewApiResponse {
   ok: boolean;
   url?: string;
   title?: string;
+  author?: string;
   imageUrl?: string;
   proxiedImageUrl?: string;
   description?: string;
@@ -259,10 +261,10 @@ const CoverImage: React.FC<CoverImageProps> = ({
   }, [localCoverId, cacheVersion]);
 
   useEffect(() => {
-    if (!localSrc) {
+    if (!localSrc && localChecked) {
       setStage('direct');
     }
-  }, [coverUrl, pageUrl, localSrc]);
+  }, [coverUrl, pageUrl, localSrc, localChecked, cacheVersion]);
 
   const safeDirect = isSafeImageSrc(coverUrl) ? coverUrl : '';
   const proxyUrl = useMemo(() => {
@@ -279,7 +281,7 @@ const CoverImage: React.FC<CoverImageProps> = ({
       ? proxyUrl
       : '';
 
-  if (!localChecked && !safeDirect) {
+  if (localCoverId && !localChecked) {
     return (
       <div className={`w-full h-full bg-zinc-100 animate-pulse flex items-center justify-center ${className}`}>
         <BookImage className="w-6 h-6 text-zinc-300" />
@@ -333,13 +335,18 @@ interface PureMangaCardProps {
   liveRatio?: number;
   cacheVersion: number;
   isCachedLocally: boolean;
+  isRefreshingCover?: boolean;
   isLinksMenuOpen: boolean;
+  selectedTags?: string[];
+  selectedAuthors?: string[];
   onToggleLinksMenu: (id: string) => void;
   onAspectRatio: (id: string, ratio: number) => void;
   onOpenLink: (url: string) => void;
   onToggleFavorite: (item: PureMangaItem) => void;
   onBumpProgress: (item: PureMangaItem) => void;
   onFilterByTag: (tag: string) => void;
+  onFilterByAuthor: (author: string) => void;
+  onRefreshCover: (item: PureMangaItem) => void;
   onOpenQuickAddLink: (item: PureMangaItem) => void;
   onOpenEdit: (item: PureMangaItem) => void;
   onRequestDelete: (item: PureMangaItem) => void;
@@ -352,13 +359,18 @@ const PureMangaCard: React.FC<PureMangaCardProps> = ({
   liveRatio,
   cacheVersion,
   isCachedLocally,
+  isRefreshingCover = false,
   isLinksMenuOpen,
+  selectedTags = [],
+  selectedAuthors = [],
   onToggleLinksMenu,
   onAspectRatio,
   onOpenLink,
   onToggleFavorite,
   onBumpProgress,
   onFilterByTag,
+  onFilterByAuthor,
+  onRefreshCover,
   onOpenQuickAddLink,
   onOpenEdit,
   onRequestDelete,
@@ -382,7 +394,7 @@ const PureMangaCard: React.FC<PureMangaCardProps> = ({
     const obs = new ResizeObserver(measure);
     obs.observe(el);
     return () => obs.disconnect();
-  }, [item.title, item.note, item.tags, item.links, isCompactCard, safeCardHeight]);
+  }, [item.title, item.author, item.note, item.tags, item.links, isCompactCard, safeCardHeight]);
 
   const st = STATUS_BADGE[item.status] || STATUS_BADGE['想看'];
   const total = Math.max(1, Number(item.total) || 1);
@@ -390,6 +402,9 @@ const PureMangaCard: React.FC<PureMangaCardProps> = ({
   const pct = Math.round((watched / total) * 100);
   const canPlus = watched < total;
   const extraLinks = useMemo(() => sanitizeExtraLinks(item.links), [item.links]);
+  const trimmedAuthor = (item.author || '').trim();
+  const hasAuthor = Boolean(trimmedAuthor);
+  const isAuthorSelected = hasAuthor && selectedAuthors.includes(trimmedAuthor);
   const hasTags = Boolean(item.tags && item.tags.length > 0);
   const hasNote = Boolean(item.note && !isCompactCard);
 
@@ -418,7 +433,7 @@ const PureMangaCard: React.FC<PureMangaCardProps> = ({
       <div
         onClick={() => onOpenLink(item.url)}
         className="relative flex-1 min-h-[120px] w-full bg-zinc-50 border-b border-zinc-100 overflow-hidden cursor-pointer flex items-center justify-center"
-        title={`点击打开主浏览网址：${item.url}`}
+        title={`点击阅读「${primaryLabel}」`}
       >
         <CoverImage
           localCoverId={item.localCoverId || item.id}
@@ -494,19 +509,42 @@ const PureMangaCard: React.FC<PureMangaCardProps> = ({
             {item.title}
           </h3>
 
+          {hasAuthor && (
+            <button
+              type="button"
+              onClick={() => onFilterByAuthor(trimmedAuthor)}
+              className={`max-w-full inline-flex items-center gap-1 text-[11px] rounded px-1 -mx-1 py-0.5 transition-colors truncate ${
+                isAuthorSelected
+                  ? 'bg-sky-50 text-sky-700 font-medium'
+                  : 'text-zinc-500 hover:text-sky-700 hover:bg-sky-50/60'
+              }`}
+              title={isAuthorSelected ? `取消筛选作者：${trimmedAuthor}` : `按作者筛选：${trimmedAuthor}`}
+            >
+              <User className={`w-3 h-3 shrink-0 ${isAuthorSelected ? 'text-sky-600' : 'text-zinc-400'}`} />
+              <span className="truncate">{trimmedAuthor}</span>
+            </button>
+          )}
+
           {hasTags && (
             <div className="flex flex-wrap gap-1 max-h-[22px] overflow-hidden">
-              {item.tags.slice(0, 3).map((t) => (
-                <button
-                  key={t}
-                  type="button"
-                  onClick={() => onFilterByTag(t)}
-                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-zinc-100 hover:bg-pink-50 text-[10px] text-zinc-600 hover:text-pink-700 transition-colors"
-                >
-                  <Tag className="w-2.5 h-2.5 opacity-60" />
-                  <span>{t}</span>
-                </button>
-              ))}
+              {item.tags.slice(0, 3).map((t) => {
+                const isSelected = selectedTags.includes(t);
+                return (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => onFilterByTag(t)}
+                    className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] transition-colors ${
+                      isSelected
+                        ? 'bg-pink-600 text-white font-medium'
+                        : 'bg-zinc-100 hover:bg-pink-50 text-zinc-600 hover:text-pink-700'
+                    }`}
+                  >
+                    <Tag className={`w-2.5 h-2.5 ${isSelected ? 'opacity-90' : 'opacity-60'}`} />
+                    <span>{t}</span>
+                  </button>
+                );
+              })}
             </div>
           )}
 
@@ -552,7 +590,7 @@ const PureMangaCard: React.FC<PureMangaCardProps> = ({
                 type="button"
                 onClick={() => onOpenLink(item.url)}
                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-zinc-100 hover:bg-pink-50 text-[10px] font-medium text-zinc-700 hover:text-pink-700 transition-colors max-w-[84px]"
-                title={`主网址：${item.url}`}
+                title={`打开「${primaryLabel}」`}
               >
                 <ExternalLink className="w-2.5 h-2.5 shrink-0" />
                 <span className="truncate">{primaryLabel}</span>
@@ -564,7 +602,7 @@ const PureMangaCard: React.FC<PureMangaCardProps> = ({
                   type="button"
                   onClick={() => onOpenLink(lk.url)}
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50/80 hover:bg-sky-100 border border-sky-200/70 text-[10px] font-medium text-sky-800 transition-colors max-w-[80px]"
-                  title={`${lk.label}：${lk.url}`}
+                  title={`打开「${lk.label}」`}
                 >
                   <ExternalLink className="w-2.5 h-2.5 shrink-0" />
                   <span className="truncate">{lk.label}</span>
@@ -629,6 +667,15 @@ const PureMangaCard: React.FC<PureMangaCardProps> = ({
             <div className="flex items-center gap-0.5 shrink-0 text-zinc-400">
               <button
                 type="button"
+                onClick={() => onRefreshCover(item)}
+                disabled={isRefreshingCover}
+                className="p-1 hover:text-emerald-600 transition-colors disabled:opacity-50"
+                title="刷新封面并重存本地"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingCover ? 'animate-spin text-emerald-600' : ''}`} />
+              </button>
+              <button
+                type="button"
                 onClick={() => onOpenEdit(item)}
                 className="p-1 hover:text-sky-600 transition-colors"
                 title="编辑信息与网址"
@@ -667,6 +714,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
   const [resolvedUrl, setResolvedUrl] = useState('');
   const [extraLinksInput, setExtraLinksInput] = useState<LinkItem[]>([]);
   const [titleInput, setTitleInput] = useState('');
+  const [authorInput, setAuthorInput] = useState('');
   const [coverInput, setCoverInput] = useState('');
   const [draftRatio, setDraftRatio] = useState<number>(0.75);
   const [siteNameInput, setSiteNameInput] = useState('');
@@ -685,7 +733,14 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
 
   // List filter, sort & custom card height state
   const [statusFilter, setStatusFilter] = useState<'all' | 'favorite' | PureMangaStatus>('all');
-  const [tagFilter, setTagFilter] = useState<string>('all');
+  const [authorFilters, setAuthorFilters] = useState<string[]>([]);
+  const [authorMenuOpen, setAuthorMenuOpen] = useState(false);
+  const [authorSearchQuery, setAuthorSearchQuery] = useState('');
+  const authorMenuRef = useRef<HTMLDivElement | null>(null);
+  const [tagFilters, setTagFilters] = useState<string[]>([]);
+  const [tagMatchMode, setTagMatchMode] = useState<'or' | 'and'>('or');
+  const [tagMenuOpen, setTagMenuOpen] = useState(false);
+  const tagMenuRef = useRef<HTMLDivElement | null>(null);
   const [localSearch, setLocalSearch] = useState('');
   const [sortMode, setSortMode] = useState<'createdDesc' | 'updatedDesc' | 'titleAsc'>('createdDesc');
 
@@ -698,6 +753,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
   const [coverVersions, setCoverVersions] = useState<Record<string, number>>({});
   const [cachedCoverIds, setCachedCoverIds] = useState<Set<string>>(() => new Set());
   const [isSyncingCovers, setIsSyncingCovers] = useState(false);
+  const [refreshingIds, setRefreshingIds] = useState<Set<string>>(() => new Set());
   const autoCachedIdsRef = useRef<Set<string>>(new Set());
 
   // More links popover per card
@@ -778,11 +834,17 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
   }, [cardHeight]);
 
   useEffect(() => {
-    if (!heightMenuOpen && !openLinksCardId) return;
+    if (!heightMenuOpen && !openLinksCardId && !tagMenuOpen && !authorMenuOpen) return;
     const handleOutside = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (heightMenuOpen && heightMenuRef.current && target && !heightMenuRef.current.contains(target)) {
         setHeightMenuOpen(false);
+      }
+      if (tagMenuOpen && tagMenuRef.current && target && !tagMenuRef.current.contains(target)) {
+        setTagMenuOpen(false);
+      }
+      if (authorMenuOpen && authorMenuRef.current && target && !authorMenuRef.current.contains(target)) {
+        setAuthorMenuOpen(false);
       }
       if (openLinksCardId) {
         const el = target instanceof Element ? target.closest('[data-manga-links-menu]') : null;
@@ -791,7 +853,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
     };
     document.addEventListener('mousedown', handleOutside);
     return () => document.removeEventListener('mousedown', handleOutside);
-  }, [heightMenuOpen, openLinksCardId]);
+  }, [heightMenuOpen, openLinksCardId, tagMenuOpen, authorMenuOpen]);
 
   const recordCoverRatio = (itemId: string, ratio: number) => {
     if (!Number.isFinite(ratio) || ratio <= 0) return;
@@ -808,6 +870,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
     setResolvedUrl('');
     setExtraLinksInput([]);
     setTitleInput('');
+    setAuthorInput('');
     setCoverInput('');
     setDraftRatio(0.75);
     setSiteNameInput('');
@@ -874,11 +937,13 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
       if (!keepExistingMeta) {
         setResolvedUrl(data.url || normalized);
         setTitleInput(data.title || '');
+        setAuthorInput(data.author || '');
         setCoverInput(data.imageUrl || '');
         setSiteNameInput(data.siteName || '');
         setDescInput(data.description || '');
       } else {
         if (!titleInput && data.title) setTitleInput(data.title);
+        if (!authorInput && data.author) setAuthorInput(data.author);
         if (data.imageUrl) setCoverInput(data.imageUrl);
         if (!descInput && data.description) setDescInput(data.description);
       }
@@ -996,6 +1061,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
       url: finalUrl,
       links: dedupExtras,
       title: finalTitle,
+      author: authorInput.trim() || undefined,
       coverUrl: isDataCover ? '' : rawCover,
       localCoverId,
       coverAspectRatio: rawCover && Number.isFinite(draftRatio) ? draftRatio : undefined,
@@ -1017,8 +1083,8 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
 
     if (!isDataCover && /^https?:\/\//i.test(rawCover)) {
       void cacheRemoteCoverLocally(id, rawCover, finalUrl).then((ok) => {
+        setCoverVersions((prev) => ({ ...prev, [id]: (prev[id] || 0) + 1 }));
         if (ok) {
-          setCoverVersions((prev) => ({ ...prev, [id]: (prev[id] || 0) + 1 }));
           void refreshCachedCoverIds();
         }
       });
@@ -1044,6 +1110,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                 ...prev,
                 url: data.url || prev.url,
                 title: data.title || prev.title,
+                author: data.author || prev.author,
                 coverUrl: data.imageUrl || prev.coverUrl,
                 siteName: data.siteName || prev.siteName,
                 description: data.description || prev.description,
@@ -1061,25 +1128,81 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
     }
   };
 
-  const handleSyncAllCoversLocally = async () => {
-    const candidates = items.filter((it) => /^https?:\/\//i.test(it.coverUrl || ''));
-    if (candidates.length === 0) {
-      onToast('当前没有待缓存的网络封面');
-      return;
+  const handleRefreshItemCover = async (item: PureMangaItem) => {
+    const coverId = item.localCoverId || item.id;
+    setRefreshingIds((prev) => {
+      const next = new Set(prev);
+      next.add(item.id);
+      return next;
+    });
+    invalidateLocalCoverCache(coverId);
+
+    try {
+      let remoteUrl = /^https?:\/\//i.test(item.coverUrl || '') ? item.coverUrl : '';
+      if (!remoteUrl && !cachedCoverIds.has(coverId) && item.url && !isTauriEnv) {
+        try {
+          const res = await fetch('/api/manga-preview', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: normalizeInputHttpUrl(item.url) }),
+          });
+          const data = (await res.json()) as PreviewApiResponse;
+          if (res.ok && data.ok && data.imageUrl) {
+            remoteUrl = data.imageUrl;
+            onUpdateItem({
+              ...item,
+              coverUrl: remoteUrl,
+              localCoverId: coverId,
+              updatedAt: Date.now(),
+            });
+          }
+        } catch {
+          // ignore webpage refetch failure
+        }
+      }
+
+      if (remoteUrl) {
+        const ok = await cacheRemoteCoverLocally(coverId, remoteUrl, item.url, true);
+        if (ok && !item.localCoverId) {
+          onUpdateItem({ ...item, localCoverId: coverId, updatedAt: Date.now() });
+        }
+        await refreshCachedCoverIds();
+        onToast(ok ? `已刷新并缓存《${item.title}》封面` : `已刷新《${item.title}》显示`);
+      } else {
+        await refreshCachedCoverIds();
+        onToast(`已刷新《${item.title}》本地封面`);
+      }
+    } finally {
+      setCoverVersions((prev) => ({ ...prev, [coverId]: (prev[coverId] || 0) + 1 }));
+      setRefreshingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(item.id);
+        return next;
+      });
     }
+  };
+
+  const handleRefreshAllCovers = async () => {
+    if (items.length === 0) return;
     setIsSyncingCovers(true);
     let okCount = 0;
-    for (const it of candidates) {
+    const remoteItems = items.filter((it) => /^https?:\/\//i.test(it.coverUrl || ''));
+    for (const it of items) {
       const coverId = it.localCoverId || it.id;
-      const ok = await cacheRemoteCoverLocally(coverId, it.coverUrl, it.url);
-      if (ok) {
-        okCount += 1;
-        setCoverVersions((prev) => ({ ...prev, [coverId]: (prev[coverId] || 0) + 1 }));
+      invalidateLocalCoverCache(coverId);
+      if (/^https?:\/\//i.test(it.coverUrl || '')) {
+        const ok = await cacheRemoteCoverLocally(coverId, it.coverUrl, it.url, true);
+        if (ok) okCount += 1;
       }
+      setCoverVersions((prev) => ({ ...prev, [coverId]: (prev[coverId] || 0) + 1 }));
     }
     await refreshCachedCoverIds();
     setIsSyncingCovers(false);
-    onToast(`已将 ${okCount}/${candidates.length} 张预览图保存至本地独立图库`);
+    if (remoteItems.length > 0) {
+      onToast(`已刷新全部封面（${okCount}/${remoteItems.length} 张网络封面已存至本地）`);
+    } else {
+      onToast('已刷新全部本地封面显示');
+    }
   };
 
   const handleOpenLocalCoversDir = async () => {
@@ -1091,6 +1214,23 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
       onToast('打开本地存储目录失败');
     }
   };
+
+  const allAuthors = useMemo(() => {
+    const counts = new Map<string, number>();
+    items.forEach((it) => {
+      const a = (it.author || '').trim();
+      if (a) counts.set(a, (counts.get(a) || 0) + 1);
+    });
+    return Array.from(counts.entries())
+      .map(([author, count]) => ({ author, count }))
+      .sort((a, b) => b.count - a.count || a.author.localeCompare(b.author, 'zh-CN'));
+  }, [items]);
+
+  const filteredAuthorOptions = useMemo(() => {
+    const q = authorSearchQuery.trim().toLowerCase();
+    if (!q) return allAuthors;
+    return allAuthors.filter((item) => item.author.toLowerCase().includes(q));
+  }, [allAuthors, authorSearchQuery]);
 
   const allTags = useMemo(() => {
     const counts = new Map<string, number>();
@@ -1127,10 +1267,21 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
       if (statusFilter !== 'all' && statusFilter !== 'favorite' && it.status !== statusFilter) {
         return false;
       }
-      if (tagFilter !== 'all' && !(it.tags || []).includes(tagFilter)) return false;
+      if (authorFilters.length > 0) {
+        const itemAuthor = (it.author || '').trim();
+        if (!itemAuthor || !authorFilters.includes(itemAuthor)) return false;
+      }
+      if (tagFilters.length > 0) {
+        const itemTags = it.tags || [];
+        const matched =
+          tagMatchMode === 'and'
+            ? tagFilters.every((t) => itemTags.includes(t))
+            : tagFilters.some((t) => itemTags.includes(t));
+        if (!matched) return false;
+      }
       if (kw) {
         const extraHay = (it.links || []).map((l) => `${l.label} ${l.url}`).join(' ');
-        const hay = `${it.title} ${it.siteName || ''} ${it.url} ${extraHay} ${it.note || ''} ${it.description || ''} ${(it.tags || []).join(' ')}`.toLowerCase();
+        const hay = `${it.title} ${it.author || ''} ${it.siteName || ''} ${it.url} ${extraHay} ${it.note || ''} ${it.description || ''} ${(it.tags || []).join(' ')}`.toLowerCase();
         if (!hay.includes(kw)) return false;
       }
       return true;
@@ -1141,7 +1292,32 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
       if (sortMode === 'updatedDesc') return (b.updatedAt || 0) - (a.updatedAt || 0);
       return (b.createdAt || 0) - (a.createdAt || 0);
     });
-  }, [items, statusFilter, tagFilter, localSearch, globalSearchQuery, sortMode]);
+  }, [items, statusFilter, authorFilters, tagFilters, tagMatchMode, localSearch, globalSearchQuery, sortMode]);
+
+  const toggleDraftTag = (tag: string) => {
+    const cur = parseTags(tagsInput);
+    const next = cur.includes(tag) ? cur.filter((t) => t !== tag) : [...cur, tag];
+    setTagsInput(next.join(' '));
+  };
+
+  const toggleFilterAuthor = (author: string) => {
+    const normalized = author.trim();
+    if (!normalized) return;
+    setAuthorFilters((prev) =>
+      prev.includes(normalized) ? prev.filter((a) => a !== normalized) : [...prev, normalized]
+    );
+  };
+
+  const toggleFilterTag = (tag: string) => {
+    setTagFilters((prev) => (prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]));
+  };
+
+  const resetAllFilters = () => {
+    setStatusFilter('all');
+    setAuthorFilters([]);
+    setTagFilters([]);
+    setLocalSearch('');
+  };
 
   const handleOpenLink = (rawUrl: string) => {
     const href = safeHref(rawUrl);
@@ -1215,22 +1391,21 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
 
           <div className="flex items-center gap-2 flex-wrap">
             {items.length > 0 && (
-              <button
-                type="button"
-                onClick={() => void handleSyncAllCoversLocally()}
-                disabled={isSyncingCovers}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-emerald-50/80 border border-emerald-200 rounded-lg text-emerald-800 hover:bg-emerald-100/70 transition-colors"
-                title="将所有漫画的网络预览图下载缓存到本地独立图库（与 JSON 分离）"
-              >
-                {isSyncingCovers ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <HardDrive className="w-3.5 h-3.5 text-emerald-600" />
-                )}
-                <span>
-                  本地封面 {localCachedCount}/{items.length}
-                </span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleRefreshAllCovers()}
+                  disabled={isSyncingCovers}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-emerald-50/80 border border-emerald-200 rounded-lg text-emerald-800 hover:bg-emerald-100/70 transition-colors"
+                  title="刷新所有封面并保存至本地独立图库"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 text-emerald-600 ${isSyncingCovers ? 'animate-spin' : ''}`} />
+                  <span>刷新封面</span>
+                  <span className="font-mono-num text-[11px] text-emerald-700/80">
+                    ({localCachedCount}/{items.length})
+                  </span>
+                </button>
+              </>
             )}
             {isTauriEnv && (
               <button
@@ -1371,7 +1546,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
               )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="sm:col-span-2">
+                <div>
                   <label className="block text-[11px] font-medium text-zinc-500 mb-1">
                     漫画名称 <span className="text-rose-500">*</span>
                   </label>
@@ -1381,6 +1556,18 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                     onChange={(e) => setTitleInput(e.target.value)}
                     placeholder="自动读取网页标题，也可手动修改漫画名称"
                     className="w-full px-3 py-2 text-xs sm:text-sm bg-zinc-50 border border-zinc-200 rounded-lg focus:outline-none focus:border-pink-400 focus:bg-white font-medium text-zinc-900"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-zinc-500 mb-1">作者</label>
+                  <input
+                    type="text"
+                    list="pure-manga-authors-list"
+                    value={authorInput}
+                    onChange={(e) => setAuthorInput(e.target.value)}
+                    placeholder="填写漫画作者 / 画师（选填）"
+                    className="w-full px-3 py-2 text-xs sm:text-sm bg-zinc-50 border border-zinc-200 rounded-lg focus:outline-none focus:border-pink-400 focus:bg-white text-zinc-900"
                   />
                 </div>
 
@@ -1558,7 +1745,9 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
-                  <label className="block text-[11px] font-medium text-zinc-500 mb-1">标签（空格或逗号分隔）</label>
+                  <label className="block text-[11px] font-medium text-zinc-500 mb-1">
+                    标签（支持多选下方已有标签，或空格/逗号分隔新标签）
+                  </label>
                   <input
                     type="text"
                     value={tagsInput}
@@ -1566,6 +1755,28 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                     placeholder="例如：纯爱 短篇 全彩"
                     className="w-full px-3 py-1.5 text-xs bg-zinc-50 border border-zinc-200 rounded-lg focus:outline-none focus:border-pink-400 focus:bg-white"
                   />
+                  {allTags.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1 max-h-16 overflow-y-auto">
+                      {allTags.map((t) => {
+                        const selected = parseTags(tagsInput).includes(t.tag);
+                        return (
+                          <button
+                            key={`draft-tag-${t.tag}`}
+                            type="button"
+                            onClick={() => toggleDraftTag(t.tag)}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] border transition-colors ${
+                              selected
+                                ? 'bg-pink-600 text-white border-pink-600 font-medium'
+                                : 'bg-zinc-50 text-zinc-600 border-zinc-200 hover:border-pink-300 hover:text-pink-700'
+                            }`}
+                          >
+                            {selected && <Check className="w-2.5 h-2.5" />}
+                            <span>#{t.tag}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
                 <div>
                   <label className="block text-[11px] font-medium text-zinc-500 mb-1">个人备注</label>
@@ -1573,7 +1784,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                     type="text"
                     value={noteInput}
                     onChange={(e) => setNoteInput(e.target.value)}
-                    placeholder="记录看点、更新频率或作者"
+                    placeholder="记录看点、更新频率或版本说明"
                     className="w-full px-3 py-1.5 text-xs bg-zinc-50 border border-zinc-200 rounded-lg focus:outline-none focus:border-pink-400 focus:bg-white"
                   />
                 </div>
@@ -1646,19 +1857,181 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap ml-auto">
+          {allAuthors.length > 0 && (
+            <div className="relative" ref={authorMenuRef}>
+              <button
+                type="button"
+                onClick={() => setAuthorMenuOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs transition-colors whitespace-nowrap ${
+                  authorMenuOpen || authorFilters.length > 0
+                    ? 'bg-sky-50/85 border-sky-300 text-sky-900 font-medium'
+                    : 'bg-zinc-50 border-zinc-200 text-zinc-700 hover:border-zinc-300'
+                }`}
+              >
+                <User className="w-3.5 h-3.5 text-sky-600" />
+                <span>
+                  {authorFilters.length > 0
+                    ? `作者 (已选 ${authorFilters.length})`
+                    : `全部作者 (${allAuthors.length})`}
+                </span>
+                <ChevronDown className="w-3.5 h-3.5 opacity-60" />
+              </button>
+
+              {authorMenuOpen && (
+                <div className="absolute right-0 top-full mt-2 z-40 w-64 bg-white border border-zinc-200 rounded-xl shadow-lg p-3 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between border-b border-zinc-100 pb-2">
+                    <span className="font-semibold text-zinc-900">按作者筛选</span>
+                    {authorFilters.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setAuthorFilters([])}
+                        className="text-[11px] text-sky-600 hover:text-sky-800"
+                      >
+                        清空 ({authorFilters.length})
+                      </button>
+                    )}
+                  </div>
+
+                  {allAuthors.length >= 5 && (
+                    <div className="relative">
+                      <Search className="w-3 h-3 text-zinc-400 absolute left-2 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={authorSearchQuery}
+                        onChange={(e) => setAuthorSearchQuery(e.target.value)}
+                        placeholder="搜索作者…"
+                        className="w-full pl-6 pr-6 py-1 text-[11px] bg-zinc-50 border border-zinc-200 rounded-lg focus:outline-none focus:border-sky-400"
+                      />
+                      {authorSearchQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setAuthorSearchQuery('')}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="max-h-52 overflow-y-auto space-y-1 pr-0.5">
+                    {filteredAuthorOptions.length === 0 ? (
+                      <div className="py-3 text-center text-[11px] text-zinc-400">未找到匹配作者</div>
+                    ) : (
+                      filteredAuthorOptions.map((item) => {
+                        const checked = authorFilters.includes(item.author);
+                        return (
+                          <button
+                            key={`filter-author-${item.author}`}
+                            type="button"
+                            onClick={() => toggleFilterAuthor(item.author)}
+                            className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-left transition-colors ${
+                              checked ? 'bg-sky-50 text-sky-900 font-medium' : 'hover:bg-zinc-50 text-zinc-700'
+                            }`}
+                          >
+                            <span className="inline-flex items-center gap-2 min-w-0">
+                              <span
+                                className={`w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 ${
+                                  checked ? 'bg-sky-600 border-sky-600 text-white' : 'border-zinc-300 bg-white'
+                                }`}
+                              >
+                                {checked && <Check className="w-2.5 h-2.5" />}
+                              </span>
+                              <span className="truncate">{item.author}</span>
+                            </span>
+                            <span className="font-mono-num text-[11px] text-zinc-400">{item.count}</span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {allTags.length > 0 && (
-            <select
-              value={tagFilter}
-              onChange={(e) => setTagFilter(e.target.value)}
-              className="px-2.5 py-1 bg-zinc-50 border border-zinc-200 rounded-lg text-xs text-zinc-700 focus:outline-none"
-            >
-              <option value="all">全部标签 ({allTags.length})</option>
-              {allTags.map((t) => (
-                <option key={t.tag} value={t.tag}>
-                  #{t.tag} ({t.count})
-                </option>
-              ))}
-            </select>
+            <div className="relative" ref={tagMenuRef}>
+              <button
+                type="button"
+                onClick={() => setTagMenuOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs transition-colors whitespace-nowrap ${
+                  tagMenuOpen || tagFilters.length > 0
+                    ? 'bg-pink-50/85 border-pink-300 text-pink-900 font-medium'
+                    : 'bg-zinc-50 border-zinc-200 text-zinc-700 hover:border-zinc-300'
+                }`}
+              >
+                <Tag className="w-3.5 h-3.5 text-pink-600" />
+                <span>{tagFilters.length > 0 ? `标签 (已选 ${tagFilters.length})` : `全部标签 (${allTags.length})`}</span>
+                <ChevronDown className="w-3.5 h-3.5 opacity-60" />
+              </button>
+
+              {tagMenuOpen && (
+                <div className="absolute right-0 top-full mt-2 z-40 w-64 bg-white border border-zinc-200 rounded-xl shadow-lg p-3 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between border-b border-zinc-100 pb-2">
+                    <span className="font-semibold text-zinc-900">多选标签筛选</span>
+                    {tagFilters.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setTagFilters([])}
+                        className="text-[11px] text-pink-600 hover:text-pink-800"
+                      >
+                        清空 ({tagFilters.length})
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-between gap-1 bg-zinc-50 p-1 rounded-lg border border-zinc-100 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setTagMatchMode('or')}
+                      className={`flex-1 py-1 rounded-md transition-colors ${
+                        tagMatchMode === 'or' ? 'bg-white text-zinc-900 font-medium shadow-xs' : 'text-zinc-500'
+                      }`}
+                    >
+                      满足任一标签
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTagMatchMode('and')}
+                      className={`flex-1 py-1 rounded-md transition-colors ${
+                        tagMatchMode === 'and' ? 'bg-white text-zinc-900 font-medium shadow-xs' : 'text-zinc-500'
+                      }`}
+                    >
+                      同时满足全部
+                    </button>
+                  </div>
+
+                  <div className="max-h-52 overflow-y-auto space-y-1 pr-0.5">
+                    {allTags.map((t) => {
+                      const checked = tagFilters.includes(t.tag);
+                      return (
+                        <button
+                          key={`filter-tag-${t.tag}`}
+                          type="button"
+                          onClick={() => toggleFilterTag(t.tag)}
+                          className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-left transition-colors ${
+                            checked ? 'bg-pink-50 text-pink-900 font-medium' : 'hover:bg-zinc-50 text-zinc-700'
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-2 min-w-0">
+                            <span
+                              className={`w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 ${
+                                checked ? 'bg-pink-600 border-pink-600 text-white' : 'border-zinc-300 bg-white'
+                              }`}
+                            >
+                              {checked && <Check className="w-2.5 h-2.5" />}
+                            </span>
+                            <span className="truncate">#{t.tag}</span>
+                          </span>
+                          <span className="font-mono-num text-[11px] text-zinc-400">{t.count}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
           )}
 
           <div className="relative">
@@ -1667,7 +2040,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
               type="text"
               value={localSearch}
               onChange={(e) => setLocalSearch(e.target.value)}
-              placeholder="筛选漫画名、标签、网址…"
+              placeholder="筛选漫画名、作者、标签…"
               className="pl-8 pr-6 py-1 text-xs bg-zinc-50 border border-zinc-200 rounded-lg focus:outline-none focus:border-zinc-400 w-44 sm:w-52"
             />
             {localSearch && (
@@ -1809,8 +2182,18 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
           <p className="text-xs text-zinc-400">
             {items.length === 0
               ? '在上方填入任意漫画网页链接，即可自动抓取完整预览图并独立保存到本地图库'
-              : '可尝试切换状态标签或清空关键词'}
+              : '可尝试切换状态、作者、标签或清空关键词'}
           </p>
+          {items.length > 0 && (statusFilter !== 'all' || authorFilters.length > 0 || tagFilters.length > 0 || localSearch.trim()) && (
+            <button
+              type="button"
+              onClick={resetAllFilters}
+              className="mt-2 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 text-white text-xs font-medium hover:bg-zinc-800 transition-colors"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>重置全部筛选</span>
+            </button>
+          )}
         </div>
       ) : (
         <div className="flex flex-wrap gap-4 items-stretch">
@@ -1825,7 +2208,10 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                 liveRatio={coverRatios[item.id]}
                 cacheVersion={coverVersions[coverId] || 0}
                 isCachedLocally={cachedCoverIds.has(coverId)}
+                isRefreshingCover={refreshingIds.has(item.id)}
                 isLinksMenuOpen={openLinksCardId === item.id}
+                selectedTags={tagFilters}
+                selectedAuthors={authorFilters}
                 onToggleLinksMenu={(id) => setOpenLinksCardId((cur) => (cur === id ? null : id))}
                 onAspectRatio={recordCoverRatio}
                 onOpenLink={handleOpenLink}
@@ -1833,7 +2219,9 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                   onUpdateItem({ ...it, favorite: !it.favorite, updatedAt: Date.now() })
                 }
                 onBumpProgress={handleBumpProgress}
-                onFilterByTag={(t) => setTagFilter((cur) => (cur === t ? 'all' : t))}
+                onFilterByTag={toggleFilterTag}
+                onFilterByAuthor={toggleFilterAuthor}
+                onRefreshCover={(it) => void handleRefreshItemCover(it)}
                 onOpenQuickAddLink={(it) => {
                   setQuickLinkTarget(it);
                   setQuickLinkLabel('');
@@ -1985,6 +2373,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                   url: primaryUrl,
                   links: cleanedExtras,
                   title: editingItem.title.trim(),
+                  author: (editingItem.author || '').trim() || undefined,
                   coverUrl: isDataCover ? '' : rawCover,
                   localCoverId: nextLocalCoverId,
                   coverAspectRatio:
@@ -2084,14 +2473,27 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                     </div>
                   </div>
 
-                  <div>
-                    <label className="block text-[11px] font-medium text-zinc-500 mb-1">漫画名称</label>
-                    <input
-                      type="text"
-                      value={editingItem.title}
-                      onChange={(e) => setEditingItem({ ...editingItem, title: e.target.value })}
-                      className="w-full px-2.5 py-1.5 bg-zinc-50 border border-zinc-200 rounded-lg focus:outline-none focus:border-pink-400 font-medium text-zinc-900"
-                    />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[11px] font-medium text-zinc-500 mb-1">漫画名称</label>
+                      <input
+                        type="text"
+                        value={editingItem.title}
+                        onChange={(e) => setEditingItem({ ...editingItem, title: e.target.value })}
+                        className="w-full px-2.5 py-1.5 bg-zinc-50 border border-zinc-200 rounded-lg focus:outline-none focus:border-pink-400 font-medium text-zinc-900"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-zinc-500 mb-1">作者</label>
+                      <input
+                        type="text"
+                        list="pure-manga-authors-list"
+                        value={editingItem.author || ''}
+                        onChange={(e) => setEditingItem({ ...editingItem, author: e.target.value })}
+                        placeholder="选填"
+                        className="w-full px-2.5 py-1.5 bg-zinc-50 border border-zinc-200 rounded-lg focus:outline-none focus:border-pink-400 text-zinc-900"
+                      />
+                    </div>
                   </div>
 
                   <div>
@@ -2314,13 +2716,43 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
               </div>
 
               <div>
-                <label className="block text-[11px] font-medium text-zinc-500 mb-1">标签（空格或逗号分隔）</label>
+                <label className="block text-[11px] font-medium text-zinc-500 mb-1">
+                  标签（支持多选下方已有标签，或空格/逗号分隔）
+                </label>
                 <input
                   type="text"
                   value={(editingItem.tags || []).join(' ')}
                   onChange={(e) => setEditingItem({ ...editingItem, tags: parseTags(e.target.value) })}
                   className="w-full px-2.5 py-1.5 bg-zinc-50 border border-zinc-200 rounded-lg focus:outline-none focus:border-pink-400"
                 />
+                {allTags.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap gap-1 max-h-20 overflow-y-auto">
+                    {allTags.map((t) => {
+                      const curTags = editingItem.tags || [];
+                      const selected = curTags.includes(t.tag);
+                      return (
+                        <button
+                          key={`edit-tag-${t.tag}`}
+                          type="button"
+                          onClick={() => {
+                            const nextTags = selected
+                              ? curTags.filter((x) => x !== t.tag)
+                              : [...curTags, t.tag];
+                            setEditingItem({ ...editingItem, tags: nextTags });
+                          }}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] border transition-colors ${
+                            selected
+                              ? 'bg-pink-600 text-white border-pink-600 font-medium'
+                              : 'bg-zinc-50 text-zinc-600 border-zinc-200 hover:border-pink-300 hover:text-pink-700'
+                          }`}
+                        >
+                          {selected && <Check className="w-2.5 h-2.5" />}
+                          <span>#{t.tag}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               <div>
@@ -2371,6 +2803,14 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
         }}
         onCancel={() => setPendingDelete(null)}
       />
+
+      {allAuthors.length > 0 && (
+        <datalist id="pure-manga-authors-list">
+          {allAuthors.map((a) => (
+            <option key={`datalist-author-${a.author}`} value={a.author} />
+          ))}
+        </datalist>
+      )}
     </div>
   );
 };

@@ -724,6 +724,119 @@ async fn cmd_delete_manga_cover(app: tauri::AppHandle, cover_id: String) -> Resu
     Ok(())
 }
 
+fn detect_image_ext_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return Some("jpg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("gif");
+    }
+    if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis")
+    {
+        return Some("avif");
+    }
+    None
+}
+
+#[tauri::command]
+async fn cmd_cache_remote_manga_cover(
+    app: tauri::AppHandle,
+    cover_id: String,
+    image_url: String,
+    page_url: String,
+) -> Result<MangaCoverPayload, String> {
+    let safe_id = sanitize_cover_id(&cover_id)?;
+    let img_trimmed = image_url.trim();
+    let img_lower = img_trimmed.to_ascii_lowercase();
+    if !img_lower.starts_with("http://") && !img_lower.starts_with("https://") {
+        return Err("仅支持 http/https 图片地址".to_string());
+    }
+
+    let base_dir = resolve_storage_dir(&app)?;
+    let covers_dir = base_dir.join("manga_covers");
+    fs::create_dir_all(&covers_dir).map_err(|e| format!("创建封面目录失败: {e}"))?;
+
+    let tmp_path = covers_dir.join(format!(".tmp_{safe_id}_{}.bin", std::process::id()));
+    let curl_bin = if cfg!(target_os = "windows") {
+        "curl.exe"
+    } else {
+        "curl"
+    };
+    let mut cmd = Command::new(curl_bin);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    cmd.args([
+        "-fsSL",
+        "--max-time",
+        "15",
+        "--max-filesize",
+        "8388608",
+        "-A",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+    ]);
+
+    let page_trimmed = page_url.trim();
+    let page_lower = page_trimmed.to_ascii_lowercase();
+    if page_lower.starts_with("http://") || page_lower.starts_with("https://") {
+        cmd.args(["-e", page_trimmed]);
+    }
+
+    let net_cfg = read_network_config_from_path(&base_dir.join(NETWORK_CFG_NAME))
+        .unwrap_or_else(find_startup_network_config);
+    if let Some(proxy) = sanitize_proxy_arg(&net_cfg.proxy_server) {
+        cmd.args(["--proxy", &proxy]);
+    }
+
+    cmd.arg("-o").arg(&tmp_path).arg(img_trimmed);
+
+    let output = cmd.output().map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("下载远程封面失败: {e}")
+    })?;
+
+    if !output.status.success() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err("远程封面下载返回异常状态".to_string());
+    }
+
+    let bytes = fs::read(&tmp_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("读取临时封面文件失败: {e}")
+    })?;
+    let _ = fs::remove_file(&tmp_path);
+
+    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+        return Err("下载的封面体积无效".to_string());
+    }
+
+    let Some(ext) = detect_image_ext_from_bytes(&bytes) else {
+        return Err("目标链接返回的不是受支持的图片格式".to_string());
+    };
+
+    for cand in ["webp", "jpg", "jpeg", "png", "gif", "avif"] {
+        let p = covers_dir.join(format!("{safe_id}.{cand}"));
+        if p.exists() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    let target = covers_dir.join(format!("{safe_id}.{ext}"));
+    fs::write(&target, &bytes).map_err(|e| format!("写入本地封面失败: {e}"))?;
+
+    Ok(MangaCoverPayload {
+        mime: mime_for_cover_ext(ext).to_string(),
+        data: bytes,
+    })
+}
+
 #[tauri::command]
 async fn cmd_get_storage_dir(app: tauri::AppHandle) -> Result<String, String> {
     let dir = resolve_storage_dir(&app)?;
@@ -2125,6 +2238,7 @@ pub fn run() {
             cmd_save_manga_cover,
             cmd_load_manga_cover,
             cmd_delete_manga_cover,
+            cmd_cache_remote_manga_cover,
             cmd_get_storage_dir,
             cmd_open_storage_dir,
             cmd_change_storage_dir,

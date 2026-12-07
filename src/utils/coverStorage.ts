@@ -233,12 +233,39 @@ export async function saveLocalCoverFromDataUrl(coverId: string, dataUrl: string
 export async function cacheRemoteCoverLocally(
   coverId: string,
   remoteUrl: string,
-  pageUrl = ''
+  pageUrl = '',
+  forceRefresh = false
 ): Promise<boolean> {
   if (!/^https?:\/\//i.test(remoteUrl)) return false;
+  if (forceRefresh) {
+    invalidateLocalCoverCache(coverId);
+  }
 
   const invoke = getTauriInvoke();
-  if (!invoke) {
+  if (invoke) {
+    try {
+      const payload = (await invoke('cmd_cache_remote_manga_cover', {
+        coverId,
+        imageUrl: remoteUrl,
+        pageUrl,
+      })) as { mime: string; data: number[] } | null;
+      if (payload && Array.isArray(payload.data) && payload.data.length > 0) {
+        const blob = new Blob([new Uint8Array(payload.data)], {
+          type: payload.mime || 'image/jpeg',
+        });
+        await idbPutCover({
+          id: coverId,
+          blob,
+          mime: blob.type,
+          updatedAt: Date.now(),
+        });
+        setMemoryCoverBlob(coverId, blob);
+        return true;
+      }
+    } catch {
+      // fall through to browser fetch fallback
+    }
+  } else {
     try {
       const saveRes = await fetch('/api/manga-covers/save', {
         method: 'POST',

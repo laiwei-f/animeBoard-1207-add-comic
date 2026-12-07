@@ -309,6 +309,7 @@ export interface PureMangaItem {
   url: string;
   links?: LinkItem[];
   title: string;
+  author?: string;
   coverUrl: string;
   localCoverId?: string;
   coverAspectRatio?: number;
