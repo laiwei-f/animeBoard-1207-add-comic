@@ -9,5 +9,7 @@ coverage/
 src-tauri/target/
 src-tauri/gen/
 release/
-data/
+/data/
+/.aistudio/
+/public/assets/aistudio/
 
