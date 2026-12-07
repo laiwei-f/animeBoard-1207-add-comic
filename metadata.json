@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix Remix 追番养肥看板 Pro-加一个纯漫画板块",
+  "description": "试试添加本子板块",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

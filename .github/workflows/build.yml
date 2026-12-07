@@ -1,0 +1,65 @@
+name: Build Anime Tracker Pro (Tauri Windows EXE)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          if (Test-Path package-lock.json) {
+            npm ci --legacy-peer-deps
+          } else {
+            npm install --legacy-peer-deps
+          }
+
+      - name: Generate rounded app icon from cover image (if present)
+        shell: powershell
+        run: ./scripts/prepare-cover-icon.ps1
+
+      - name: Type check
+        run: npm run lint
+
+      - name: Build Tauri portable Windows EXE
+        run: npm run tauri:build
+
+      - name: Prepare portable EXE artifact
+        shell: pwsh
+        run: |
+          $conf = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $ver = if ($conf.version) { $conf.version } else { "1.0.0" }
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Copy-Item "src-tauri/target/release/anime-tracker-pro.exe" "release/追番养肥看板Pro_v$ver.exe"
+          Get-Item "release/*.exe" | Format-List Name, Length
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: anime-tracker-pro-windows-exe
+          path: release/*.exe
+          if-no-files-found: error

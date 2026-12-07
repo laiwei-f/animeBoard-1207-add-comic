@@ -1,0 +1,423 @@
+import type { LinkItem, OpenerConfig } from '../types';
+
+export const LOCAL_OPEN_KEY = 'anime_tracker_local_open_mode';
+export const OPENER_KEY = 'anime_tracker_local_opener_cfg';
+
+export const NOVEL_EXTS = ['epub', 'mobi', 'azw', 'azw3', 'txt', 'pdf', 'fb2', 'djvu', 'umd', 'kfx'];
+export const COMIC_EXTS = ['cbz', 'cbr', 'cb7', 'cbt', 'zip', 'rar', '7z'];
+
+export function safeGetLS(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function safeSetLS(key: string, val: string): boolean {
+  try {
+    localStorage.setItem(key, val);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function loadOpenerConfig(): OpenerConfig {
+  try {
+    return Object.assign(
+      { novel: 'open', comic: 'open', archiveExe: '', novelExe: '', comicExe: '' },
+      JSON.parse(safeGetLS(OPENER_KEY) || '{}')
+    );
+  } catch {
+    return { novel: 'open', comic: 'open', archiveExe: '', novelExe: '', comicExe: '' };
+  }
+}
+
+export function isLocalPath(url?: string): boolean {
+  const u = String(url || '').trim();
+  return /^file:\/\//i.test(u) || /^[a-zA-Z]:[\\/]/.test(u) || /^\\\\/.test(u) || /^\//.test(u) || /^~\//.test(u);
+}
+
+export function safeHref(url?: string): string {
+  const u = String(url || '').trim();
+  if (!u) return '';
+  if (/^https?:\/\//i.test(u) || /^file:\/\//i.test(u)) return u;
+  if (/^[a-zA-Z]:[\\/]/.test(u)) return 'file:///' + encodeURI(u.replace(/\\/g, '/'));
+  if (/^\\\\/.test(u)) return 'file:' + encodeURI(u.replace(/\\/g, '/'));
+  if (/^\//.test(u)) return 'file://' + encodeURI(u);
+  if (/^~\//.test(u)) return '';
+  return `https://${u}`;
+}
+
+export function normalizeLinkList(obj?: { links?: LinkItem[]; url?: string } | null): LinkItem[] {
+  const out: LinkItem[] = [];
+  if (obj && Array.isArray(obj.links)) {
+    obj.links.forEach((l) => {
+      const url = String((l && l.url) || '').trim();
+      if (url) out.push({ label: String(l.label || '').trim(), url });
+    });
+  }
+  const legacy = String((obj && obj.url) || '').trim();
+  if (legacy && !out.some((l) => l.url === legacy)) out.unshift({ label: '', url: legacy });
+  return out;
+}
+
+export function toLocalPathForShell(url: string): string {
+  let u = String(url || '').trim();
+  if (/^file:\/\//i.test(u)) {
+    u = decodeURI(u.replace(/^file:\/\/\/?/i, ''));
+    if (/^[a-zA-Z]:/.test(u)) u = u.replace(/\//g, '\\');
+    else if (!u.startsWith('/')) u = '\\\\' + u.replace(/\//g, '\\');
+  }
+  return u;
+}
+
+export function encodeShellHex(path: string): string {
+  let out = '';
+  for (let i = 0; i < path.length; i++) {
+    out += path.charCodeAt(i).toString(16).padStart(4, '0');
+  }
+  return out;
+}
+
+export function localFileKind(url: string): { kind: 'novel' | 'comic' | 'folder' | 'other'; ext: string } {
+  const p = toLocalPathForShell(url).replace(/[\\/]+$/, '');
+  const m = p.match(/\.([a-z0-9]{1,5})$/i);
+  if (!m) return { kind: 'folder', ext: '' };
+  const ext = m[1].toLowerCase();
+  if (NOVEL_EXTS.includes(ext)) return { kind: 'novel', ext };
+  if (COMIC_EXTS.includes(ext)) return { kind: 'comic', ext };
+  return { kind: 'other', ext };
+}
+
+export function buildProtocolHref(action: string, path: string, exe = ''): string {
+  let href = `animeshelf:${action}/${encodeShellHex(path)}`;
+  if (exe) href += `/${encodeShellHex(exe)}`;
+  return href;
+}
+
+export function resolveOpenAction(
+  url: string,
+  openerCfg: OpenerConfig
+): { action: string; path: string; exe?: string; desc: string } {
+  const path = toLocalPathForShell(url);
+  const { kind } = localFileKind(url);
+  if (kind === 'novel') {
+    if (openerCfg.novel === 'custom' && openerCfg.novelExe) {
+      return { action: 'with', path, exe: openerCfg.novelExe, desc: '指定小说阅读程序' };
+    }
+    if (openerCfg.novel === 'openas') return { action: 'openas', path, desc: '打开方式' };
+    return { action: 'open', path, desc: '默认电子书阅读器' };
+  }
+  if (kind === 'comic') {
+    if (openerCfg.comic === 'archive' && openerCfg.archiveExe) {
+      return { action: 'with', path, exe: openerCfg.archiveExe, desc: '解压程序' };
+    }
+    if (openerCfg.comic === 'custom' && openerCfg.comicExe) {
+      return { action: 'with', path, exe: openerCfg.comicExe, desc: '指定漫画阅读程序' };
+    }
+    if (openerCfg.comic === 'openas') return { action: 'openas', path, desc: '打开方式' };
+    return { action: 'open', path, desc: '默认漫画阅读器 / 解压程序' };
+  }
+  if (kind === 'folder') return { action: 'open', path, desc: '资源管理器' };
+  return { action: 'open', path, desc: '默认程序' };
+}
+
+export function getTauriInvoke(): ((cmd: string, args?: Record<string, unknown>) => Promise<unknown>) | null {
+  const win = window as unknown as { __TAURI__?: { core?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> } } };
+  if (win.__TAURI__?.core?.invoke) return win.__TAURI__.core.invoke;
+  return null;
+}
+
+export const PLAYER_WINDOW_MODE_KEY = 'anime_tracker_player_window_mode';
+export const BROWSER_PLAYER_CFG_KEY = 'anime_tracker_browser_player_cfg';
+export type PlayerWindowMode = 'native_window' | 'browser_app' | 'modal_iframe';
+
+export interface DetectedBrowser {
+  id: string;
+  name: string;
+  exePath: string;
+  supportsAppMode: boolean;
+}
+
+export interface BrowserPlayerConfig {
+  browserId: string;
+  browserName: string;
+  browserExe: string;
+  appMode: boolean;
+  isolateCleanProfile: boolean;
+}
+
+export function getPlayerWindowMode(): PlayerWindowMode {
+  const v = safeGetLS(PLAYER_WINDOW_MODE_KEY);
+  if (v === 'modal_iframe') return 'modal_iframe';
+  if (v === 'browser_app') return 'browser_app';
+  return 'native_window';
+}
+
+export function setPlayerWindowMode(mode: PlayerWindowMode): void {
+  safeSetLS(PLAYER_WINDOW_MODE_KEY, mode);
+}
+
+export function getBrowserPlayerConfig(): BrowserPlayerConfig {
+  try {
+    const parsed = JSON.parse(safeGetLS(BROWSER_PLAYER_CFG_KEY) || '{}') as Partial<BrowserPlayerConfig>;
+    return {
+      browserId: String(parsed.browserId || 'auto'),
+      browserName: String(parsed.browserName || '自动优先 Brave / Edge'),
+      browserExe: String(parsed.browserExe || ''),
+      appMode: parsed.appMode !== false,
+      isolateCleanProfile: parsed.isolateCleanProfile !== false,
+    };
+  } catch {
+    return {
+      browserId: 'auto',
+      browserName: '自动优先 Brave / Edge',
+      browserExe: '',
+      appMode: true,
+      isolateCleanProfile: true,
+    };
+  }
+}
+
+export function setBrowserPlayerConfig(cfg: BrowserPlayerConfig): void {
+  safeSetLS(BROWSER_PLAYER_CFG_KEY, JSON.stringify(cfg));
+}
+
+export async function openTauriPlayerWindow(
+  url: string,
+  title: string,
+  onToast?: (msg: string) => void,
+  incognito = false
+): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  const href = safeHref(url);
+  if (!invoke || !href) return false;
+  try {
+    await invoke('cmd_open_player_window', { url: href, title, incognito });
+    return true;
+  } catch (err) {
+    onToast?.(`打开内置播放窗失败：${String(err)}`);
+    return false;
+  }
+}
+
+export async function openTauriBrowserWindow(
+  url: string,
+  onToast?: (msg: string) => void,
+  overrideCfg?: Partial<BrowserPlayerConfig>
+): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  const href = safeHref(url);
+  if (!invoke || !href) return false;
+  try {
+    const saved = getBrowserPlayerConfig();
+    let browserExe = (overrideCfg?.browserExe ?? saved.browserExe).trim();
+    let browserName = overrideCfg?.browserName ?? saved.browserName;
+    const appMode = overrideCfg?.appMode ?? saved.appMode;
+    const isolateCleanProfile = overrideCfg?.isolateCleanProfile ?? saved.isolateCleanProfile;
+
+    if (!browserExe) {
+      const detected = (await invoke('cmd_detect_browsers')) as DetectedBrowser[];
+      if (Array.isArray(detected) && detected.length > 0) {
+        const preferred =
+          detected.find((b) => b.id === 'brave') ||
+          detected.find((b) => b.id === 'edge') ||
+          detected[0];
+        browserExe = preferred.exePath;
+        browserName = preferred.name;
+      }
+    }
+
+    await invoke('cmd_open_in_browser', {
+      url: href,
+      browserExe,
+      appMode,
+      isolateCleanProfile,
+    });
+    if (browserExe) {
+      onToast?.(`已用 ${browserName}${appMode ? ' (纯净独立窗)' : ''} 打开播放`);
+    }
+    return true;
+  } catch (err) {
+    onToast?.(`启动指定浏览器播放失败：${String(err)}`);
+    return false;
+  }
+}
+
+export function launchProtocol(href: string): void {
+  const a = document.createElement('a');
+  a.href = href;
+  a.click();
+}
+
+export function openExternalOrLocalLink(
+  url: string,
+  localOpenMode: string,
+  openerCfg: OpenerConfig,
+  onToast: (msg: string) => void
+): void {
+  const invoke = getTauriInvoke();
+  if (isLocalPath(url)) {
+    const path = toLocalPathForShell(url);
+    if (invoke) {
+      const r = resolveOpenAction(url, openerCfg);
+      invoke('cmd_open_local_target', { path: r.path, action: r.action, exe: r.exe || '' }).catch((err) => {
+        onToast(`打开本地文件失败：${String(err)}`);
+      });
+      return;
+    }
+    if (localOpenMode === 'app') {
+      const r = resolveOpenAction(url, openerCfg);
+      launchProtocol(buildProtocolHref(r.action, r.path, r.exe));
+      onToast(`正在用${r.desc}打开：${path}`);
+    } else {
+      try {
+        if (navigator.clipboard) navigator.clipboard.writeText(path).catch(() => {});
+      } catch {
+        // ignore clipboard error
+      }
+      onToast(`已复制本地路径：${path}`);
+    }
+  } else {
+    const href = safeHref(url);
+    if (!href) return;
+    if (invoke) {
+      invoke('cmd_open_external_url', { url: href }).catch(() => {});
+    } else {
+      const a = document.createElement('a');
+      a.href = href;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.click();
+    }
+  }
+}
+
+export function openLocalWithAction(
+  url: string,
+  action: 'open' | 'archive' | 'openas' | 'reveal' | 'copy',
+  openerCfg: OpenerConfig,
+  onToast: (msg: string) => void
+): void {
+  const path = toLocalPathForShell(url);
+  if (action === 'copy') {
+    try {
+      if (navigator.clipboard) navigator.clipboard.writeText(path).catch(() => {});
+    } catch {
+      // ignore
+    }
+    onToast(`已复制路径：${path}`);
+    return;
+  }
+  let rustAct: string = action;
+  let exe = '';
+  if (action === 'archive') {
+    exe = openerCfg.archiveExe;
+    rustAct = 'with';
+    if (!exe) {
+      onToast('请先在「本地阅读设置」填写解压程序路径');
+      return;
+    }
+  }
+  const invoke = getTauriInvoke();
+  if (invoke) {
+    invoke('cmd_open_local_target', { path, action: rustAct, exe }).catch((err) => {
+      onToast(`操作失败：${String(err)}`);
+    });
+    return;
+  }
+  launchProtocol(buildProtocolHref(rustAct, path, exe));
+  const names: Record<string, string> = {
+    open: '默认程序',
+    openas: '打开方式',
+    reveal: '资源管理器',
+    with: '解压程序',
+  };
+  onToast(`正在用${names[rustAct] || '默认程序'}打开：${path}`);
+}
+
+export function buildHelperInstallCmd(): string {
+  const vbs = [
+    'Set a = WScript.Arguments',
+    'If a.Count = 0 Then WScript.Quit',
+    'u = a(0)',
+    'k = InStr(u, ":")',
+    'If k = 0 Then WScript.Quit',
+    'rest = Mid(u, k + 1)',
+    'parts = Split(rest, "/")',
+    'If UBound(parts) < 1 Then WScript.Quit',
+    'act = LCase(parts(0))',
+    'p = HexDec(parts(1))',
+    'exe = ""',
+    'If UBound(parts) >= 2 Then exe = HexDec(parts(2))',
+    'Set fso = CreateObject("Scripting.FileSystemObject")',
+    'Set sh = CreateObject("Shell.Application")',
+    'If Not (fso.FileExists(p) Or fso.FolderExists(p)) Then',
+    'MsgBox "File or folder not found:" & vbCrLf & p, 48, "AnimeShelf"',
+    'WScript.Quit',
+    'End If',
+    'Select Case act',
+    'Case "openas"',
+    'CreateObject("WScript.Shell").Run "rundll32.exe shell32.dll,OpenAs_RunDLL " & Chr(34) & p & Chr(34), 1, False',
+    'Case "reveal"',
+    'CreateObject("WScript.Shell").Run "explorer.exe /select," & Chr(34) & p & Chr(34), 1, False',
+    'Case "with"',
+    'If exe <> "" And fso.FileExists(exe) Then',
+    'sh.ShellExecute exe, Chr(34) & p & Chr(34), "", "open", 1',
+    'Else',
+    'MsgBox "Program not found:" & vbCrLf & exe, 48, "AnimeShelf"',
+    'End If',
+    'Case Else',
+    'sh.ShellExecute p, "", "", "open", 1',
+    'End Select',
+    'Function HexDec(h)',
+    'Dim r, i',
+    'r = ""',
+    'For i = 1 To Len(h) Step 4',
+    'r = r & ChrW(CLng("&H" & Mid(h, i, 4)))',
+    'Next',
+    'HexDec = r',
+    'End Function',
+  ];
+  const esc = (s: string) =>
+    s.replace(/\^/g, '^^').replace(/&/g, '^&').replace(/</g, '^<').replace(/>/g, '^>').replace(/\|/g, '^|').replace(/%/g, '%%');
+  const lines = [
+    '@echo off',
+    'chcp 65001 >nul',
+    'set "D=%APPDATA%\\AnimeShelf"',
+    'if not exist "%D%" mkdir "%D%"',
+    'type nul > "%D%\\open.vbs"',
+    ...vbs.map((l) => `echo ${esc(l)}>> "%D%\\open.vbs"`),
+    'reg add "HKCU\\Software\\Classes\\animeshelf" /ve /d "URL:AnimeShelf Local Open" /f >nul',
+    'reg add "HKCU\\Software\\Classes\\animeshelf" /v "URL Protocol" /d "" /f >nul',
+    'reg add "HKCU\\Software\\Classes\\animeshelf\\shell\\open\\command" /ve /d "wscript.exe \\"%D%\\open.vbs\\" \\"%%1\\"" /f >nul',
+    'echo.',
+    'echo [OK] AnimeShelf local opener installed: %D%\\open.vbs',
+    'echo You can now click local paths in the dashboard.',
+    'pause',
+  ];
+  return lines.join('\r\n') + '\r\n';
+}
+
+export function buildHelperUninstallCmd(): string {
+  return [
+    '@echo off',
+    'reg delete "HKCU\\Software\\Classes\\animeshelf" /f >nul 2>nul',
+    'del /q "%APPDATA%\\AnimeShelf\\open.vbs" >nul 2>nul',
+    'rmdir "%APPDATA%\\AnimeShelf" >nul 2>nul',
+    'echo [OK] AnimeShelf local opener removed.',
+    'pause',
+  ].join('\r\n') + '\r\n';
+}
+
+export function downloadTextFile(filename: string, text: string, mime = 'application/octet-stream'): void {
+  const blob = new Blob([text], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
