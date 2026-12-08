@@ -196,6 +196,360 @@ function mapPreviewTracks(rawTracks?: PreviewTrackPayload[]): AsmrTrackItem[] {
   }));
 }
 
+interface AsmrWorkCardProps {
+  item: PureAsmrItem;
+  safeCardHeight: number;
+  isCompactCard: boolean;
+  isVeryCompactCard: boolean;
+  liveRatio?: number;
+  cacheVersion: number;
+  isWorkCurrent: boolean;
+  isWorkPlaying: boolean;
+  isBatchingThis: boolean;
+  vaFilters: string[];
+  tagFilters: string[];
+  localOpenMode: string;
+  openerCfg: OpenerConfig;
+  onAspectRatio: (id: string, ratio: number) => void;
+  onOpenDetail: (id: string) => void;
+  onToggleFavorite: (item: PureAsmrItem) => void;
+  onPlayOrToggle: (item: PureAsmrItem, firstAudioTrack?: AsmrTrackItem) => void;
+  onToggleVaFilter: (va: string) => void;
+  onToggleTagFilter: (tg: string) => void;
+  onEdit: (item: PureAsmrItem) => void;
+  onRequestDelete: (item: PureAsmrItem) => void;
+  onToast: (msg: string) => void;
+}
+
+const AsmrWorkCard: React.FC<AsmrWorkCardProps> = ({
+  item,
+  safeCardHeight,
+  isCompactCard,
+  isVeryCompactCard,
+  liveRatio,
+  cacheVersion,
+  isWorkCurrent,
+  isWorkPlaying,
+  isBatchingThis,
+  vaFilters,
+  tagFilters,
+  localOpenMode,
+  openerCfg,
+  onAspectRatio,
+  onOpenDetail,
+  onToggleFavorite,
+  onPlayOrToggle,
+  onToggleVaFilter,
+  onToggleTagFilter,
+  onEdit,
+  onRequestDelete,
+  onToast,
+}) => {
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const [measuredBodyH, setMeasuredBodyH] = useState<number>(isCompactCard ? 108 : 134);
+
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (!el) return;
+    const measure = () => {
+      const h = Math.round(el.getBoundingClientRect().height);
+      if (h > 40) {
+        setMeasuredBodyH((prev) => (Math.abs(prev - h) > 1 ? h : prev));
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const obs = new ResizeObserver(measure);
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [
+    item.title,
+    item.circle,
+    item.voiceActors,
+    item.tags,
+    item.tracks.length,
+    isCompactCard,
+    isVeryCompactCard,
+    safeCardHeight,
+  ]);
+
+  const st = STATUS_STYLE[item.status] || STATUS_STYLE['想听'];
+  const audioTracks = item.tracks.filter((t) => t.kind === 'audio');
+  const subTracks = item.tracks.filter((t) => t.kind === 'subtitle');
+  const downloadedAudioCount = audioTracks.filter((t) => Boolean(t.localPath)).length;
+  const totalLocalBytes = item.tracks.reduce((acc, t) => acc + (t.downloadedBytes || 0), 0);
+  const firstAudioTrack = audioTracks[item.watchedTrackIdx || 0] || audioTracks[0];
+  const hasCvs = Boolean(item.voiceActors && item.voiceActors.length > 0);
+  const hasTags = Boolean(item.tags && item.tags.length > 0);
+  const isFavorited = isAsmrFavorited(item);
+
+  const previewH = Math.max(100, safeCardHeight - measuredBodyH);
+  const ratio = liveRatio || 4 / 3;
+  const idealWidth = Math.round(previewH * ratio);
+  const minW = isCompactCard ? 196 : 216;
+  const maxW = 780;
+  const dynamicCardWidth = Math.max(minW, Math.min(maxW, idealWidth));
+
+  return (
+    <article
+      style={{
+        width: `${dynamicCardWidth}px`,
+        maxWidth: '100%',
+        height: `${safeCardHeight}px`,
+      }}
+      className={`group bg-white border rounded-2xl overflow-hidden flex flex-col shrink-0 transition-[border-color,box-shadow] duration-200 shadow-xs hover:shadow-md ${
+        isWorkCurrent ? 'border-violet-400 ring-1 ring-violet-200' : 'border-zinc-200/90 hover:border-zinc-400'
+      }`}
+    >
+      {/* Flexible Cover Area scaling proportionally with custom card height */}
+      <div
+        onClick={() => onOpenDetail(item.id)}
+        className="relative flex-1 min-h-[100px] w-full bg-zinc-50 border-b border-zinc-100 overflow-hidden cursor-pointer flex items-center justify-center"
+      >
+        <AsmrCoverThumb
+          localCoverId={item.localCoverId || item.id}
+          coverUrl={item.coverUrl}
+          pageUrl={item.url}
+          title={item.title}
+          cacheVersion={cacheVersion}
+          compact={isVeryCompactCard}
+          fit="cover"
+          onAspectRatio={(r) => onAspectRatio(item.id, r)}
+          className="transition-transform duration-300 ease-out will-change-transform group-hover:scale-[1.04]"
+        />
+
+        {/* Top-left Status Badge */}
+        <span
+          className={`absolute top-2.5 left-2.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-medium shadow-xs backdrop-blur-xs ${st.badge}`}
+        >
+          <span className={`w-1.5 h-1.5 rounded-full ${st.dot}`} />
+          {item.status}
+        </span>
+
+        {/* Top-right Favorite Star */}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleFavorite(item);
+          }}
+          className={`absolute top-2.5 right-2.5 w-7 h-7 rounded-full flex items-center justify-center backdrop-blur-xs transition-colors ${
+            isFavorited
+              ? 'bg-amber-400 text-white shadow-xs'
+              : 'bg-black/40 text-white/90 hover:bg-black/65'
+          }`}
+          title={isFavorited ? '取消收藏' : '加入收藏'}
+        >
+          <Star className={`w-3.5 h-3.5 ${isFavorited ? 'fill-current' : ''}`} />
+        </button>
+
+        {/* Bottom-left RJ / Local indicator */}
+        <div className="pointer-events-none absolute bottom-2 left-2.5 flex items-center gap-1">
+          {item.rjCode && (
+            <span className="px-1.5 py-0.5 rounded bg-black/65 backdrop-blur-xs font-mono-num text-[10px] font-medium text-white">
+              {item.rjCode}
+            </span>
+          )}
+          {downloadedAudioCount > 0 && (
+            <span className="px-1.5 py-0.5 rounded bg-emerald-600/85 backdrop-blur-xs text-[10px] font-medium text-white">
+              已本地 {downloadedAudioCount}/{audioTracks.length}
+            </span>
+          )}
+        </div>
+
+        {/* Quick Hover Play Button */}
+        {firstAudioTrack && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onPlayOrToggle(item, firstAudioTrack);
+            }}
+            className={`absolute bottom-2 right-2.5 w-9 h-9 rounded-full flex items-center justify-center shadow-md transition-all ${
+              isWorkPlaying
+                ? 'bg-violet-600 text-white opacity-100'
+                : 'bg-zinc-900/85 hover:bg-violet-600 text-white opacity-0 group-hover:opacity-100'
+            }`}
+            title={isWorkPlaying ? '暂停播放' : '立即播放'}
+          >
+            {isWorkPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
+          </button>
+        )}
+      </div>
+
+      {/* Card Body */}
+      <div
+        ref={bodyRef}
+        className={`${
+          isCompactCard ? 'p-2.5 gap-1.5' : 'p-3.5 gap-2'
+        } shrink-0 flex flex-col justify-between bg-white`}
+      >
+        <div className="space-y-1 min-w-0">
+          <h3
+            onClick={() => onOpenDetail(item.id)}
+            className={`font-editorial text-[13px] font-bold text-zinc-900 leading-snug ${
+              isCompactCard ? 'line-clamp-1' : 'line-clamp-2'
+            } cursor-pointer hover:text-violet-700 transition-colors`}
+            title={item.title}
+          >
+            {item.title}
+          </h3>
+
+          {/* Circle & Clickable CV Multi-Filter Pills */}
+          {(item.circle || hasCvs) && (
+            <div className="flex items-center gap-1 flex-wrap max-h-[22px] overflow-hidden text-[11px] text-zinc-500">
+              {item.circle && (
+                <span className="font-medium text-zinc-700 truncate max-w-[120px]">{item.circle}</span>
+              )}
+              {item.circle && hasCvs && <span className="text-zinc-300">·</span>}
+              {hasCvs &&
+                item.voiceActors!.slice(0, 3).map((va) => {
+                  const clean = va.trim();
+                  const selected = vaFilters.includes(clean);
+                  return (
+                    <button
+                      key={clean}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleVaFilter(clean);
+                      }}
+                      className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] transition-colors truncate max-w-[110px] ${
+                        selected
+                          ? 'bg-violet-600 text-white font-medium'
+                          : 'bg-zinc-100 hover:bg-violet-50 text-zinc-600 hover:text-violet-700'
+                      }`}
+                      title={selected ? `取消筛选声优：${clean}` : `添加声优筛选：${clean}`}
+                    >
+                      <Mic className={`w-2.5 h-2.5 shrink-0 ${selected ? 'opacity-90' : 'opacity-60'}`} />
+                      <span className="truncate">{clean}</span>
+                    </button>
+                  );
+                })}
+            </div>
+          )}
+
+          {/* Clickable Tag Multi-Filter Pills */}
+          {hasTags && !isVeryCompactCard && (
+            <div className="flex items-center gap-1 flex-wrap max-h-[22px] overflow-hidden">
+              {item.tags.slice(0, 4).map((tg) => {
+                const clean = tg.trim();
+                const selected = tagFilters.includes(clean);
+                return (
+                  <button
+                    key={clean}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleTagFilter(clean);
+                    }}
+                    className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] transition-colors truncate max-w-[100px] ${
+                      selected
+                        ? 'bg-sky-600 text-white font-medium'
+                        : 'bg-zinc-100 hover:bg-sky-50 text-zinc-500 hover:text-sky-700'
+                    }`}
+                    title={selected ? `取消筛选标签：${clean}` : `添加标签筛选：${clean}`}
+                  >
+                    <Tag className={`w-2.5 h-2.5 shrink-0 ${selected ? 'opacity-90' : 'opacity-50'}`} />
+                    <span className="truncate">{clean}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Tracks & Actions Footer */}
+        <div className="pt-1.5 border-t border-zinc-100 space-y-1.5">
+          <div className="flex items-center justify-between text-[11px] text-zinc-500 font-mono-num">
+            <span>
+              {audioTracks.length} 音轨
+              {subTracks.length > 0 ? ` · ${subTracks.length} 字幕` : ''}
+            </span>
+            <span className="truncate max-w-[110px]">
+              {totalLocalBytes > 0
+                ? `本地 ${formatBytes(totalLocalBytes)}`
+                : item.siteName || '在线资源'}
+            </span>
+          </div>
+
+          <div className="flex items-center justify-between gap-1">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => onPlayOrToggle(item, firstAudioTrack)}
+                className={`inline-flex items-center gap-1 ${
+                  isCompactCard ? 'px-2 py-1' : 'px-2.5 py-1'
+                } rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  isWorkPlaying
+                    ? 'bg-violet-600 text-white'
+                    : 'bg-zinc-900 hover:bg-violet-700 text-white'
+                }`}
+              >
+                {isWorkPlaying ? (
+                  <>
+                    <Pause className="w-3 h-3" />
+                    <span>播放中</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="w-3 h-3" />
+                    <span>{item.watchedTrackIdx ? `续播 #${item.watchedTrackIdx + 1}` : '试听'}</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onOpenDetail(item.id)}
+                className={`inline-flex items-center gap-1 ${
+                  isCompactCard ? 'px-2 py-1' : 'px-2.5 py-1'
+                } rounded-lg border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-[11px] font-medium text-zinc-700 transition-colors whitespace-nowrap`}
+              >
+                {isBatchingThis ? (
+                  <Loader2 className="w-3 h-3 animate-spin text-violet-600" />
+                ) : (
+                  <Download className="w-3 h-3 text-emerald-600" />
+                )}
+                <span>{isCompactCard ? '音轨' : '音轨/下载'}</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-0.5 text-zinc-400 shrink-0">
+              {item.url && safeHref(item.url) && (
+                <button
+                  type="button"
+                  onClick={() => openExternalOrLocalLink(item.url, localOpenMode, openerCfg, onToast)}
+                  className="p-1 hover:text-violet-600 transition-colors"
+                  title="打开源网页"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onEdit(item)}
+                className="p-1 hover:text-sky-600 transition-colors"
+                title="编辑作品信息"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onRequestDelete(item)}
+                className="p-1 hover:text-rose-600 transition-colors"
+                title="删除"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </article>
+  );
+};
+
 export const AsmrView: React.FC<AsmrViewProps> = ({
   items,
   globalSearchQuery = '',
@@ -259,10 +613,20 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
   const [heightMenuOpen, setHeightMenuOpen] = useState(false);
   const heightMenuRef = useRef<HTMLDivElement | null>(null);
 
-  // Cover cache tracking
+  // Cover cache & live aspect ratio tracking
+  const [coverRatios, setCoverRatios] = useState<Record<string, number>>({});
   const [cachedCoverIds, setCachedCoverIds] = useState<Set<string>>(() => new Set());
   const [coverVersions, setCoverVersions] = useState<Record<string, number>>({});
   const [isSyncingCovers, setIsSyncingCovers] = useState(false);
+
+  const recordCoverRatio = (itemId: string, ratio: number) => {
+    if (!Number.isFinite(ratio) || ratio <= 0) return;
+    setCoverRatios((prev) => {
+      const existing = prev[itemId];
+      if (existing && Math.abs(existing - ratio) < 0.01) return prev;
+      return { ...prev, [itemId]: ratio };
+    });
+  };
 
   // Detail modal, download progress, manual track add, subtitle preview
   const [detailWorkId, setDetailWorkId] = useState<string | null>(null);
@@ -1757,6 +2121,10 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                       })}
                     </div>
                   </div>
+
+                  <p className="text-[11px] text-zinc-400 leading-relaxed pt-1 border-t border-zinc-100">
+                    卡片横向宽度会按实际封面比例铺满至卡片左右边界，完整显示画面不留白边。
+                  </p>
                 </div>
               )}
             </div>
@@ -1858,290 +2226,52 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
           )}
         </div>
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-          {displayedItems.map((item) => {
-            const st = STATUS_STYLE[item.status] || STATUS_STYLE['想听'];
-            const audioTracks = item.tracks.filter((t) => t.kind === 'audio');
-            const subTracks = item.tracks.filter((t) => t.kind === 'subtitle');
-            const downloadedAudioCount = audioTracks.filter((t) => Boolean(t.localPath)).length;
-            const totalLocalBytes = item.tracks.reduce((acc, t) => acc + (t.downloadedBytes || 0), 0);
-            const isWorkPlaying = activeWorkId === item.id && isPlaying;
-            const isWorkCurrent = activeWorkId === item.id;
-            const firstAudioTrack = audioTracks[item.watchedTrackIdx || 0] || audioTracks[0];
-            const isBatchingThis = batchProgress?.workId === item.id;
-            const hasCvs = Boolean(item.voiceActors && item.voiceActors.length > 0);
-            const hasTags = Boolean(item.tags && item.tags.length > 0);
-
-            return (
-              <article
-                key={item.id}
-                style={{ height: `${safeCardHeight}px` }}
-                className={`group bg-white border rounded-2xl overflow-hidden flex flex-col transition-all duration-200 shadow-xs hover:shadow-md ${
-                  isWorkCurrent ? 'border-violet-400 ring-1 ring-violet-200' : 'border-zinc-200/90 hover:border-zinc-400'
-                }`}
-              >
-                {/* Flexible Cover Area scaling with custom card height */}
-                <div
-                  onClick={() => setDetailWorkId(item.id)}
-                  className="relative flex-1 min-h-[100px] w-full bg-zinc-100 border-b border-zinc-100 overflow-hidden cursor-pointer"
-                >
-                  <div className="absolute inset-0">
-                    <AsmrCoverThumb
-                      localCoverId={item.localCoverId || item.id}
-                      coverUrl={item.coverUrl}
-                      pageUrl={item.url}
-                      title={item.title}
-                      cacheVersion={coverVersions[item.localCoverId || item.id] || 0}
-                      compact={isVeryCompactCard}
-                      className="transition-transform duration-300 group-hover:scale-[1.04]"
-                    />
-                  </div>
-
-                  {/* Top-left Status Badge */}
-                  <span
-                    className={`absolute top-2.5 left-2.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-medium shadow-xs backdrop-blur-xs ${st.badge}`}
-                  >
-                    <span className={`w-1.5 h-1.5 rounded-full ${st.dot}`} />
-                    {item.status}
-                  </span>
-
-                  {/* Top-right Favorite Star */}
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      const nextFav = !isAsmrFavorited(item);
-                      onUpdateItem({
-                        ...item,
-                        favorite: nextFav,
-                        status: !nextFav && item.status === '收藏' ? '想听' : item.status,
-                        updatedAt: Date.now(),
-                      });
-                    }}
-                    className={`absolute top-2.5 right-2.5 w-7 h-7 rounded-full flex items-center justify-center backdrop-blur-xs transition-colors ${
-                      isAsmrFavorited(item)
-                        ? 'bg-amber-400 text-white shadow-xs'
-                        : 'bg-black/40 text-white/90 hover:bg-black/65'
-                    }`}
-                    title={isAsmrFavorited(item) ? '取消收藏' : '加入收藏'}
-                  >
-                    <Star className={`w-3.5 h-3.5 ${isAsmrFavorited(item) ? 'fill-current' : ''}`} />
-                  </button>
-
-                  {/* Bottom-left RJ / Local indicator */}
-                  <div className="pointer-events-none absolute bottom-2 left-2.5 flex items-center gap-1">
-                    {item.rjCode && (
-                      <span className="px-1.5 py-0.5 rounded bg-black/65 backdrop-blur-xs font-mono-num text-[10px] font-medium text-white">
-                        {item.rjCode}
-                      </span>
-                    )}
-                    {downloadedAudioCount > 0 && (
-                      <span className="px-1.5 py-0.5 rounded bg-emerald-600/85 backdrop-blur-xs text-[10px] font-medium text-white">
-                        已本地 {downloadedAudioCount}/{audioTracks.length}
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Quick Hover Play Button */}
-                  {firstAudioTrack && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (isWorkCurrent) onTogglePlay();
-                        else onPlayTrack(item, firstAudioTrack);
-                      }}
-                      className={`absolute bottom-2 right-2.5 w-9 h-9 rounded-full flex items-center justify-center shadow-md transition-all ${
-                        isWorkPlaying
-                          ? 'bg-violet-600 text-white opacity-100'
-                          : 'bg-zinc-900/85 hover:bg-violet-600 text-white opacity-0 group-hover:opacity-100'
-                      }`}
-                      title={isWorkPlaying ? '暂停播放' : '立即播放'}
-                    >
-                      {isWorkPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
-                    </button>
-                  )}
-                </div>
-
-                {/* Card Body */}
-                <div
-                  className={`${
-                    isCompactCard ? 'p-2.5 gap-1.5' : 'p-3.5 gap-2'
-                  } shrink-0 flex flex-col justify-between bg-white`}
-                >
-                  <div className="space-y-1 min-w-0">
-                    <h3
-                      onClick={() => setDetailWorkId(item.id)}
-                      className={`font-editorial text-[13px] font-bold text-zinc-900 leading-snug ${
-                        isCompactCard ? 'line-clamp-1' : 'line-clamp-2'
-                      } cursor-pointer hover:text-violet-700 transition-colors`}
-                      title={item.title}
-                    >
-                      {item.title}
-                    </h3>
-
-                    {/* Circle & Clickable CV Multi-Filter Pills */}
-                    {(item.circle || hasCvs) && (
-                      <div className="flex items-center gap-1 flex-wrap max-h-[22px] overflow-hidden text-[11px] text-zinc-500">
-                        {item.circle && (
-                          <span className="font-medium text-zinc-700 truncate max-w-[120px]">{item.circle}</span>
-                        )}
-                        {item.circle && hasCvs && <span className="text-zinc-300">·</span>}
-                        {hasCvs &&
-                          item.voiceActors!.slice(0, 3).map((va) => {
-                            const clean = va.trim();
-                            const selected = vaFilters.includes(clean);
-                            return (
-                              <button
-                                key={clean}
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  toggleVaFilter(clean);
-                                }}
-                                className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] transition-colors truncate max-w-[110px] ${
-                                  selected
-                                    ? 'bg-violet-600 text-white font-medium'
-                                    : 'bg-zinc-100 hover:bg-violet-50 text-zinc-600 hover:text-violet-700'
-                                }`}
-                                title={selected ? `取消筛选声优：${clean}` : `添加声优筛选：${clean}`}
-                              >
-                                <Mic className={`w-2.5 h-2.5 shrink-0 ${selected ? 'opacity-90' : 'opacity-60'}`} />
-                                <span className="truncate">{clean}</span>
-                              </button>
-                            );
-                          })}
-                      </div>
-                    )}
-
-                    {/* Clickable Tag Multi-Filter Pills */}
-                    {hasTags && !isVeryCompactCard && (
-                      <div className="flex items-center gap-1 flex-wrap max-h-[22px] overflow-hidden">
-                        {item.tags.slice(0, 4).map((tg) => {
-                          const clean = tg.trim();
-                          const selected = tagFilters.includes(clean);
-                          return (
-                            <button
-                              key={clean}
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleTagFilter(clean);
-                              }}
-                              className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] transition-colors truncate max-w-[100px] ${
-                                selected
-                                  ? 'bg-sky-600 text-white font-medium'
-                                  : 'bg-zinc-100 hover:bg-sky-50 text-zinc-500 hover:text-sky-700'
-                              }`}
-                              title={selected ? `取消筛选标签：${clean}` : `添加标签筛选：${clean}`}
-                            >
-                              <Tag className={`w-2.5 h-2.5 shrink-0 ${selected ? 'opacity-90' : 'opacity-50'}`} />
-                              <span className="truncate">{clean}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Tracks & Actions Footer */}
-                  <div className="pt-1.5 border-t border-zinc-100 space-y-1.5">
-                    <div className="flex items-center justify-between text-[11px] text-zinc-500 font-mono-num">
-                      <span>
-                        {audioTracks.length} 音轨
-                        {subTracks.length > 0 ? ` · ${subTracks.length} 字幕` : ''}
-                      </span>
-                      <span className="truncate max-w-[120px]">
-                        {totalLocalBytes > 0
-                          ? `本地 ${formatBytes(totalLocalBytes)}`
-                          : item.siteName || '在线资源'}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-1.5">
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (firstAudioTrack) {
-                              if (isWorkCurrent) onTogglePlay();
-                              else onPlayTrack(item, firstAudioTrack);
-                            } else {
-                              setDetailWorkId(item.id);
-                            }
-                          }}
-                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors ${
-                            isWorkPlaying
-                              ? 'bg-violet-600 text-white'
-                              : 'bg-zinc-900 hover:bg-violet-700 text-white'
-                          }`}
-                        >
-                          {isWorkPlaying ? (
-                            <>
-                              <Pause className="w-3 h-3" />
-                              <span>播放中</span>
-                            </>
-                          ) : (
-                            <>
-                              <Play className="w-3 h-3" />
-                              <span>{item.watchedTrackIdx ? `续播 #${item.watchedTrackIdx + 1}` : '试听'}</span>
-                            </>
-                          )}
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => setDetailWorkId(item.id)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-[11px] font-medium text-zinc-700 transition-colors"
-                        >
-                          {isBatchingThis ? (
-                            <Loader2 className="w-3 h-3 animate-spin text-violet-600" />
-                          ) : (
-                            <Download className="w-3 h-3 text-emerald-600" />
-                          )}
-                          <span>音轨/下载</span>
-                        </button>
-                      </div>
-
-                      <div className="flex items-center gap-0.5 text-zinc-400">
-                        {item.url && safeHref(item.url) && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              openExternalOrLocalLink(item.url, localOpenMode, openerCfg, onToast)
-                            }
-                            className="p-1 hover:text-violet-600 transition-colors"
-                            title="打开源网页"
-                          >
-                            <ExternalLink className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setEditingItem({ ...item })}
-                          className="p-1 hover:text-sky-600 transition-colors"
-                          title="编辑作品信息"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setPendingDelete(item);
-                            setDeleteLocalWithItem(false);
-                          }}
-                          className="p-1 hover:text-rose-600 transition-colors"
-                          title="删除"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </article>
-            );
-          })}
+        <div className="flex flex-wrap gap-4 items-stretch">
+          {displayedItems.map((item) => (
+            <AsmrWorkCard
+              key={item.id}
+              item={item}
+              safeCardHeight={safeCardHeight}
+              isCompactCard={isCompactCard}
+              isVeryCompactCard={isVeryCompactCard}
+              liveRatio={coverRatios[item.id]}
+              cacheVersion={coverVersions[item.localCoverId || item.id] || 0}
+              isWorkCurrent={activeWorkId === item.id}
+              isWorkPlaying={activeWorkId === item.id && isPlaying}
+              isBatchingThis={batchProgress?.workId === item.id}
+              vaFilters={vaFilters}
+              tagFilters={tagFilters}
+              localOpenMode={localOpenMode}
+              openerCfg={openerCfg}
+              onAspectRatio={recordCoverRatio}
+              onOpenDetail={(id) => setDetailWorkId(id)}
+              onToggleFavorite={(it) => {
+                const nextFav = !isAsmrFavorited(it);
+                onUpdateItem({
+                  ...it,
+                  favorite: nextFav,
+                  status: !nextFav && it.status === '收藏' ? '想听' : it.status,
+                  updatedAt: Date.now(),
+                });
+              }}
+              onPlayOrToggle={(it, firstAudioTrack) => {
+                if (firstAudioTrack) {
+                  if (activeWorkId === it.id) onTogglePlay();
+                  else onPlayTrack(it, firstAudioTrack);
+                } else {
+                  setDetailWorkId(it.id);
+                }
+              }}
+              onToggleVaFilter={toggleVaFilter}
+              onToggleTagFilter={toggleTagFilter}
+              onEdit={(it) => setEditingItem({ ...it })}
+              onRequestDelete={(it) => {
+                setPendingDelete(it);
+                setDeleteLocalWithItem(false);
+              }}
+              onToast={onToast}
+            />
+          ))}
         </div>
       )}
 

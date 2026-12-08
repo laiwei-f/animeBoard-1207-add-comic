@@ -15,6 +15,8 @@ interface AsmrCoverThumbProps {
   cacheVersion?: number;
   className?: string;
   compact?: boolean;
+  fit?: 'cover' | 'contain';
+  onAspectRatio?: (ratio: number) => void;
 }
 
 function normalizeUrl(src?: string): string {
@@ -41,6 +43,8 @@ export const AsmrCoverThumb: React.FC<AsmrCoverThumbProps> = ({
   cacheVersion = 0,
   className = '',
   compact = false,
+  fit = 'cover',
+  onAspectRatio,
 }) => {
   const isTauriEnv = Boolean(getTauriInvoke());
   const initialCached = localCoverId ? getCachedLocalCoverUrl(localCoverId) : '';
@@ -159,12 +163,18 @@ export const AsmrCoverThumb: React.FC<AsmrCoverThumbProps> = ({
       referrerPolicy="no-referrer"
       loading="lazy"
       decoding="async"
+      onLoad={(e) => {
+        const img = e.currentTarget;
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          onAspectRatio?.(img.naturalWidth / img.naturalHeight);
+        }
+      }}
       onError={() => {
         if (stage === 'local') setStage(safeDirect ? 'direct' : 'failed');
         else if (stage === 'direct' && isRemoteHttp) setStage('proxy');
         else setStage('failed');
       }}
-      className={`w-full h-full object-cover ${className}`}
+      className={`w-full h-full ${fit === 'contain' ? 'object-contain' : 'object-cover'} ${className}`}
     />
   );
 };
