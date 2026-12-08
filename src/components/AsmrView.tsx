@@ -136,6 +136,10 @@ const STATUS_STYLE: Record<PureAsmrStatus, { dot: string; badge: string }> = {
   搁置: { dot: 'bg-zinc-400', badge: 'bg-zinc-100/95 text-zinc-600 border-zinc-200' },
 };
 
+function isAsmrFavorited(item: PureAsmrItem): boolean {
+  return Boolean(item.favorite || item.status === '收藏');
+}
+
 function sanitizeFolderName(raw: string): string {
   return String(raw || '')
     .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
@@ -425,6 +429,8 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
       if (statusFilter === 'localOnly') {
         const hasLocal = it.tracks.some((t) => Boolean(t.localPath));
         if (!hasLocal) return false;
+      } else if (statusFilter === '收藏') {
+        if (!isAsmrFavorited(it)) return false;
       } else if (statusFilter !== 'all' && it.status !== statusFilter) {
         return false;
       }
@@ -1365,7 +1371,7 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                   { key: 'all', label: `全部 (${items.length})` },
                   ...STATUS_OPTIONS.map((st) => ({
                     key: st,
-                    label: `${st} (${items.filter((i) => i.status === st).length})`,
+                    label: `${st} (${items.filter((i) => (st === '收藏' ? isAsmrFavorited(i) : i.status === st)).length})`,
                   })),
                   {
                     key: 'localOnly',
@@ -1904,20 +1910,22 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
+                      const nextFav = !isAsmrFavorited(item);
                       onUpdateItem({
                         ...item,
-                        favorite: !item.favorite,
+                        favorite: nextFav,
+                        status: !nextFav && item.status === '收藏' ? '想听' : item.status,
                         updatedAt: Date.now(),
                       });
                     }}
                     className={`absolute top-2.5 right-2.5 w-7 h-7 rounded-full flex items-center justify-center backdrop-blur-xs transition-colors ${
-                      item.favorite
+                      isAsmrFavorited(item)
                         ? 'bg-amber-400 text-white shadow-xs'
                         : 'bg-black/40 text-white/90 hover:bg-black/65'
                     }`}
-                    title={item.favorite ? '取消收藏' : '加入收藏'}
+                    title={isAsmrFavorited(item) ? '取消收藏' : '加入收藏'}
                   >
-                    <Star className={`w-3.5 h-3.5 ${item.favorite ? 'fill-current' : ''}`} />
+                    <Star className={`w-3.5 h-3.5 ${isAsmrFavorited(item) ? 'fill-current' : ''}`} />
                   </button>
 
                   {/* Bottom-left RJ / Local indicator */}
@@ -2201,13 +2209,20 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                     </div>
                     <select
                       value={detailWork.status}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const nextStatus = e.target.value as PureAsmrStatus;
                         onUpdateItem({
                           ...detailWork,
-                          status: e.target.value as PureAsmrStatus,
+                          status: nextStatus,
+                          favorite:
+                            nextStatus === '收藏'
+                              ? true
+                              : detailWork.status === '收藏'
+                              ? false
+                              : detailWork.favorite,
                           updatedAt: Date.now(),
-                        })
-                      }
+                        });
+                      }}
                       className="px-2.5 py-1 rounded-lg border border-zinc-200 bg-white font-medium text-zinc-700"
                     >
                       {STATUS_OPTIONS.map((st) => (
@@ -2668,9 +2683,19 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                   <label className="block text-[11px] text-zinc-500 mb-1">状态</label>
                   <select
                     value={editingItem.status}
-                    onChange={(e) =>
-                      setEditingItem({ ...editingItem, status: e.target.value as PureAsmrStatus })
-                    }
+                    onChange={(e) => {
+                      const nextStatus = e.target.value as PureAsmrStatus;
+                      setEditingItem({
+                        ...editingItem,
+                        status: nextStatus,
+                        favorite:
+                          nextStatus === '收藏'
+                            ? true
+                            : editingItem.status === '收藏'
+                            ? false
+                            : editingItem.favorite,
+                      });
+                    }}
                     className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200"
                   >
                     {STATUS_OPTIONS.map((st) => (
