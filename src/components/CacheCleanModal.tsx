@@ -21,6 +21,7 @@ interface CacheStatsResult {
   browserCacheBytes: number;
   coversBytes: number;
   cleanableCacheBytes: number;
+  autoCleanOnExit: boolean;
 }
 
 interface CacheClearResult {
@@ -58,6 +59,7 @@ export const CacheCleanModal: React.FC<CacheCleanModalProps> = ({
   const invoke = getTauriInvoke();
   const [stats, setStats] = useState<CacheStatsResult | null>(null);
   const [loadingStats, setLoadingStats] = useState(false);
+  const [savingAutoClean, setSavingAutoClean] = useState(false);
   const [cleaningMode, setCleaningMode] = useState<null | 'quick' | 'restart' | 'full_reset'>(null);
   const [confirmFullReset, setConfirmFullReset] = useState(false);
 
@@ -150,6 +152,24 @@ export const CacheCleanModal: React.FC<CacheCleanModalProps> = ({
       await invoke('cmd_open_storage_dir');
     } catch (err) {
       onToast(`打开存储目录失败：${String(err)}`);
+    }
+  };
+
+  const handleToggleAutoClean = async (nextVal: boolean) => {
+    if (!invoke) return;
+    setSavingAutoClean(true);
+    try {
+      await invoke('cmd_save_cache_config', { autoCleanOnExit: nextVal });
+      setStats((prev) => (prev ? { ...prev, autoCleanOnExit: nextVal } : prev));
+      onToast(
+        nextVal
+          ? '已开启：每次关闭软件后将自动释放 WebView2 网页缓存（保留登录态与书库）'
+          : '已关闭退出自动清理，仍可随时手动一键清理'
+      );
+    } catch (err) {
+      onToast(`保存自动清理设置失败：${String(err)}`);
+    } finally {
+      setSavingAutoClean(false);
     }
   };
 
@@ -257,6 +277,32 @@ export const CacheCleanModal: React.FC<CacheCleanModalProps> = ({
                 </div>
               </div>
 
+              {/* Auto-clean on Exit Setting */}
+              <div className="border border-teal-200/90 rounded-xl p-3.5 bg-teal-50/45 flex items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-zinc-900">关闭软件后自动释放缓存</div>
+                  <p className="text-[11px] text-zinc-600 leading-relaxed">
+                    开启后，每次退出程序并在 WebView2 解除文件锁的瞬间，自动在后台静默清理网页、JS 与显卡着色器缓存（不删登录 Cookie、书库与封面）。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={stats ? stats.autoCleanOnExit : true}
+                  disabled={savingAutoClean || isBusy || !stats}
+                  onClick={() => void handleToggleAutoClean(!(stats ? stats.autoCleanOnExit : true))}
+                  className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 focus:outline-none disabled:opacity-50 ${
+                    (stats ? stats.autoCleanOnExit : true) ? 'bg-teal-600' : 'bg-zinc-300'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-sm ring-0 transition duration-200 ${
+                      (stats ? stats.autoCleanOnExit : true) ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
               {/* Primary Recommended Action */}
               <div className="space-y-2">
                 <button
@@ -273,7 +319,7 @@ export const CacheCleanModal: React.FC<CacheCleanModalProps> = ({
                   <span>
                     {cleaningMode === 'restart'
                       ? '正在保存书库并重启清理缓存…'
-                      : `一键清理网页缓存并重启（推荐 · 约可释放 ${formatBytes(stats?.cleanableCacheBytes || 0)}）`}
+                      : `一键清理网页缓存并重启（立即释放 · 约 ${formatBytes(stats?.cleanableCacheBytes || 0)}）`}
                   </span>
                 </button>
                 <p className="text-[11px] text-zinc-500 leading-relaxed px-1">
@@ -291,7 +337,7 @@ export const CacheCleanModal: React.FC<CacheCleanModalProps> = ({
                   <span>
                     {cleaningMode === 'quick'
                       ? '正在清理未占用缓存…'
-                      : '仅清理当前未占用缓存（不重启，被内核锁定的部分延后至下次启动）'}
+                      : '仅清理当前未占用缓存（不重启，剩余部分关闭软件后自动清完）'}
                   </span>
                 </button>
               </div>

@@ -14,11 +14,13 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const DATA_FILE_NAME: &str = "anime_tracker_data.json";
 const NETWORK_CFG_NAME: &str = "network_config.json";
+const CACHE_CFG_NAME: &str = "cache_config.json";
 const STORAGE_CFG_NAME: &str = "storage_dir.txt";
 const PENDING_CACHE_CLEAN_FILE: &str = ".pending_webview_clean";
 const PORTABLE_FOLDER_NAME: &str = "AnimeTrackerData";
 #[allow(dead_code)]
 const APP_IDENTIFIER: &str = "com.animetracker.pro";
+static IS_RESTARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn contained_fullscreen_script(only_subframes: bool) -> String {
     let template = r#"
@@ -285,6 +287,20 @@ impl Default for NetworkConfig {
             block_webrtc_leak: true,
             prevent_dns_leak: true,
             ignore_cert_errors: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CacheConfig {
+    pub auto_clean_on_exit: bool,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            auto_clean_on_exit: true,
         }
     }
 }
@@ -706,6 +722,105 @@ fn execute_webview_clean_on_disk(storage_dir: &Path, mode: &str) -> bool {
         clean_chromium_user_data_caches(&webview_dir);
         clean_clean_browser_profiles(storage_dir);
         measure_chromium_user_data_cache_bytes(&webview_dir) == 0
+    }
+}
+
+fn read_cache_config_from_dir(dir: &Path) -> CacheConfig {
+    let path = dir.join(CACHE_CFG_NAME);
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(cfg) = serde_json::from_str::<CacheConfig>(&raw) {
+            return cfg;
+        }
+    }
+    CacheConfig::default()
+}
+
+fn try_run_deferred_cache_clean_from_args() -> bool {
+    let mut args = std::env::args_os();
+    let _exe = args.next();
+    let Some(flag) = args.next() else {
+        return false;
+    };
+    if flag != "--deferred-cache-clean" {
+        return false;
+    }
+    let Some(dir_os) = args.next() else {
+        return true;
+    };
+    let mode = args
+        .next()
+        .map(|m| m.to_string_lossy().to_string())
+        .unwrap_or_else(|| "cache_only".to_string());
+    let storage_dir = PathBuf::from(dir_os);
+    let effective_mode = if mode == "full_reset" {
+        "full_reset"
+    } else {
+        "cache_only"
+    };
+
+    let marker = storage_dir.join(PENDING_CACHE_CLEAN_FILE);
+    if marker.exists() {
+        let _ = fs::remove_file(&marker);
+    }
+
+    // Give the exiting main process and msedgewebview2.exe child processes time to release file locks
+    std::thread::sleep(Duration::from_millis(450));
+
+    let mut cleaned = false;
+    for attempt in 0..12 {
+        if execute_webview_clean_on_disk(&storage_dir, effective_mode) {
+            cleaned = true;
+            break;
+        }
+        if attempt < 11 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    if !cleaned {
+        let _ = fs::write(&marker, effective_mode.as_bytes());
+    }
+
+    true
+}
+
+fn maybe_spawn_exit_cache_clean(app: &tauri::AppHandle) {
+    if IS_RESTARTING.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let Ok(storage_dir) = resolve_storage_dir(app) else {
+        return;
+    };
+    let cfg = read_cache_config_from_dir(&storage_dir);
+    let marker = storage_dir.join(PENDING_CACHE_CLEAN_FILE);
+    if !cfg.auto_clean_on_exit && !marker.exists() {
+        return;
+    }
+
+    let mode = if marker.exists() {
+        let raw = fs::read_to_string(&marker).unwrap_or_default();
+        if raw.trim() == "full_reset" {
+            "full_reset"
+        } else {
+            "cache_only"
+        }
+    } else {
+        "cache_only"
+    };
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        let mut cmd = Command::new(exe_path);
+        cmd.arg("--deferred-cache-clean")
+            .arg(storage_dir.as_os_str())
+            .arg(mode)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let _ = cmd.spawn();
     }
 }
 
@@ -1792,6 +1907,7 @@ pub struct CacheStatsResult {
     pub browser_cache_bytes: u64,
     pub covers_bytes: u64,
     pub cleanable_cache_bytes: u64,
+    pub auto_clean_on_exit: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1817,6 +1933,7 @@ async fn cmd_get_cache_stats(app: tauri::AppHandle) -> Result<CacheStatsResult, 
     let browser_cache_bytes = measure_clean_browser_profiles_cache_bytes(&dir);
     let covers_bytes = dir_size_bytes(&covers_dir);
     let cleanable_cache_bytes = webview_cache_bytes.saturating_add(browser_cache_bytes);
+    let cfg = read_cache_config_from_dir(&dir);
 
     Ok(CacheStatsResult {
         storage_dir: dir.to_string_lossy().to_string(),
@@ -1826,7 +1943,23 @@ async fn cmd_get_cache_stats(app: tauri::AppHandle) -> Result<CacheStatsResult, 
         browser_cache_bytes,
         covers_bytes,
         cleanable_cache_bytes,
+        auto_clean_on_exit: cfg.auto_clean_on_exit,
     })
+}
+
+#[tauri::command]
+async fn cmd_save_cache_config(
+    app: tauri::AppHandle,
+    auto_clean_on_exit: bool,
+) -> Result<CacheConfig, String> {
+    let dir = resolve_storage_dir(&app)?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    let cfg = CacheConfig { auto_clean_on_exit };
+    let json = serde_json::to_string_pretty(&cfg)
+        .map_err(|e| format!("序列化缓存配置失败: {e}"))?;
+    fs::write(dir.join(CACHE_CFG_NAME), json.as_bytes())
+        .map_err(|e| format!("保存缓存配置失败: {e}"))?;
+    Ok(cfg)
 }
 
 #[tauri::command]
@@ -1970,6 +2103,7 @@ async fn cmd_detect_windows_proxy() -> Result<WindowsProxyDetection, String> {
 
 #[tauri::command]
 fn cmd_restart_app(app: tauri::AppHandle) {
+    IS_RESTARTING.store(true, std::sync::atomic::Ordering::SeqCst);
     app.restart();
 }
 
@@ -3247,10 +3381,13 @@ async fn cmd_open_in_browser(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if try_run_deferred_cache_clean_from_args() {
+        return;
+    }
     apply_startup_pending_webview_clean();
     apply_startup_network_args();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             if let Some(win_cfg) = app.config().app.windows.first() {
@@ -3278,6 +3415,7 @@ pub fn run() {
             cmd_open_storage_dir,
             cmd_change_storage_dir,
             cmd_get_cache_stats,
+            cmd_save_cache_config,
             cmd_clear_webview_cache,
             cmd_get_network_config,
             cmd_save_network_config,
@@ -3291,6 +3429,12 @@ pub fn run() {
             cmd_open_local_target,
             cmd_open_external_url,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            maybe_spawn_exit_cache_clean(app_handle);
+        }
+    });
 }
