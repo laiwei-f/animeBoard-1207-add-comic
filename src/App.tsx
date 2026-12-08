@@ -131,6 +131,12 @@ export default function App() {
 
   // Workspace navigation & filter states
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
+  const lastBoardViewRef = useRef<Exclude<ViewMode, 'manga'>>('grid');
+  useEffect(() => {
+    if (viewMode !== 'manga') {
+      lastBoardViewRef.current = viewMode;
+    }
+  }, [viewMode]);
   const [sortBy, setSortBy] = useState<SortMode>('updatedDesc');
   const [currentFilter, setCurrentFilter] = useState<FilterStatus>('all');
   const [entryKindFilter, setEntryKindFilter] = useState<EntryKindFilter>('all');
@@ -826,11 +832,19 @@ export default function App() {
   );
 
   const handleLocateAnimeInBoard = useCallback(
-    (animeId: string) => {
+    (animeId: string, openInspector = false) => {
       const target = enrichedAll.find((x) => x.id === animeId);
       if (!target) return;
+      if (viewMode === 'manga') {
+        setViewMode(lastBoardViewRef.current);
+      }
       setSelectedId(animeId);
-      setMobileInspectorOpen(false);
+      if (openInspector) {
+        setRightInspectorOpen(true);
+        setMobileInspectorOpen(true);
+      } else {
+        setMobileInspectorOpen(false);
+      }
       const isVisible = displayedItems.some((x) => x.id === animeId);
       if (!isVisible) {
         setCurrentFilter('all');
@@ -840,32 +854,41 @@ export default function App() {
         setYearFilters([]);
         setSeriesOnly(false);
         setSearchQuery('');
-        showToast(`已重置筛选并锁定定位「${target.title}」`);
+        showToast(`已重置筛选并跳转定位「${target.title}」`);
       } else {
-        showToast(`已锁定定位「${target.title}」`);
+        showToast(openInspector ? `已跳转至「${target.title}」` : `已锁定定位「${target.title}」`);
       }
       setLocateRequest({ id: animeId, seq: Date.now() });
     },
-    [enrichedAll, displayedItems, showToast]
+    [enrichedAll, displayedItems, viewMode, showToast]
   );
 
   useEffect(() => {
     if (!locateRequest?.id) return;
     let clearTimer: number | undefined;
-    const scrollTimer = window.setTimeout(() => {
+    let retryTimer: number | undefined;
+
+    const tryScroll = (allowRetry: boolean) => {
       const selector = `[data-anime-card-id="${locateRequest.id}"], [data-anime-row-id="${locateRequest.id}"]`;
       const el = document.querySelector(selector) as HTMLElement | null;
       if (el) {
         el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+      } else if (allowRetry) {
+        retryTimer = window.setTimeout(() => tryScroll(false), 160);
       }
+    };
+
+    const scrollTimer = window.setTimeout(() => {
+      tryScroll(true);
       setLocatedAnimeId(locateRequest.id);
       clearTimer = window.setTimeout(() => {
         setLocatedAnimeId((cur) => (cur === locateRequest.id ? '' : cur));
       }, 2400);
-    }, 60);
+    }, 80);
 
     return () => {
       window.clearTimeout(scrollTimer);
+      if (retryTimer) window.clearTimeout(retryTimer);
       if (clearTimer) window.clearTimeout(clearTimer);
     };
   }, [locateRequest]);
@@ -2476,11 +2499,13 @@ export default function App() {
         onOpenEditor={(seriesScope, editSourceId) =>
           setSourceEditorState({ open: true, seriesScope, editSourceId })
         }
-        onFilterBoardBySeries={(sName) => setSeriesFilter(sName)}
-        onJumpAnimeOnBoard={(animeId) => {
-          setSelectedId(animeId);
-          setMobileInspectorOpen(true);
+        onFilterBoardBySeries={(sName) => {
+          if (viewMode === 'manga') {
+            setViewMode(lastBoardViewRef.current);
+          }
+          setSeriesFilter(sName);
         }}
+        onJumpAnimeOnBoard={(animeId) => handleLocateAnimeInBoard(animeId, true)}
         onToast={showToast}
       />
 
@@ -2516,10 +2541,7 @@ export default function App() {
           );
           showToast('已删除日历事件');
         }}
-        onJumpAnime={(animeId) => {
-          setSelectedId(animeId);
-          setMobileInspectorOpen(true);
-        }}
+        onJumpAnime={(animeId) => handleLocateAnimeInBoard(animeId, true)}
         notifEnabled={notifEnabled}
         onToggleNotif={handleToggleNotif}
         onToast={showToast}
