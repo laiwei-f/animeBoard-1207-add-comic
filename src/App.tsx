@@ -8,6 +8,7 @@ import {
   Check,
   ChevronDown,
   FolderTree,
+  Headphones,
   LayoutGrid,
   Library,
   Maximize2,
@@ -27,6 +28,8 @@ import {
   X,
 } from 'lucide-react';
 import { AnimeFormModal, type AnimeFormInitialPreset } from './components/AnimeFormModal';
+import { AsmrMiniPlayer, type AsmrLoopMode } from './components/AsmrMiniPlayer';
+import { AsmrView } from './components/AsmrView';
 import { BookshelfView } from './components/BookshelfView';
 import { CacheCleanModal } from './components/CacheCleanModal';
 import { CalendarModal } from './components/CalendarModal';
@@ -43,6 +46,7 @@ import { ConfirmDialog, WipeConfirmModal } from './components/WipeConfirmModal';
 import { PlayerProvider } from './context/PlayerContext';
 import type {
   AnimeItem,
+  AsmrTrackItem,
   CalendarEvent,
   EnrichedAnime,
   EntryKindFilter,
@@ -50,6 +54,7 @@ import type {
   ExtraEpisodeDetail,
   FilterStatus,
   OpenerConfig,
+  PureAsmrItem,
   PureMangaItem,
   SeriesSource,
   SortMode,
@@ -57,6 +62,14 @@ import type {
   ViewMode,
   VolKind,
 } from './types';
+import {
+  findActiveSubtitleCue,
+  findMatchingSubtitleTrack,
+  loadAsmrSubtitleText,
+  parseSubtitleCues,
+  resolveAsmrPlayableAudioUrl,
+  type SubtitleCue,
+} from './utils/asmr';
 import {
   deleteLocalCover,
   getAllLocalCoverIds,
@@ -95,6 +108,7 @@ import {
   flushPendingStoreWrite,
   getDefaultAnimeList,
   getDefaultCalendarEvents,
+  getDefaultPureAsmrList,
   getDefaultPureMangaList,
   getDefaultSeriesSources,
   idbGet,
@@ -118,6 +132,7 @@ interface ImportCandidate {
   seriesSources: SeriesSource[];
   calendarEvents: CalendarEvent[];
   pureMangaList: PureMangaItem[];
+  pureAsmrList: PureAsmrItem[];
   covers?: Array<{ coverId: string; blob: Blob }>;
 }
 
@@ -127,13 +142,14 @@ export default function App() {
   const [seriesSources, setSeriesSources] = useState<SeriesSource[]>(initialStore.seriesSources);
   const [calendarEvents, setCalendarEvents] = useState<CalendarEvent[]>(initialStore.calendarEvents);
   const [pureMangaList, setPureMangaList] = useState<PureMangaItem[]>(initialStore.pureMangaList || []);
+  const [pureAsmrList, setPureAsmrList] = useState<PureAsmrItem[]>(initialStore.pureAsmrList || []);
   const [undoStack, setUndoStack] = useState<TrackerStore[]>([]);
 
   // Workspace navigation & filter states
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
-  const lastBoardViewRef = useRef<Exclude<ViewMode, 'manga'>>('grid');
+  const lastBoardViewRef = useRef<Exclude<ViewMode, 'manga' | 'asmr'>>('grid');
   useEffect(() => {
-    if (viewMode !== 'manga') {
+    if (viewMode !== 'manga' && viewMode !== 'asmr') {
       lastBoardViewRef.current = viewMode;
     }
   }, [viewMode]);
@@ -317,7 +333,8 @@ export default function App() {
       nextSources: SeriesSource[],
       nextEvents: CalendarEvent[],
       recordUndo = true,
-      nextPureManga: PureMangaItem[] = pureMangaList
+      nextPureManga: PureMangaItem[] = pureMangaList,
+      nextPureAsmr: PureAsmrItem[] = pureAsmrList
     ) => {
       if (recordUndo) {
         setUndoStack((prev) => [
@@ -327,6 +344,7 @@ export default function App() {
             seriesSources,
             calendarEvents,
             pureMangaList,
+            pureAsmrList,
           },
         ]);
       }
@@ -334,14 +352,16 @@ export default function App() {
       setSeriesSources(nextSources);
       setCalendarEvents(nextEvents);
       setPureMangaList(nextPureManga);
+      setPureAsmrList(nextPureAsmr);
       scheduleWriteStore({
         animeList: nextAnime,
         seriesSources: nextSources,
         calendarEvents: nextEvents,
         pureMangaList: nextPureManga,
+        pureAsmrList: nextPureAsmr,
       });
     },
-    [animeList, seriesSources, calendarEvents, pureMangaList]
+    [animeList, seriesSources, calendarEvents, pureMangaList, pureAsmrList]
   );
 
   // Flush pending debounced writes before page hide or close
@@ -388,16 +408,19 @@ export default function App() {
           const nextSources = diskStore.seriesSources || [];
           const nextEvents = diskStore.calendarEvents || [];
           const nextPureManga = Array.isArray(diskStore.pureMangaList) ? diskStore.pureMangaList : [];
+          const nextPureAsmr = Array.isArray(diskStore.pureAsmrList) ? diskStore.pureAsmrList : [];
           setAnimeList(nextAnime);
           setSeriesSources(nextSources);
           setCalendarEvents(nextEvents);
           setPureMangaList(nextPureManga);
+          setPureAsmrList(nextPureAsmr);
           try {
             const serialized = JSON.stringify({
               animeList: nextAnime,
               seriesSources: nextSources,
               calendarEvents: nextEvents,
               pureMangaList: nextPureManga,
+              pureAsmrList: nextPureAsmr,
               savedAt: diskStore.savedAt || Date.now(),
             });
             try {
@@ -427,12 +450,15 @@ export default function App() {
           active &&
           best &&
           (best.savedAt || 0) > localSavedAt &&
-          (best.animeList.length > 0 || (best.pureMangaList && best.pureMangaList.length > 0))
+          (best.animeList.length > 0 ||
+            (best.pureMangaList && best.pureMangaList.length > 0) ||
+            (best.pureAsmrList && best.pureAsmrList.length > 0))
         ) {
           setAnimeList(best.animeList);
           setSeriesSources(best.seriesSources || []);
           setCalendarEvents(best.calendarEvents || []);
           setPureMangaList(Array.isArray(best.pureMangaList) ? best.pureMangaList : []);
+          setPureAsmrList(Array.isArray(best.pureAsmrList) ? best.pureAsmrList : []);
         }
       } catch {
         // Ignore async restore failures cleanly
@@ -444,57 +470,75 @@ export default function App() {
   }, [initialStore.savedAt]);
 
   // Globally migrate any inline data:image/... covers out of JSON store into separate local cover storage
-  // (Runs even before opening the Pure Manga tab, and after async IDB/Tauri restore or JSON import)
+  // (Runs even before opening the Pure Manga / ASMR tab, and after async IDB/Tauri restore or JSON import)
   const migratingCoverIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    const candidates = pureMangaList.filter(
+    const mangaCandidates = pureMangaList.filter(
       (it) => isDataImageUrl(it.coverUrl) && !migratingCoverIdsRef.current.has(it.id)
     );
-    if (candidates.length === 0) return;
+    const asmrCandidates = pureAsmrList.filter(
+      (it) => isDataImageUrl(it.coverUrl) && !migratingCoverIdsRef.current.has(it.id)
+    );
+    if (mangaCandidates.length === 0 && asmrCandidates.length === 0) return;
 
-    candidates.forEach((it) => migratingCoverIdsRef.current.add(it.id));
+    mangaCandidates.forEach((it) => migratingCoverIdsRef.current.add(it.id));
+    asmrCandidates.forEach((it) => migratingCoverIdsRef.current.add(it.id));
     let cancelled = false;
 
     void (async () => {
-      const migratedMap = new Map<string, string>();
-      for (const it of candidates) {
+      const migratedMangaMap = new Map<string, string>();
+      for (const it of mangaCandidates) {
         const coverId = it.localCoverId || it.id;
         const ok = await saveLocalCoverFromDataUrl(coverId, it.coverUrl);
-        if (ok) {
-          migratedMap.set(it.id, coverId);
-        }
+        if (ok) migratedMangaMap.set(it.id, coverId);
       }
-      if (cancelled || migratedMap.size === 0) return;
+      const migratedAsmrMap = new Map<string, string>();
+      for (const it of asmrCandidates) {
+        const coverId = it.localCoverId || it.id;
+        const ok = await saveLocalCoverFromDataUrl(coverId, it.coverUrl);
+        if (ok) migratedAsmrMap.set(it.id, coverId);
+      }
+      if (cancelled || (migratedMangaMap.size === 0 && migratedAsmrMap.size === 0)) return;
 
-      setPureMangaList((prev) => {
-        let changed = false;
-        const next = prev.map((m) => {
-          const cid = migratedMap.get(m.id);
+      let nextMangaSnapshot = pureMangaList;
+      let nextAsmrSnapshot = pureAsmrList;
+      let anyChanged = false;
+
+      if (migratedMangaMap.size > 0) {
+        nextMangaSnapshot = pureMangaList.map((m) => {
+          const cid = migratedMangaMap.get(m.id);
           if (!cid || !isDataImageUrl(m.coverUrl)) return m;
-          changed = true;
-          return {
-            ...m,
-            localCoverId: m.localCoverId || cid,
-            coverUrl: '',
-            updatedAt: Date.now(),
-          };
+          anyChanged = true;
+          return { ...m, localCoverId: m.localCoverId || cid, coverUrl: '', updatedAt: Date.now() };
         });
-        if (changed) {
-          scheduleWriteStore({
-            animeList,
-            seriesSources,
-            calendarEvents,
-            pureMangaList: next,
-          });
-        }
-        return changed ? next : prev;
-      });
+        setPureMangaList(nextMangaSnapshot);
+      }
+
+      if (migratedAsmrMap.size > 0) {
+        nextAsmrSnapshot = pureAsmrList.map((a) => {
+          const cid = migratedAsmrMap.get(a.id);
+          if (!cid || !isDataImageUrl(a.coverUrl)) return a;
+          anyChanged = true;
+          return { ...a, localCoverId: a.localCoverId || cid, coverUrl: '', updatedAt: Date.now() };
+        });
+        setPureAsmrList(nextAsmrSnapshot);
+      }
+
+      if (anyChanged) {
+        scheduleWriteStore({
+          animeList,
+          seriesSources,
+          calendarEvents,
+          pureMangaList: nextMangaSnapshot,
+          pureAsmrList: nextAsmrSnapshot,
+        });
+      }
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [pureMangaList, animeList, seriesSources, calendarEvents]);
+  }, [pureMangaList, pureAsmrList, animeList, seriesSources, calendarEvents]);
 
   // Undo action
   const handleUndo = useCallback(() => {
@@ -505,6 +549,7 @@ export default function App() {
       setSeriesSources(last.seriesSources);
       setCalendarEvents(last.calendarEvents);
       setPureMangaList(last.pureMangaList || []);
+      setPureAsmrList(last.pureAsmrList || []);
       void writeStoreNow(last);
       showToast('已撤销上一步操作');
       return prev.slice(0, -1);
@@ -707,8 +752,16 @@ export default function App() {
       sourceCount: seriesSources.length,
       calendarCount: calendarEvents.length,
       pureManga: pureMangaList.length,
+      pureAsmr: pureAsmrList.length,
     };
-  }, [enrichedAll, seriesCountsMap, seriesSources.length, calendarEvents.length, pureMangaList.length]);
+  }, [
+    enrichedAll,
+    seriesCountsMap,
+    seriesSources.length,
+    calendarEvents.length,
+    pureMangaList.length,
+    pureAsmrList.length,
+  ]);
 
   const todayUpdatingItems = useMemo(() => enrichedAll.filter((x) => x.isUpdatingToday), [enrichedAll]);
 
@@ -835,7 +888,7 @@ export default function App() {
     (animeId: string, openInspector = false) => {
       const target = enrichedAll.find((x) => x.id === animeId);
       if (!target) return;
-      if (viewMode === 'manga') {
+      if (viewMode === 'manga' || viewMode === 'asmr') {
         setViewMode(lastBoardViewRef.current);
       }
       setSelectedId(animeId);
@@ -1121,35 +1174,48 @@ export default function App() {
   // Export & Import Backup (pure JSON + optional full ZIP archive with local cover images)
   const buildBackupPayload = async () => {
     let exportPureManga = pureMangaList;
-    const inlineCovers = pureMangaList.filter((m) => isDataImageUrl(m.coverUrl));
+    let exportPureAsmr = pureAsmrList;
+    const inlineMangaCovers = pureMangaList.filter((m) => isDataImageUrl(m.coverUrl));
+    const inlineAsmrCovers = pureAsmrList.filter((a) => isDataImageUrl(a.coverUrl));
 
-    if (inlineCovers.length > 0) {
-      const migratedMap = new Map<string, string>();
-      for (const it of inlineCovers) {
+    if (inlineMangaCovers.length > 0 || inlineAsmrCovers.length > 0) {
+      const migratedMangaMap = new Map<string, string>();
+      for (const it of inlineMangaCovers) {
         const coverId = it.localCoverId || it.id;
         const ok = await saveLocalCoverFromDataUrl(coverId, it.coverUrl);
-        if (ok) {
-          migratedMap.set(it.id, coverId);
-        }
+        if (ok) migratedMangaMap.set(it.id, coverId);
+      }
+      const migratedAsmrMap = new Map<string, string>();
+      for (const it of inlineAsmrCovers) {
+        const coverId = it.localCoverId || it.id;
+        const ok = await saveLocalCoverFromDataUrl(coverId, it.coverUrl);
+        if (ok) migratedAsmrMap.set(it.id, coverId);
       }
 
-      exportPureManga = pureMangaList.map((m) => {
-        if (!isDataImageUrl(m.coverUrl)) return m;
-        const cid = migratedMap.get(m.id);
-        return {
-          ...m,
-          localCoverId: cid || m.localCoverId,
-          coverUrl: '',
-        };
-      });
-
-      if (migratedMap.size > 0) {
+      if (migratedMangaMap.size > 0) {
+        exportPureManga = pureMangaList.map((m) => {
+          if (!isDataImageUrl(m.coverUrl)) return m;
+          const cid = migratedMangaMap.get(m.id);
+          return { ...m, localCoverId: cid || m.localCoverId, coverUrl: '' };
+        });
         setPureMangaList(exportPureManga);
+      }
+      if (migratedAsmrMap.size > 0) {
+        exportPureAsmr = pureAsmrList.map((a) => {
+          if (!isDataImageUrl(a.coverUrl)) return a;
+          const cid = migratedAsmrMap.get(a.id);
+          return { ...a, localCoverId: cid || a.localCoverId, coverUrl: '' };
+        });
+        setPureAsmrList(exportPureAsmr);
+      }
+
+      if (migratedMangaMap.size > 0 || migratedAsmrMap.size > 0) {
         writeStoreNow({
           animeList,
           seriesSources,
           calendarEvents,
           pureMangaList: exportPureManga,
+          pureAsmrList: exportPureAsmr,
         });
       }
     }
@@ -1157,18 +1223,22 @@ export default function App() {
     const sanitizedPureManga = exportPureManga.map((m) =>
       isDataImageUrl(m.coverUrl) ? { ...m, coverUrl: '' } : m
     );
+    const sanitizedPureAsmr = exportPureAsmr.map((a) =>
+      isDataImageUrl(a.coverUrl) ? { ...a, coverUrl: '' } : a
+    );
 
     const payload = {
-      version: 11,
+      version: 12,
       exportedAt: new Date().toISOString(),
       seriesSources,
       animeList,
       calendarEvents,
       pureMangaList: sanitizedPureManga,
+      pureAsmrList: sanitizedPureAsmr,
     };
     const jsonText = JSON.stringify(payload, null, 2);
     const sizeKb = Math.max(1, Math.round(new Blob([jsonText]).size / 1024));
-    return { jsonText, sanitizedPureManga, sizeKb };
+    return { jsonText, sanitizedPureManga, sanitizedPureAsmr, sizeKb };
   };
 
   const handleExport = async () => {
@@ -1181,7 +1251,7 @@ export default function App() {
     try {
       showToast('正在打包完整备份压缩包...');
       const dateStr = formatDate(new Date());
-      const { jsonText, sanitizedPureManga } = await buildBackupPayload();
+      const { jsonText, sanitizedPureManga, sanitizedPureAsmr } = await buildBackupPayload();
 
       const zip = new JSZip();
       zip.file(`追番养肥看板备份_${dateStr}.json`, jsonText);
@@ -1190,6 +1260,10 @@ export default function App() {
       const coverIdSet = new Set<string>(idbCoverIds);
       for (const manga of sanitizedPureManga) {
         const cid = manga.localCoverId || manga.id;
+        if (cid) coverIdSet.add(cid);
+      }
+      for (const asmr of sanitizedPureAsmr) {
+        const cid = asmr.localCoverId || asmr.id;
         if (cid) coverIdSet.add(cid);
       }
 
@@ -1230,7 +1304,8 @@ export default function App() {
     const nextSources: SeriesSource[] = Array.isArray(parsed.seriesSources) ? parsed.seriesSources : [];
     const nextEvents: CalendarEvent[] = Array.isArray(parsed.calendarEvents) ? parsed.calendarEvents : [];
     const nextPureManga: PureMangaItem[] = Array.isArray(parsed.pureMangaList) ? parsed.pureMangaList : [];
-    return { nextAnime, nextSources, nextEvents, nextPureManga };
+    const nextPureAsmr: PureAsmrItem[] = Array.isArray(parsed.pureAsmrList) ? parsed.pureAsmrList : [];
+    return { nextAnime, nextSources, nextEvents, nextPureManga, nextPureAsmr };
   };
 
   const handleImportFile = async (file: File) => {
@@ -1251,7 +1326,8 @@ export default function App() {
         }
 
         const rawJson = await primaryJson.async('text');
-        const { nextAnime, nextSources, nextEvents, nextPureManga } = parseBackupJsonObject(rawJson);
+        const { nextAnime, nextSources, nextEvents, nextPureManga, nextPureAsmr } =
+          parseBackupJsonObject(rawJson);
 
         const mimeByExt: Record<string, string> = {
           webp: 'image/webp',
@@ -1282,6 +1358,7 @@ export default function App() {
           nextSources.length === 0 &&
           nextEvents.length === 0 &&
           nextPureManga.length === 0 &&
+          nextPureAsmr.length === 0 &&
           covers.length === 0
         ) {
           showToast('压缩包中未检测到有效备份数据');
@@ -1293,6 +1370,7 @@ export default function App() {
           seriesSources: nextSources,
           calendarEvents: nextEvents,
           pureMangaList: nextPureManga,
+          pureAsmrList: nextPureAsmr,
           covers,
         });
       } catch {
@@ -1303,12 +1381,14 @@ export default function App() {
 
     try {
       const rawText = await file.text();
-      const { nextAnime, nextSources, nextEvents, nextPureManga } = parseBackupJsonObject(rawText);
+      const { nextAnime, nextSources, nextEvents, nextPureManga, nextPureAsmr } =
+        parseBackupJsonObject(rawText);
       if (
         nextAnime.length === 0 &&
         nextSources.length === 0 &&
         nextEvents.length === 0 &&
-        nextPureManga.length === 0
+        nextPureManga.length === 0 &&
+        nextPureAsmr.length === 0
       ) {
         showToast('备份文件中未检测到有效数据');
         return;
@@ -1318,6 +1398,7 @@ export default function App() {
         seriesSources: nextSources,
         calendarEvents: nextEvents,
         pureMangaList: nextPureManga,
+        pureAsmrList: nextPureAsmr,
       });
     } catch {
       showToast('备份文件解析失败，请确认是否为有效的 JSON 或 ZIP 文件');
@@ -1335,7 +1416,8 @@ export default function App() {
         candidate.seriesSources,
         candidate.calendarEvents,
         true,
-        candidate.pureMangaList
+        candidate.pureMangaList,
+        candidate.pureAsmrList
       );
       setSelectedId(candidate.animeList[0]?.id || '');
     } else {
@@ -1349,12 +1431,15 @@ export default function App() {
       candidate.calendarEvents.forEach((e) => eMap.set(e.id, e));
       const mMap = new Map(pureMangaList.map((m) => [m.id, m]));
       candidate.pureMangaList.forEach((m) => mMap.set(m.id, m));
+      const asmrMap = new Map(pureAsmrList.map((a) => [a.id, a]));
+      candidate.pureAsmrList.forEach((a) => asmrMap.set(a.id, a));
       commitStore(
         Array.from(aMap.values()),
         Array.from(sMap.values()),
         Array.from(eMap.values()),
         true,
-        Array.from(mMap.values())
+        Array.from(mMap.values()),
+        Array.from(asmrMap.values())
       );
     }
 
@@ -1373,13 +1458,15 @@ export default function App() {
     }
 
     const coverSuffix = restoredCovers > 0 ? `，已恢复 ${restoredCovers} 张本地封面` : '';
+    const asmrCount = candidate.pureAsmrList.length;
+    const asmrSuffix = asmrCount > 0 ? `、${asmrCount} 部 ASMR` : '';
     if (mode === 'overwrite') {
       showToast(
-        `已覆盖导入 ${candidate.animeList.length} 部番剧、${candidate.pureMangaList.length} 部纯漫画${coverSuffix}`
+        `已覆盖导入 ${candidate.animeList.length} 部番剧、${candidate.pureMangaList.length} 部纯漫画${asmrSuffix}${coverSuffix}`
       );
     } else {
       showToast(
-        `已合并导入 ${candidate.animeList.length} 部番剧、${candidate.pureMangaList.length} 部纯漫画${coverSuffix}`
+        `已合并导入 ${candidate.animeList.length} 部番剧、${candidate.pureMangaList.length} 部纯漫画${asmrSuffix}${coverSuffix}`
       );
     }
   };
@@ -1387,40 +1474,394 @@ export default function App() {
   const handleAddPureManga = useCallback(
     (item: PureMangaItem) => {
       const next = [item, ...pureMangaList];
-      commitStore(animeList, seriesSources, calendarEvents, true, next);
+      commitStore(animeList, seriesSources, calendarEvents, true, next, pureAsmrList);
       showToast(`已添加纯漫画《${item.title}》`);
     },
-    [animeList, seriesSources, calendarEvents, pureMangaList, commitStore, showToast]
+    [animeList, seriesSources, calendarEvents, pureMangaList, pureAsmrList, commitStore, showToast]
   );
 
   const handleUpdatePureManga = useCallback(
     (updated: PureMangaItem) => {
       const next = pureMangaList.map((m) => (m.id === updated.id ? updated : m));
-      commitStore(animeList, seriesSources, calendarEvents, true, next);
+      commitStore(animeList, seriesSources, calendarEvents, true, next, pureAsmrList);
     },
-    [animeList, seriesSources, calendarEvents, pureMangaList, commitStore]
+    [animeList, seriesSources, calendarEvents, pureMangaList, pureAsmrList, commitStore]
   );
 
   const handleBatchUpdatePureManga = useCallback(
     (updater: (prev: PureMangaItem[]) => PureMangaItem[], recordUndo = false) => {
       const next = updater(pureMangaList);
-      commitStore(animeList, seriesSources, calendarEvents, recordUndo, next);
+      commitStore(animeList, seriesSources, calendarEvents, recordUndo, next, pureAsmrList);
     },
-    [animeList, seriesSources, calendarEvents, pureMangaList, commitStore]
+    [animeList, seriesSources, calendarEvents, pureMangaList, pureAsmrList, commitStore]
   );
 
   const handleDeletePureManga = useCallback(
     (id: string) => {
       const target = pureMangaList.find((m) => m.id === id);
       const next = pureMangaList.filter((m) => m.id !== id);
-      commitStore(animeList, seriesSources, calendarEvents, true, next);
+      commitStore(animeList, seriesSources, calendarEvents, true, next, pureAsmrList);
       if (target) {
         void deleteLocalCover(target.localCoverId || target.id);
         showToast(`已删除《${target.title}》`);
       }
     },
-    [animeList, seriesSources, calendarEvents, pureMangaList, commitStore, showToast]
+    [animeList, seriesSources, calendarEvents, pureMangaList, pureAsmrList, commitStore, showToast]
   );
+
+  // ASMR CRUD & Global Persistent Audio Player State
+  const asmrAudioRef = useRef<HTMLAudioElement | null>(null);
+  const asmrPlaySeqRef = useRef(0);
+  const [asmrExternalOpenWorkId, setAsmrExternalOpenWorkId] = useState<string | null>(null);
+  const [asmrActive, setAsmrActive] = useState<{ workId: string; trackId: string } | null>(null);
+  const [asmrPlaying, setAsmrPlaying] = useState(false);
+  const [asmrLoading, setAsmrLoading] = useState(false);
+  const [asmrCurrentTime, setAsmrCurrentTime] = useState(0);
+  const [asmrDuration, setAsmrDuration] = useState(0);
+  const [asmrVolume, setAsmrVolume] = useState(0.85);
+  const [asmrMuted, setAsmrMuted] = useState(false);
+  const [asmrPlaybackRate, setAsmrPlaybackRate] = useState(1.0);
+  const [asmrLoopMode, setAsmrLoopMode] = useState<AsmrLoopMode>('list');
+  const [asmrSleepRemainingSec, setAsmrSleepRemainingSec] = useState<number | null>(null);
+  const [asmrSleepStopAfterTrack, setAsmrSleepStopAfterTrack] = useState(false);
+  const [asmrCues, setAsmrCues] = useState<SubtitleCue[]>([]);
+  const [asmrSubtitleTitle, setAsmrSubtitleTitle] = useState('');
+
+  const activeAsmrWork = useMemo(
+    () => (asmrActive ? pureAsmrList.find((w) => w.id === asmrActive.workId) || null : null),
+    [asmrActive, pureAsmrList]
+  );
+
+  const activeAsmrAudioTracks = useMemo(
+    () => (activeAsmrWork ? activeAsmrWork.tracks.filter((t) => t.kind === 'audio') : []),
+    [activeAsmrWork]
+  );
+
+  const activeAsmrTrack = useMemo(
+    () =>
+      activeAsmrWork && asmrActive
+        ? activeAsmrWork.tracks.find((t) => t.id === asmrActive.trackId) || null
+        : null,
+    [activeAsmrWork, asmrActive]
+  );
+
+  const activeAsmrTrackIdx = useMemo(() => {
+    if (!activeAsmrTrack) return -1;
+    return activeAsmrAudioTracks.findIndex((t) => t.id === activeAsmrTrack.id);
+  }, [activeAsmrAudioTracks, activeAsmrTrack]);
+
+  const activeAsmrCue = useMemo(
+    () => findActiveSubtitleCue(asmrCues, asmrCurrentTime),
+    [asmrCues, asmrCurrentTime]
+  );
+
+  const handleCloseAsmrPlayer = useCallback(() => {
+    asmrPlaySeqRef.current += 1;
+    const audio = asmrAudioRef.current;
+    if (audio) {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+    }
+    setAsmrActive(null);
+    setAsmrPlaying(false);
+    setAsmrLoading(false);
+    setAsmrCurrentTime(0);
+    setAsmrDuration(0);
+    setAsmrSleepRemainingSec(null);
+    setAsmrSleepStopAfterTrack(false);
+    setAsmrCues([]);
+    setAsmrSubtitleTitle('');
+  }, []);
+
+  const handleAddAsmr = useCallback(
+    (item: PureAsmrItem) => {
+      const next = [item, ...pureAsmrList];
+      commitStore(animeList, seriesSources, calendarEvents, true, pureMangaList, next);
+      showToast(`已添加 ASMR《${item.title}》`);
+    },
+    [animeList, seriesSources, calendarEvents, pureMangaList, pureAsmrList, commitStore, showToast]
+  );
+
+  const handleUpdateAsmr = useCallback(
+    (updated: PureAsmrItem, recordUndo = true) => {
+      const next = pureAsmrList.map((a) => (a.id === updated.id ? updated : a));
+      commitStore(animeList, seriesSources, calendarEvents, recordUndo, pureMangaList, next);
+    },
+    [animeList, seriesSources, calendarEvents, pureMangaList, pureAsmrList, commitStore]
+  );
+
+  const handleBatchUpdateAsmr = useCallback(
+    (updater: (prev: PureAsmrItem[]) => PureAsmrItem[], recordUndo = false) => {
+      const next = updater(pureAsmrList);
+      commitStore(animeList, seriesSources, calendarEvents, recordUndo, pureMangaList, next);
+    },
+    [animeList, seriesSources, calendarEvents, pureMangaList, pureAsmrList, commitStore]
+  );
+
+  const handleDeleteAsmr = useCallback(
+    (id: string, deleteLocalFiles = false) => {
+      const target = pureAsmrList.find((a) => a.id === id);
+      if (asmrActive?.workId === id) {
+        handleCloseAsmrPlayer();
+      }
+      const next = pureAsmrList.filter((a) => a.id !== id);
+      commitStore(animeList, seriesSources, calendarEvents, true, pureMangaList, next);
+      if (target) {
+        void deleteLocalCover(target.localCoverId || target.id);
+        if (deleteLocalFiles) {
+          const invoke = getTauriInvoke();
+          if (invoke) {
+            const localPaths = target.tracks
+              .map((t) => t.localPath || '')
+              .filter(Boolean);
+            void invoke('cmd_delete_asmr_files', {
+              itemFolder: target.localFolder || null,
+              localPaths: localPaths.length > 0 ? localPaths : null,
+            }).catch(() => undefined);
+          }
+        }
+        showToast(deleteLocalFiles ? `已删除《${target.title}》及本地下载文件` : `已删除《${target.title}》`);
+      }
+    },
+    [
+      animeList,
+      seriesSources,
+      calendarEvents,
+      pureMangaList,
+      pureAsmrList,
+      asmrActive,
+      handleCloseAsmrPlayer,
+      commitStore,
+      showToast,
+    ]
+  );
+
+  const startPlayAsmrTrack = useCallback(
+    async (work: PureAsmrItem, track: AsmrTrackItem) => {
+      const seq = ++asmrPlaySeqRef.current;
+      const audio = asmrAudioRef.current;
+      if (!audio) return;
+
+      setAsmrLoading(true);
+      setAsmrActive({ workId: work.id, trackId: track.id });
+      setAsmrCurrentTime(0);
+      setAsmrDuration(track.durationSec || 0);
+      setAsmrCues([]);
+      setAsmrSubtitleTitle('');
+
+      try {
+        const playableUrl = await resolveAsmrPlayableAudioUrl(track, work.url);
+        if (seq !== asmrPlaySeqRef.current) return;
+        if (!playableUrl) {
+          setAsmrLoading(false);
+          setAsmrPlaying(false);
+          showToast('该音轨暂无可播放来源，请先下载到本地或编辑补充链接');
+          return;
+        }
+
+        audio.src = playableUrl;
+        audio.volume = asmrVolume;
+        audio.muted = asmrMuted;
+        audio.playbackRate = asmrPlaybackRate;
+        audio.load();
+
+        const audioTracks = work.tracks.filter((t) => t.kind === 'audio');
+        const idx = audioTracks.findIndex((t) => t.id === track.id);
+        if (idx >= 0) {
+          const nextStatus = work.status === '想听' ? '收听中' : work.status;
+          if (work.watchedTrackIdx !== idx || work.status !== nextStatus) {
+            handleBatchUpdateAsmr(
+              (prev) =>
+                prev.map((w) =>
+                  w.id === work.id
+                    ? { ...w, watchedTrackIdx: idx, status: nextStatus, updatedAt: Date.now() }
+                    : w
+                ),
+              false
+            );
+          }
+        }
+
+        try {
+          await audio.play();
+          if (seq === asmrPlaySeqRef.current) {
+            setAsmrPlaying(true);
+            setAsmrLoading(false);
+          }
+        } catch {
+          if (seq === asmrPlaySeqRef.current) {
+            setAsmrPlaying(false);
+            setAsmrLoading(false);
+            showToast('音频播放未能启动，可尝试先下载到本地后播放');
+          }
+        }
+
+        const matchedSub = findMatchingSubtitleTrack(work.tracks, track);
+        if (matchedSub) {
+          try {
+            const subRaw = await loadAsmrSubtitleText(matchedSub, work.url);
+            if (seq === asmrPlaySeqRef.current) {
+              const parsed = parseSubtitleCues(subRaw);
+              if (parsed.length > 0) {
+                setAsmrCues(parsed);
+                setAsmrSubtitleTitle(matchedSub.title);
+              }
+            }
+          } catch {
+            // ignore subtitle load failure
+          }
+        }
+      } catch (err) {
+        if (seq === asmrPlaySeqRef.current) {
+          setAsmrLoading(false);
+          setAsmrPlaying(false);
+          showToast(`音频加载失败：${String(err)}`);
+        }
+      }
+    },
+    [asmrVolume, asmrMuted, asmrPlaybackRate, handleBatchUpdateAsmr, showToast]
+  );
+
+  const handleToggleAsmrPlay = useCallback(() => {
+    const audio = asmrAudioRef.current;
+    if (!audio || !activeAsmrTrack) return;
+    if (audio.paused) {
+      void audio
+        .play()
+        .then(() => setAsmrPlaying(true))
+        .catch(() => showToast('播放音频失败'));
+    } else {
+      audio.pause();
+      setAsmrPlaying(false);
+    }
+  }, [activeAsmrTrack, showToast]);
+
+  const handlePrevAsmrTrack = useCallback(() => {
+    if (!activeAsmrWork || activeAsmrTrackIdx <= 0) return;
+    const prev = activeAsmrAudioTracks[activeAsmrTrackIdx - 1];
+    if (prev) void startPlayAsmrTrack(activeAsmrWork, prev);
+  }, [activeAsmrWork, activeAsmrAudioTracks, activeAsmrTrackIdx, startPlayAsmrTrack]);
+
+  const handleNextAsmrTrack = useCallback(() => {
+    if (!activeAsmrWork || activeAsmrTrackIdx < 0 || activeAsmrTrackIdx >= activeAsmrAudioTracks.length - 1) {
+      return;
+    }
+    const next = activeAsmrAudioTracks[activeAsmrTrackIdx + 1];
+    if (next) void startPlayAsmrTrack(activeAsmrWork, next);
+  }, [activeAsmrWork, activeAsmrAudioTracks, activeAsmrTrackIdx, startPlayAsmrTrack]);
+
+  const handleSeekAsmr = useCallback((sec: number) => {
+    const audio = asmrAudioRef.current;
+    if (!audio) return;
+    const safeSec = Math.max(0, Number.isFinite(sec) ? sec : 0);
+    audio.currentTime = safeSec;
+    setAsmrCurrentTime(safeSec);
+  }, []);
+
+  const handleChangeAsmrVolume = useCallback((vol: number) => {
+    const clamped = Math.min(1, Math.max(0, vol));
+    setAsmrVolume(clamped);
+    setAsmrMuted(clamped === 0);
+    if (asmrAudioRef.current) {
+      asmrAudioRef.current.volume = clamped;
+      asmrAudioRef.current.muted = clamped === 0;
+    }
+  }, []);
+
+  const handleToggleAsmrMute = useCallback(() => {
+    setAsmrMuted((prev) => {
+      const next = !prev;
+      if (asmrAudioRef.current) asmrAudioRef.current.muted = next;
+      return next;
+    });
+  }, []);
+
+  const handleChangeAsmrRate = useCallback((rate: number) => {
+    setAsmrPlaybackRate(rate);
+    if (asmrAudioRef.current) {
+      asmrAudioRef.current.playbackRate = rate;
+    }
+  }, []);
+
+  const handleCycleAsmrLoopMode = useCallback(() => {
+    setAsmrLoopMode((prev) =>
+      prev === 'list' ? 'single' : prev === 'single' ? 'stop_after_track' : 'list'
+    );
+  }, []);
+
+  const handleSetAsmrSleepTimer = useCallback(
+    (mode: 'off' | '15' | '30' | '60' | 'track') => {
+      if (mode === 'off') {
+        setAsmrSleepRemainingSec(null);
+        setAsmrSleepStopAfterTrack(false);
+        showToast('已关闭助眠定时');
+      } else if (mode === 'track') {
+        setAsmrSleepRemainingSec(null);
+        setAsmrSleepStopAfterTrack(true);
+        showToast('将在播完当前音轨后自动停止');
+      } else {
+        const mins = Number(mode);
+        setAsmrSleepStopAfterTrack(false);
+        setAsmrSleepRemainingSec(mins * 60);
+        showToast(`已设置 ${mins} 分钟助眠定时关闭`);
+      }
+    },
+    [showToast]
+  );
+
+  // Sleep countdown ticker
+  useEffect(() => {
+    if (asmrSleepRemainingSec === null || asmrSleepRemainingSec <= 0 || !asmrPlaying) return;
+    const timer = window.setInterval(() => {
+      setAsmrSleepRemainingSec((prev) => {
+        if (prev === null) return null;
+        if (prev <= 1) {
+          if (asmrAudioRef.current) asmrAudioRef.current.pause();
+          setAsmrPlaying(false);
+          showToast('助眠定时结束，已自动暂停播放');
+          return null;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [asmrSleepRemainingSec, asmrPlaying, showToast]);
+
+  const handleAsmrAudioEnded = useCallback(() => {
+    const audio = asmrAudioRef.current;
+    if (asmrSleepStopAfterTrack) {
+      setAsmrSleepStopAfterTrack(false);
+      setAsmrPlaying(false);
+      showToast('已播完本轨，助眠定时自动停止');
+      return;
+    }
+    if (asmrLoopMode === 'single' && audio) {
+      audio.currentTime = 0;
+      void audio.play().then(() => setAsmrPlaying(true)).catch(() => setAsmrPlaying(false));
+      return;
+    }
+    if (asmrLoopMode === 'stop_after_track') {
+      setAsmrPlaying(false);
+      return;
+    }
+    if (activeAsmrWork && activeAsmrTrackIdx >= 0 && activeAsmrTrackIdx < activeAsmrAudioTracks.length - 1) {
+      const next = activeAsmrAudioTracks[activeAsmrTrackIdx + 1];
+      if (next) {
+        void startPlayAsmrTrack(activeAsmrWork, next);
+        return;
+      }
+    }
+    setAsmrPlaying(false);
+  }, [
+    asmrSleepStopAfterTrack,
+    asmrLoopMode,
+    activeAsmrWork,
+    activeAsmrTrackIdx,
+    activeAsmrAudioTracks,
+    startPlayAsmrTrack,
+    showToast,
+  ]);
 
   const handleSaveAnime = (savedItem: AnimeItem, newSourcesToAdd: SeriesSource[]) => {
     const nextSources = newSourcesToAdd.length > 0 ? [...seriesSources, ...newSourcesToAdd] : seriesSources;
@@ -1444,25 +1885,25 @@ export default function App() {
             activeViewMode={viewMode}
             currentFilter={currentFilter}
             onSelectFilter={(f) => {
-              if (viewMode === 'manga') setViewMode('grid');
+              if (viewMode === 'manga' || viewMode === 'asmr') setViewMode('grid');
               setCurrentFilter(f);
               setSeriesFilter('all');
             }}
             entryKindFilter={entryKindFilter}
             onSelectEntryKind={(k) => {
-              if (viewMode === 'manga') setViewMode('grid');
+              if (viewMode === 'manga' || viewMode === 'asmr') setViewMode('grid');
               setEntryKindFilter(k);
             }}
             seriesOnly={seriesOnly}
             onToggleSeriesOnly={() => {
-              if (viewMode === 'manga') setViewMode('grid');
+              if (viewMode === 'manga' || viewMode === 'asmr') setViewMode('grid');
               setSeriesOnly((v) => !v);
             }}
             voiceActors={voiceActorStats}
             voiceActorFilters={voiceActorFilters}
             voiceActorMatchMode={voiceActorMatchMode}
             onToggleVoiceActor={(va) => {
-              if (viewMode === 'manga') setViewMode('grid');
+              if (viewMode === 'manga' || viewMode === 'asmr') setViewMode('grid');
               toggleVoiceActorFilter(va);
             }}
             onChangeVoiceActorMatchMode={setVoiceActorMatchMode}
@@ -1470,11 +1911,12 @@ export default function App() {
             years={yearStats}
             yearFilters={yearFilters}
             onToggleYear={(y) => {
-              if (viewMode === 'manga') setViewMode('grid');
+              if (viewMode === 'manga' || viewMode === 'asmr') setViewMode('grid');
               toggleYearFilter(y);
             }}
             onClearYears={() => setYearFilters([])}
             onSelectPureManga={() => setViewMode('manga')}
+            onSelectAsmr={() => setViewMode('asmr')}
             onOpenShelf={() => {
               setShelfInitialDetailId(null);
               setShelfOpen(true);
@@ -1515,26 +1957,26 @@ export default function App() {
               activeViewMode={viewMode}
               currentFilter={currentFilter}
               onSelectFilter={(f) => {
-                if (viewMode === 'manga') setViewMode('grid');
+                if (viewMode === 'manga' || viewMode === 'asmr') setViewMode('grid');
                 setCurrentFilter(f);
                 setMobileSidebarOpen(false);
               }}
               entryKindFilter={entryKindFilter}
               onSelectEntryKind={(k) => {
-                if (viewMode === 'manga') setViewMode('grid');
+                if (viewMode === 'manga' || viewMode === 'asmr') setViewMode('grid');
                 setEntryKindFilter(k);
                 setMobileSidebarOpen(false);
               }}
               seriesOnly={seriesOnly}
               onToggleSeriesOnly={() => {
-                if (viewMode === 'manga') setViewMode('grid');
+                if (viewMode === 'manga' || viewMode === 'asmr') setViewMode('grid');
                 setSeriesOnly((v) => !v);
               }}
               voiceActors={voiceActorStats}
               voiceActorFilters={voiceActorFilters}
               voiceActorMatchMode={voiceActorMatchMode}
               onToggleVoiceActor={(va) => {
-                if (viewMode === 'manga') setViewMode('grid');
+                if (viewMode === 'manga' || viewMode === 'asmr') setViewMode('grid');
                 toggleVoiceActorFilter(va);
               }}
               onChangeVoiceActorMatchMode={setVoiceActorMatchMode}
@@ -1542,12 +1984,16 @@ export default function App() {
               years={yearStats}
               yearFilters={yearFilters}
               onToggleYear={(y) => {
-                if (viewMode === 'manga') setViewMode('grid');
+                if (viewMode === 'manga' || viewMode === 'asmr') setViewMode('grid');
                 toggleYearFilter(y);
               }}
               onClearYears={() => setYearFilters([])}
               onSelectPureManga={() => {
                 setViewMode('manga');
+                setMobileSidebarOpen(false);
+              }}
+              onSelectAsmr={() => {
+                setViewMode('asmr');
                 setMobileSidebarOpen(false);
               }}
               onOpenShelf={() => {
@@ -1654,6 +2100,9 @@ export default function App() {
                       key={it.id}
                       type="button"
                       onClick={() => {
+                        if (viewMode === 'manga' || viewMode === 'asmr') {
+                          setViewMode(lastBoardViewRef.current);
+                        }
                         setSelectedId(it.id);
                         setInspectorTab('overview');
                         setRightInspectorOpen(true);
@@ -1699,7 +2148,7 @@ export default function App() {
               >
                 {isAppFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
               </button>
-              {!rightInspectorOpen && viewMode !== 'manga' && (
+              {!rightInspectorOpen && viewMode !== 'manga' && viewMode !== 'asmr' && (
                 <button
                   type="button"
                   onClick={() => setRightInspectorOpen(true)}
@@ -1726,6 +2175,7 @@ export default function App() {
                     { id: 'year', label: '年份分区', icon: AlignJustify, color: 'text-amber-600' },
                     { id: 'series', label: '系列聚合树', icon: FolderTree, color: 'text-emerald-600' },
                     { id: 'manga', label: '纯漫画', icon: BookImage, color: 'text-pink-600' },
+                    { id: 'asmr', label: 'ASMR', icon: Headphones, color: 'text-violet-600' },
                   ] as const
                 ).map((v) => {
                   const IconComp = v.icon;
@@ -1746,7 +2196,7 @@ export default function App() {
                 })}
               </div>
 
-              {viewMode !== 'manga' && (
+              {viewMode !== 'manga' && viewMode !== 'asmr' && (
                 <>
               {/* Series Dropdown */}
               <select
@@ -2204,6 +2654,25 @@ export default function App() {
               onDeleteItem={handleDeletePureManga}
               onToast={showToast}
             />
+          ) : viewMode === 'asmr' ? (
+            <AsmrView
+              items={pureAsmrList}
+              globalSearchQuery={searchQuery}
+              localOpenMode={localOpenMode}
+              openerCfg={openerCfg}
+              activeWorkId={asmrActive?.workId}
+              activeTrackId={asmrActive?.trackId}
+              isPlaying={asmrPlaying}
+              externalOpenWorkId={asmrExternalOpenWorkId}
+              onClearExternalOpenWorkId={() => setAsmrExternalOpenWorkId(null)}
+              onAddItem={handleAddAsmr}
+              onUpdateItem={handleUpdateAsmr}
+              onBatchUpdateItems={handleBatchUpdateAsmr}
+              onDeleteItem={handleDeleteAsmr}
+              onPlayTrack={(work, track) => void startPlayAsmrTrack(work, track)}
+              onTogglePlay={handleToggleAsmrPlay}
+              onToast={showToast}
+            />
           ) : displayedItems.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-center py-16 text-zinc-400 space-y-3">
               <p className="text-sm">当前筛选条件下暂无符合的作品</p>
@@ -2349,10 +2818,68 @@ export default function App() {
             />
           )}
         </div>
+
+        {/* Hidden Global ASMR Audio Element (keeps playing across tabs) */}
+        <audio
+          ref={asmrAudioRef}
+          preload="metadata"
+          onLoadedMetadata={(e) => {
+            const d = e.currentTarget.duration;
+            if (Number.isFinite(d) && d > 0) setAsmrDuration(d);
+            setAsmrLoading(false);
+          }}
+          onTimeUpdate={(e) => setAsmrCurrentTime(e.currentTarget.currentTime || 0)}
+          onWaiting={() => setAsmrLoading(true)}
+          onCanPlay={() => setAsmrLoading(false)}
+          onPlay={() => setAsmrPlaying(true)}
+          onPause={() => setAsmrPlaying(false)}
+          onEnded={handleAsmrAudioEnded}
+          onError={() => {
+            setAsmrLoading(false);
+            setAsmrPlaying(false);
+          }}
+        />
+
+        {/* Persistent Bottom ASMR Mini-Player */}
+        {activeAsmrWork && activeAsmrTrack && (
+          <AsmrMiniPlayer
+            work={activeAsmrWork}
+            track={activeAsmrTrack}
+            trackIndex={Math.max(0, activeAsmrTrackIdx)}
+            totalAudioTracks={activeAsmrAudioTracks.length}
+            isPlaying={asmrPlaying}
+            isLoading={asmrLoading}
+            currentTime={asmrCurrentTime}
+            duration={asmrDuration}
+            volume={asmrVolume}
+            muted={asmrMuted}
+            playbackRate={asmrPlaybackRate}
+            loopMode={asmrLoopMode}
+            sleepRemainingSec={asmrSleepRemainingSec}
+            sleepStopAfterTrack={asmrSleepStopAfterTrack}
+            cues={asmrCues}
+            activeCue={activeAsmrCue}
+            subtitleTitle={asmrSubtitleTitle}
+            onTogglePlay={handleToggleAsmrPlay}
+            onPrevTrack={handlePrevAsmrTrack}
+            onNextTrack={handleNextAsmrTrack}
+            onSeek={handleSeekAsmr}
+            onChangeVolume={handleChangeAsmrVolume}
+            onToggleMute={handleToggleAsmrMute}
+            onChangeRate={handleChangeAsmrRate}
+            onCycleLoopMode={handleCycleAsmrLoopMode}
+            onSetSleepTimer={handleSetAsmrSleepTimer}
+            onOpenWorkDetail={() => {
+              setViewMode('asmr');
+              setAsmrExternalOpenWorkId(activeAsmrWork.id);
+            }}
+            onClosePlayer={handleCloseAsmrPlayer}
+          />
+        )}
       </main>
 
       {/* Desktop Right Inspector Column */}
-      {rightInspectorOpen && viewMode !== 'manga' && (
+      {rightInspectorOpen && viewMode !== 'manga' && viewMode !== 'asmr' && (
         <div className="hidden lg:flex h-full">
           <InspectorPanel
             item={selectedItem}
@@ -2500,7 +3027,7 @@ export default function App() {
           setSourceEditorState({ open: true, seriesScope, editSourceId })
         }
         onFilterBoardBySeries={(sName) => {
-          if (viewMode === 'manga') {
+          if (viewMode === 'manga' || viewMode === 'asmr') {
             setViewMode(lastBoardViewRef.current);
           }
           setSeriesFilter(sName);
@@ -2574,6 +3101,7 @@ export default function App() {
             seriesSources,
             calendarEvents,
             pureMangaList,
+            pureAsmrList,
           })
         }
         onToast={showToast}
@@ -2585,12 +3113,15 @@ export default function App() {
         animeCount={animeList.length}
         sourceCount={seriesSources.length}
         eventCount={calendarEvents.length}
+        asmrCount={pureAsmrList.length}
         onConfirmWipe={async () => {
+          handleCloseAsmrPlayer();
           await wipeAllDataStorage();
           setAnimeList([]);
           setSeriesSources([]);
           setCalendarEvents([]);
           setPureMangaList([]);
+          setPureAsmrList([]);
           setUndoStack([]);
           setSelectedId('');
           showToast('已彻底清空全部数据');
@@ -2632,7 +3163,8 @@ export default function App() {
           const demoSources = getDefaultSeriesSources();
           const demoEvents = getDefaultCalendarEvents();
           const demoPureManga = getDefaultPureMangaList();
-          commitStore(demoAnime, demoSources, demoEvents, true, demoPureManga);
+          const demoPureAsmr = getDefaultPureAsmrList();
+          commitStore(demoAnime, demoSources, demoEvents, true, demoPureManga, demoPureAsmr);
           setSelectedId(demoAnime[0]?.id || '');
           setPendingResetDemo(false);
           showToast('已恢复默认示例数据');
@@ -2659,6 +3191,7 @@ export default function App() {
                 <div>· 番剧与衍生条目：{importCandidate.animeList.length} 部</div>
                 <div>· 系列原作条目：{importCandidate.seriesSources.length} 部</div>
                 <div>· 纯漫画板块条目：{importCandidate.pureMangaList.length} 部</div>
+                <div>· ASMR 音声库条目：{importCandidate.pureAsmrList.length} 部</div>
                 <div>· 日历日程事件：{importCandidate.calendarEvents.length} 条</div>
                 {importCandidate.covers && importCandidate.covers.length > 0 && (
                   <div className="text-emerald-700 font-medium">

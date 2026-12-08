@@ -16,6 +16,7 @@ const DATA_FILE_NAME: &str = "anime_tracker_data.json";
 const NETWORK_CFG_NAME: &str = "network_config.json";
 const CACHE_CFG_NAME: &str = "cache_config.json";
 const STORAGE_CFG_NAME: &str = "storage_dir.txt";
+const ASMR_DIR_CFG_NAME: &str = "asmr_download_dir.txt";
 const PENDING_CACHE_CLEAN_FILE: &str = ".pending_webview_clean";
 const PORTABLE_FOLDER_NAME: &str = "AnimeTrackerData";
 #[allow(dead_code)]
@@ -3705,6 +3706,1471 @@ async fn cmd_open_in_browser(
     Ok(())
 }
 
+// ============================================================================
+// ASMR 版块后端支持：网址/RJ号解析、大文件断点下载、本地文件夹扫描与 HTTP Range 流媒体服务
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsmrTrackPreview {
+    pub id: String,
+    pub title: String,
+    pub folder: String,
+    pub kind: String,
+    pub stream_url: String,
+    pub download_url: String,
+    pub total_bytes: Option<u64>,
+    pub duration_sec: Option<f64>,
+    pub mime: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsmrPreviewResult {
+    pub ok: bool,
+    pub url: String,
+    pub rj_code: String,
+    pub title: String,
+    pub circle: String,
+    pub voice_actors: Vec<String>,
+    pub cover_url: String,
+    pub description: String,
+    pub site_name: String,
+    pub tags: Vec<String>,
+    pub tracks: Vec<AsmrTrackPreview>,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsmrDownloadResult {
+    pub local_path: String,
+    pub bytes: u64,
+    pub mime: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsmrLocalScanResult {
+    pub folder_path: String,
+    pub title: String,
+    pub cover_path: String,
+    pub tracks: Vec<AsmrTrackPreviewWithLocal>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsmrTrackPreviewWithLocal {
+    pub id: String,
+    pub title: String,
+    pub folder: String,
+    pub kind: String,
+    pub local_path: String,
+    pub downloaded_bytes: u64,
+    pub mime: String,
+}
+
+mod asmr_server {
+    use std::collections::HashSet;
+    use std::fs::File;
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+    use std::net::TcpListener;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct ServerState {
+        port: u16,
+        token: String,
+        allowed_files: Mutex<HashSet<PathBuf>>,
+    }
+
+    static SERVER: OnceLock<Result<ServerState, String>> = OnceLock::new();
+
+    pub fn is_allowed_media_ext(path: &Path) -> bool {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        matches!(
+            ext.as_str(),
+            "mp3" | "flac" | "wav" | "m4a" | "aac" | "ogg" | "opus" | "wma" | "lrc" | "vtt" | "srt" | "ass" | "txt"
+        )
+    }
+
+    pub fn mime_for_media_path(path: &Path) -> &'static str {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "mp3" => "audio/mpeg",
+            "flac" => "audio/flac",
+            "wav" => "audio/wav",
+            "m4a" | "aac" => "audio/mp4",
+            "ogg" => "audio/ogg",
+            "opus" => "audio/opus",
+            "wma" => "audio/x-ms-wma",
+            "vtt" => "text/vtt; charset=utf-8",
+            "lrc" | "srt" | "txt" => "text/plain; charset=utf-8",
+            _ => "application/octet-stream",
+        }
+    }
+
+    fn percent_decode(raw: &str) -> String {
+        let bytes = raw.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push(((hi << 4) | lo) as u8);
+                    i += 3;
+                    continue;
+                }
+            } else if bytes[i] == b'+' {
+                out.push(b' ');
+                i += 1;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    fn percent_encode(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len() * 2);
+        for &b in raw.as_bytes() {
+            let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+            if unreserved {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+        out
+    }
+
+    fn make_token() -> String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id() as u128;
+        let mix = nanos ^ (pid.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        format!("{:016x}{:08x}", (mix >> 32) as u64, (mix & 0xffff_ffff) as u32)
+    }
+
+    fn parse_range_header(raw: &str, total: u64) -> Option<(u64, u64)> {
+        if total == 0 {
+            return None;
+        }
+        let s = raw.trim();
+        let rest = s.strip_prefix("bytes=")?;
+        let first = rest.split(',').next()?.trim();
+        let (start_s, end_s) = first.split_once('-')?;
+        if start_s.is_empty() {
+            let suffix = end_s.trim().parse::<u64>().ok()?;
+            if suffix == 0 {
+                return None;
+            }
+            let take = suffix.min(total);
+            return Some((total - take, total - 1));
+        }
+        let start = start_s.trim().parse::<u64>().ok()?;
+        if start >= total {
+            return None;
+        }
+        let end = if end_s.trim().is_empty() {
+            total - 1
+        } else {
+            end_s.trim().parse::<u64>().ok()?.min(total - 1)
+        };
+        if end < start {
+            return None;
+        }
+        Some((start, end))
+    }
+
+    fn handle_conn(mut stream: std::net::TcpStream, state: &ServerState) {
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+
+        let mut reader = match stream.try_clone() {
+            Ok(cloned) => BufReader::new(cloned),
+            Err(_) => return,
+        };
+
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+            return;
+        }
+        let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
+        if parts.len() < 2 {
+            return;
+        }
+        let method = parts[0].to_ascii_uppercase();
+        let raw_target = parts[1];
+
+        let mut range_header: Option<String> = None;
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            range_header = Some(v.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        if method == "OPTIONS" {
+            let _ = stream.write_all(
+                b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+
+        if method != "GET" && method != "HEAD" {
+            let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n");
+            return;
+        }
+
+        let query = raw_target.split_once('?').map(|(_, q)| q).unwrap_or("");
+        let mut token = String::new();
+        let mut req_path = String::new();
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "token" {
+                    token = percent_decode(v);
+                } else if k == "path" {
+                    req_path = percent_decode(v);
+                }
+            }
+        }
+
+        if token != state.token || req_path.is_empty() {
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+            return;
+        }
+
+        let canon = match std::fs::canonicalize(&req_path) {
+            Ok(p) => p,
+            Err(_) => {
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+                return;
+            }
+        };
+
+        let is_authorized = state
+            .allowed_files
+            .lock()
+            .map(|guard| guard.contains(&canon))
+            .unwrap_or(false);
+
+        if !is_authorized || !canon.is_file() || !is_allowed_media_ext(&canon) {
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+            return;
+        }
+
+        let mut file = match File::open(&canon) {
+            Ok(f) => f,
+            Err(_) => {
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+                return;
+            }
+        };
+
+        let total_len = match file.metadata() {
+            Ok(m) => m.len(),
+            Err(_) => {
+                let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n");
+                return;
+            }
+        };
+
+        let mime = mime_for_media_path(&canon);
+
+        if let Some(ref raw_range) = range_header {
+            if let Some((start, end)) = parse_range_header(raw_range, total_len) {
+                let chunk_len = end - start + 1;
+                let headers = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total_len}\r\nContent-Length: {chunk_len}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                );
+                if stream.write_all(headers.as_bytes()).is_err() {
+                    return;
+                }
+                if method == "HEAD" {
+                    return;
+                }
+                if file.seek(SeekFrom::Start(start)).is_err() {
+                    return;
+                }
+                let mut remaining = chunk_len;
+                let mut buf = [0u8; 64 * 1024];
+                while remaining > 0 {
+                    let to_read = (remaining as usize).min(buf.len());
+                    match file.read(&mut buf[..to_read]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                            remaining -= n as u64;
+                        }
+                    }
+                }
+                return;
+            }
+            let headers = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total_len}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(headers.as_bytes());
+            return;
+        }
+
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nContent-Length: {total_len}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        );
+        if stream.write_all(headers.as_bytes()).is_err() {
+            return;
+        }
+        if method == "HEAD" {
+            return;
+        }
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if stream.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn ensure_started() -> Result<&'static ServerState, String> {
+        let res = SERVER.get_or_init(|| {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .map_err(|e| format!("启动本地音频流服务失败: {e}"))?;
+            let port = listener
+                .local_addr()
+                .map_err(|e| format!("读取本地服务端口失败: {e}"))?
+                .port();
+            let token = make_token();
+            let state = ServerState {
+                port,
+                token,
+                allowed_files: Mutex::new(HashSet::new()),
+            };
+            std::thread::spawn(move || {
+                for conn in listener.incoming().flatten() {
+                    if let Some(Ok(ref st)) = SERVER.get() {
+                        std::thread::spawn(move || handle_conn(conn, st));
+                    }
+                }
+            });
+            Ok(state)
+        });
+        res.as_ref().map_err(|e| e.clone())
+    }
+
+    pub fn register_and_build_url(local_path: &Path) -> Result<String, String> {
+        let state = ensure_started()?;
+        let canon = std::fs::canonicalize(local_path)
+            .map_err(|e| format!("定位本地音频文件失败: {e}"))?;
+        if !canon.is_file() || !is_allowed_media_ext(&canon) {
+            return Err("不支持的本地媒体文件类型".to_string());
+        }
+        if let Ok(mut guard) = state.allowed_files.lock() {
+            guard.insert(canon.clone());
+        }
+        let encoded_path = percent_encode(&canon.to_string_lossy());
+        Ok(format!(
+            "http://127.0.0.1:{}/stream?token={}&path={}",
+            state.port, state.token, encoded_path
+        ))
+    }
+}
+
+fn asmr_dir_cfg_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let (base, _) = resolve_instance_base_dir(app)?;
+    fs::create_dir_all(&base).map_err(|e| format!("无法创建配置目录: {e}"))?;
+    Ok(base.join(ASMR_DIR_CFG_NAME))
+}
+
+fn resolve_asmr_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    if let Ok(cfg_path) = asmr_dir_cfg_path(app) {
+        if let Ok(raw) = fs::read_to_string(&cfg_path) {
+            let custom = raw.trim();
+            if !custom.is_empty() {
+                let p = PathBuf::from(custom);
+                fs::create_dir_all(&p).map_err(|e| format!("无法创建 ASMR 下载目录: {e}"))?;
+                return Ok(p);
+            }
+        }
+    }
+    let dir = resolve_storage_dir(app)?.join("asmr_library");
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建默认 ASMR 下载目录: {e}"))?;
+    Ok(dir)
+}
+
+fn sanitize_asmr_segment(raw: &str, fallback: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            )
+        {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    let mut out = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if out.chars().count() > 96 {
+        out = out.chars().take(96).collect();
+    }
+    out
+}
+
+fn classify_asmr_ext(raw_ext: &str) -> (&'static str, &'static str) {
+    match raw_ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "mp3" => ("audio", "audio/mpeg"),
+        "flac" => ("audio", "audio/flac"),
+        "wav" => ("audio", "audio/wav"),
+        "m4a" | "aac" => ("audio", "audio/mp4"),
+        "ogg" => ("audio", "audio/ogg"),
+        "opus" => ("audio", "audio/opus"),
+        "wma" => ("audio", "audio/x-ms-wma"),
+        "vtt" => ("subtitle", "text/vtt"),
+        "lrc" | "srt" | "txt" | "ass" => ("subtitle", "text/plain"),
+        "zip" | "rar" | "7z" => ("archive", "application/octet-stream"),
+        _ => ("other", "application/octet-stream"),
+    }
+}
+
+fn curl_fetch_raw(
+    url: &str,
+    referer: Option<&str>,
+    accept: &str,
+    max_filesize: &str,
+    timeout_secs: &str,
+    tmp_dir: &Path,
+    base_dir: Option<&Path>,
+    prefix: &str,
+) -> Result<(u16, String, String, Vec<u8>), String> {
+    let tmp_path = next_temp_file_path(tmp_dir, prefix);
+    let _guard = TempFileGuard(tmp_path.clone());
+    let (proxy, ignore_cert) = resolve_effective_network_for_curl(base_dir);
+    let mut cmd = build_curl_base_command(proxy.as_deref(), ignore_cert, max_filesize);
+    cmd.args([
+        "--max-time",
+        timeout_secs,
+        "--connect-timeout",
+        "12",
+        "-sSL",
+        "-H",
+        &format!("Accept: {accept}"),
+        "-H",
+        "Accept-Language: zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7",
+    ]);
+    if let Some(ref_url) = referer {
+        if !ref_url.trim().is_empty() {
+            cmd.args(["-e", ref_url.trim()]);
+        }
+    }
+    cmd.args([
+        "-w",
+        "__ATP_META__%{http_code}\t%{content_type}\t%{url_effective}",
+        "-o",
+    ])
+    .arg(&tmp_path)
+    .arg(url.trim());
+
+    let output = cmd.output().map_err(|e| format!("请求网络失败: {e}"))?;
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let meta_line = stdout_str.rsplit("__ATP_META__").next().unwrap_or("");
+    let meta_parts: Vec<&str> = meta_line.split('\t').collect();
+    let http_code: u16 = meta_parts
+        .first()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let content_type = meta_parts
+        .get(1)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let final_url = meta_parts
+        .get(2)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(url.trim())
+        .to_string();
+
+    if !output.status.success() || http_code == 0 {
+        return Err("连接目标站点失败，请检查网络或代理设置".to_string());
+    }
+    let bytes = fs::read(&tmp_path).unwrap_or_default();
+    Ok((http_code, content_type, final_url, bytes))
+}
+
+fn extract_rj_info(input: &str) -> Option<(String, String)> {
+    let bytes = input.as_bytes();
+    for i in 0..bytes.len().saturating_sub(5) {
+        if (bytes[i] == b'r' || bytes[i] == b'R') && (bytes[i + 1] == b'j' || bytes[i + 1] == b'J') {
+            let mut end = i + 2;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            let digits_len = end - (i + 2);
+            if (5..=10).contains(&digits_len) {
+                let digits = &input[i + 2..end];
+                let rj_upper = format!("RJ{digits}");
+                let stripped = digits.trim_start_matches('0');
+                let api_id = if stripped.is_empty() { "0" } else { stripped };
+                return Some((rj_upper, api_id.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn resolve_api_media_url(raw: &str, api_base: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed.to_string();
+    }
+    if trimmed.starts_with("//") {
+        return format!("https:{trimmed}");
+    }
+    if trimmed.starts_with('/') {
+        return format!("{}{}", api_base.trim_end_matches('/'), trimmed);
+    }
+    format!("{}/{}", api_base.trim_end_matches('/'), trimmed)
+}
+
+fn flatten_kikoeru_tracks(
+    nodes: &[serde_json::Value],
+    folder_prefix: &str,
+    api_base: &str,
+    out: &mut Vec<AsmrTrackPreview>,
+) {
+    for node in nodes {
+        let node_type = node
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let title = node
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("未命名音轨")
+            .trim()
+            .to_string();
+
+        if node_type == "folder" {
+            let next_folder = if folder_prefix.is_empty() {
+                title.clone()
+            } else {
+                format!("{folder_prefix}/{title}")
+            };
+            if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+                flatten_kikoeru_tracks(children, &next_folder, api_base, out);
+            }
+            continue;
+        }
+
+        let ext = title.rsplit('.').next().unwrap_or("");
+        let (ext_kind, ext_mime) = classify_asmr_ext(ext);
+        let kind = if ext_kind != "other" {
+            ext_kind
+        } else if node_type == "audio" {
+            "audio"
+        } else if node_type == "text" {
+            "subtitle"
+        } else {
+            "other"
+        };
+        if kind != "audio" && kind != "subtitle" && kind != "archive" {
+            continue;
+        }
+
+        let raw_stream = node
+            .get("mediaStreamUrl")
+            .or_else(|| node.get("streamUrl"))
+            .or_else(|| node.get("mediaDownloadUrl"))
+            .or_else(|| node.get("downloadUrl"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let raw_dl = node
+            .get("mediaDownloadUrl")
+            .or_else(|| node.get("downloadUrl"))
+            .or_else(|| node.get("mediaStreamUrl"))
+            .or_else(|| node.get("streamUrl"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        let stream_url = resolve_api_media_url(raw_stream, api_base);
+        let download_url = resolve_api_media_url(raw_dl, api_base);
+        if stream_url.is_empty() && download_url.is_empty() {
+            continue;
+        }
+
+        let total_bytes = node.get("size").and_then(|v| v.as_u64());
+        let duration_sec = node.get("duration").and_then(|v| v.as_f64());
+        let idx = out.len() + 1;
+
+        out.push(AsmrTrackPreview {
+            id: format!("trk-{idx}"),
+            title,
+            folder: folder_prefix.to_string(),
+            kind: kind.to_string(),
+            stream_url: if stream_url.is_empty() {
+                download_url.clone()
+            } else {
+                stream_url
+            },
+            download_url: if download_url.is_empty() {
+                resolve_api_media_url(raw_stream, api_base)
+            } else {
+                download_url
+            },
+            total_bytes,
+            duration_sec,
+            mime: ext_mime.to_string(),
+        });
+    }
+}
+
+fn try_fetch_kikoeru_work(
+    rj_upper: &str,
+    api_id: &str,
+    preferred_host: Option<&str>,
+    tmp_dir: &Path,
+    base_dir: Option<&Path>,
+) -> Option<AsmrPreviewResult> {
+    let mut bases: Vec<String> = Vec::new();
+    if let Some(h) = preferred_host {
+        let hl = h.trim_start_matches("www.").to_ascii_lowercase();
+        if hl.starts_with("api.") {
+            bases.push(format!("https://{hl}"));
+        } else if hl.contains("asmr") {
+            bases.push(format!("https://api.{hl}"));
+        }
+    }
+    for cand in [
+        "https://api.asmr-200.com",
+        "https://api.asmr.one",
+        "https://api.asmr-100.com",
+        "https://api.asmr-300.com",
+    ] {
+        if !bases.iter().any(|b| b == cand) {
+            bases.push(cand.to_string());
+        }
+    }
+
+    for api_base in bases {
+        let info_url = format!("{api_base}/api/workInfo/{api_id}");
+        let Ok((code, _ct, _final, bytes)) = curl_fetch_raw(
+            &info_url,
+            Some("https://asmr.one/"),
+            "application/json",
+            "4194304",
+            "15",
+            tmp_dir,
+            base_dir,
+            "asmr_info",
+        ) else {
+            continue;
+        };
+        if code >= 400 || bytes.is_empty() {
+            continue;
+        }
+        let Ok(info) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let title = info
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            continue;
+        }
+
+        let circle = info
+            .get("circle")
+            .and_then(|c| c.get("name"))
+            .and_then(|v| v.as_str())
+            .or_else(|| info.get("name").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        let mut voice_actors = Vec::new();
+        if let Some(vas) = info.get("vas").and_then(|v| v.as_array()) {
+            for va in vas {
+                if let Some(name) = va.get("name").and_then(|v| v.as_str()) {
+                    let t = name.trim();
+                    if !t.is_empty() && !voice_actors.iter().any(|x| x == t) {
+                        voice_actors.push(t.to_string());
+                    }
+                }
+            }
+        }
+
+        let mut tags = Vec::new();
+        if let Some(tag_arr) = info.get("tags").and_then(|v| v.as_array()) {
+            for tg in tag_arr {
+                if let Some(name) = tg
+                    .get("i18n")
+                    .and_then(|i| i.get("zh-cn"))
+                    .and_then(|z| z.get("name"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| tg.get("name").and_then(|v| v.as_str()))
+                {
+                    let t = name.trim();
+                    if !t.is_empty() && !tags.iter().any(|x| x == t) {
+                        tags.push(t.to_string());
+                    }
+                }
+            }
+        }
+
+        let raw_cover = info
+            .get("mainCoverUrl")
+            .or_else(|| info.get("coverUrl"))
+            .or_else(|| info.get("samCoverUrl"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let cover_url = if raw_cover.is_empty() {
+            format!("{api_base}/api/cover/{api_id}.jpg?type=main")
+        } else {
+            resolve_api_media_url(raw_cover, &api_base)
+        };
+
+        let rj_display = info
+            .get("source_id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| rj_upper.to_string());
+
+        let tracks_url = format!("{api_base}/api/tracks/{api_id}?v=2");
+        let mut tracks: Vec<AsmrTrackPreview> = Vec::new();
+        if let Ok((tc, _tct, _tf, tbytes)) = curl_fetch_raw(
+            &tracks_url,
+            Some("https://asmr.one/"),
+            "application/json",
+            "8388608",
+            "20",
+            tmp_dir,
+            base_dir,
+            "asmr_tracks",
+        ) {
+            if tc < 400 {
+                if let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(&tbytes) {
+                    flatten_kikoeru_tracks(&arr, "", &api_base, &mut tracks);
+                }
+            }
+        }
+
+        let description = info
+            .get("intro")
+            .or_else(|| info.get("description"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        return Some(AsmrPreviewResult {
+            ok: true,
+            url: format!("https://asmr.one/work/{rj_display}"),
+            rj_code: rj_display,
+            title,
+            circle,
+            voice_actors,
+            cover_url,
+            description,
+            site_name: "ASMR.one".to_string(),
+            tags,
+            tracks,
+            error: String::new(),
+        });
+    }
+    None
+}
+
+fn extract_audio_tracks_from_html(html: &str, page_url: &tauri::Url) -> Vec<AsmrTrackPreview> {
+    let mut tracks = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
+    let lower = html.to_ascii_lowercase();
+
+    let mut push_candidate = |raw_url: &str, custom_title: &str| {
+        if let Some(resolved) = resolve_candidate_url_with_base(raw_url, page_url) {
+            if !seen_urls.insert(resolved.clone()) {
+                return;
+            }
+            let parsed_cand: Option<tauri::Url> = resolved.parse().ok();
+            let path_part = parsed_cand
+                .as_ref()
+                .map(|u| u.path().to_string())
+                .unwrap_or_else(|| resolved.clone());
+            let file_name = path_part.rsplit('/').next().unwrap_or("");
+            let ext = file_name.rsplit('.').next().unwrap_or("");
+            let (kind, mime) = classify_asmr_ext(ext);
+            if kind != "audio" && kind != "subtitle" && kind != "archive" {
+                return;
+            }
+            let title = if !custom_title.trim().is_empty() {
+                custom_title.trim().to_string()
+            } else if !file_name.is_empty() {
+                file_name.to_string()
+            } else {
+                format!("音轨 {}", tracks.len() + 1)
+            };
+            tracks.push(AsmrTrackPreview {
+                id: format!("trk-{}", tracks.len() + 1),
+                title,
+                folder: String::new(),
+                kind: kind.to_string(),
+                stream_url: resolved.clone(),
+                download_url: resolved,
+                total_bytes: None,
+                duration_sec: None,
+                mime: mime.to_string(),
+            });
+        }
+    };
+
+    for tag_kw in ["<audio", "<source", "<a"] {
+        let mut pos = 0;
+        while let Some(rel) = lower[pos..].find(tag_kw) {
+            let start = pos + rel;
+            let after_kw = start + tag_kw.len();
+            if after_kw < lower.len()
+                && (lower.as_bytes()[after_kw].is_ascii_whitespace()
+                    || lower.as_bytes()[after_kw] == b'>')
+            {
+                if let Some(end_rel) = lower[start..].find('>') {
+                    let tag = &html[start..=start + end_rel];
+                    let attrs = parse_tag_attrs_simple(tag);
+                    let cand = attrs
+                        .get("src")
+                        .or_else(|| attrs.get("data-src"))
+                        .or_else(|| attrs.get("href"))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let title_attr = attrs
+                        .get("title")
+                        .or_else(|| attrs.get("download"))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    if !cand.is_empty() {
+                        push_candidate(cand, title_attr);
+                    }
+                    pos = start + end_rel + 1;
+                    continue;
+                }
+            }
+            pos = after_kw;
+        }
+    }
+
+    // Fallback: scan quoted media URLs in script/JSON blocks
+    for quote in [b'"', b'\''] {
+        let mut i = 0;
+        let bytes = html.as_bytes();
+        while i < bytes.len() && tracks.len() < 80 {
+            if bytes[i] == quote {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != quote && (end - start) < 600 {
+                    if bytes[end] == b'\n' || bytes[end] == b'\r' {
+                        break;
+                    }
+                    end += 1;
+                }
+                if end < bytes.len() && bytes[end] == quote {
+                    let seg = &html[start..end];
+                    let seg_l = seg.to_ascii_lowercase();
+                    if (seg_l.starts_with("http://") || seg_l.starts_with("https://") || seg_l.starts_with('/'))
+                        && (seg_l.contains(".mp3")
+                            || seg_l.contains(".flac")
+                            || seg_l.contains(".wav")
+                            || seg_l.contains(".m4a")
+                            || seg_l.contains(".opus")
+                            || seg_l.contains(".ogg")
+                            || seg_l.contains(".lrc")
+                            || seg_l.contains(".vtt"))
+                    {
+                        push_candidate(seg, "");
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    tracks
+}
+
+#[tauri::command]
+async fn cmd_get_asmr_download_dir(app: tauri::AppHandle) -> Result<String, String> {
+    let dir = resolve_asmr_dir(&app)?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn cmd_change_asmr_download_dir(
+    app: tauri::AppHandle,
+    new_dir: String,
+) -> Result<String, String> {
+    let trimmed = new_dir.trim();
+    if trimmed.is_empty() {
+        return Err("下载目录路径不能为空".to_string());
+    }
+    let target = PathBuf::from(trimmed);
+    fs::create_dir_all(&target).map_err(|e| format!("无法创建目标目录: {e}"))?;
+    let cfg_path = asmr_dir_cfg_path(&app)?;
+    fs::write(&cfg_path, trimmed.as_bytes()).map_err(|e| format!("保存 ASMR 下载路径配置失败: {e}"))?;
+    Ok(target.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn cmd_open_asmr_dir(app: tauri::AppHandle, subpath: Option<String>) -> Result<(), String> {
+    let base = resolve_asmr_dir(&app)?;
+    let target = if let Some(sub) = subpath {
+        let trimmed = sub.trim();
+        if trimmed.is_empty() {
+            base
+        } else {
+            let candidate_abs = PathBuf::from(trimmed);
+            if candidate_abs.is_absolute() && candidate_abs.exists() {
+                candidate_abs
+            } else {
+                let safe_sub = sanitize_asmr_segment(trimmed, "");
+                let joined = base.join(&safe_sub);
+                if !safe_sub.is_empty() && joined.exists() {
+                    joined
+                } else {
+                    base
+                }
+            }
+        }
+    } else {
+        base
+    };
+    fs::create_dir_all(&target).map_err(|e| format!("无法打开下载目录: {e}"))?;
+    open_path_with_os(&target)
+}
+
+#[tauri::command]
+async fn cmd_fetch_asmr_preview(
+    app: tauri::AppHandle,
+    url: String,
+) -> Result<AsmrPreviewResult, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("请输入 ASMR 作品网址或 RJ 号".to_string());
+    }
+    let base_dir = resolve_storage_dir(&app).ok();
+    let tmp_dir = base_dir.clone().unwrap_or_else(std::env::temp_dir);
+    let _ = fs::create_dir_all(&tmp_dir);
+
+    let rj_opt = extract_rj_info(trimmed);
+    let looks_like_url = trimmed.contains('.') || trimmed.to_ascii_lowercase().starts_with("http");
+    let normalized_url = if looks_like_url {
+        if trimmed.to_ascii_lowercase().starts_with("http://")
+            || trimmed.to_ascii_lowercase().starts_with("https://")
+        {
+            trimmed.to_string()
+        } else {
+            format!("https://{trimmed}")
+        }
+    } else if let Some((ref rj_upper, _)) = rj_opt {
+        format!("https://asmr.one/work/{rj_upper}")
+    } else {
+        return Err("请输入有效的 http/https 网址或 RJ 号（例如 RJ01234567）".to_string());
+    };
+
+    let parsed_input: tauri::Url = normalized_url
+        .parse()
+        .map_err(|_| "网址格式不正确".to_string())?;
+    let host_lower = parsed_input.host_str().unwrap_or("").to_ascii_lowercase();
+
+    if let Some((rj_upper, api_id)) = rj_opt.clone() {
+        if !looks_like_url || host_lower.contains("asmr") {
+            if let Some(kikoeru_res) =
+                try_fetch_kikoeru_work(&rj_upper, &api_id, parsed_input.host_str(), &tmp_dir, base_dir.as_deref())
+            {
+                return Ok(kikoeru_res);
+            }
+        }
+    }
+
+    let fetch_attempt = curl_fetch_raw(
+        parsed_input.as_str(),
+        None,
+        "text/html,application/xhtml+xml,application/xml;q=0.9,audio/*;q=0.8,*/*;q=0.7",
+        "4194304",
+        "20",
+        &tmp_dir,
+        base_dir.as_deref(),
+        "asmr_html",
+    );
+
+    let (http_code, content_type, final_url_str, bytes) = match fetch_attempt {
+        Ok(res) => res,
+        Err(err_msg) => {
+            if let Some((rj_upper, api_id)) = rj_opt {
+                if let Some(kikoeru_res) =
+                    try_fetch_kikoeru_work(&rj_upper, &api_id, None, &tmp_dir, base_dir.as_deref())
+                {
+                    return Ok(kikoeru_res);
+                }
+            }
+            return Err(err_msg);
+        }
+    };
+
+    if http_code >= 400 {
+        if let Some((rj_upper, api_id)) = rj_opt {
+            if let Some(kikoeru_res) =
+                try_fetch_kikoeru_work(&rj_upper, &api_id, None, &tmp_dir, base_dir.as_deref())
+            {
+                return Ok(kikoeru_res);
+            }
+        }
+        return Ok(AsmrPreviewResult {
+            ok: false,
+            url: final_url_str,
+            rj_code: String::new(),
+            title: String::new(),
+            circle: String::new(),
+            voice_actors: Vec::new(),
+            cover_url: String::new(),
+            description: String::new(),
+            site_name: String::new(),
+            tags: Vec::new(),
+            tracks: Vec::new(),
+            error: format!("目标网页返回状态码 {http_code}，可能存在访问限制，请检查代理或手动补充音轨"),
+        });
+    }
+
+    let final_parsed: tauri::Url = final_url_str.parse().unwrap_or(parsed_input);
+    let host_label = final_parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_start_matches("www.")
+        .to_string();
+
+    if content_type.starts_with("audio/") {
+        let fname = final_parsed
+            .path_segments()
+            .and_then(|mut s| s.next_back())
+            .unwrap_or("audio.mp3")
+            .to_string();
+        let ext = fname.rsplit('.').next().unwrap_or("mp3");
+        let (_, mime) = classify_asmr_ext(ext);
+        return Ok(AsmrPreviewResult {
+            ok: true,
+            url: final_url_str.clone(),
+            rj_code: rj_opt.map(|x| x.0).unwrap_or_default(),
+            title: fname.rsplit_once('.').map(|x| x.0).unwrap_or(&fname).to_string(),
+            circle: String::new(),
+            voice_actors: Vec::new(),
+            cover_url: String::new(),
+            description: String::new(),
+            site_name: host_label,
+            tags: Vec::new(),
+            tracks: vec![AsmrTrackPreview {
+                id: "trk-1".to_string(),
+                title: fname,
+                folder: String::new(),
+                kind: "audio".to_string(),
+                stream_url: final_url_str.clone(),
+                download_url: final_url_str,
+                total_bytes: None,
+                duration_sec: None,
+                mime: mime.to_string(),
+            }],
+            error: String::new(),
+        });
+    }
+
+    let html = String::from_utf8_lossy(&bytes);
+    let (title, author, cover_url, description, site_name) =
+        extract_html_preview_metadata(&html, &final_parsed);
+    let mut tracks = extract_audio_tracks_from_html(&html, &final_parsed);
+
+    // If webpage mentions an RJ code (e.g. DLsite) and found no direct tracks, try enriching tracks from Kikoeru mirrors
+    let mut rj_code = rj_opt.as_ref().map(|x| x.0.clone()).unwrap_or_default();
+    let mut circle = author;
+    let mut voice_actors = Vec::new();
+    let mut tags = Vec::new();
+    let mut resolved_title = title;
+    let mut resolved_cover = cover_url;
+
+    if tracks.is_empty() {
+        if let Some((found_rj, found_api_id)) = rj_opt.or_else(|| extract_rj_info(&html)) {
+            if rj_code.is_empty() {
+                rj_code = found_rj.clone();
+            }
+            if let Some(kikoeru) =
+                try_fetch_kikoeru_work(&found_rj, &found_api_id, None, &tmp_dir, base_dir.as_deref())
+            {
+                if resolved_title.is_empty() {
+                    resolved_title = kikoeru.title;
+                }
+                if circle.is_empty() {
+                    circle = kikoeru.circle;
+                }
+                if resolved_cover.is_empty() {
+                    resolved_cover = kikoeru.cover_url;
+                }
+                voice_actors = kikoeru.voice_actors;
+                tags = kikoeru.tags;
+                tracks = kikoeru.tracks;
+            }
+        }
+    }
+
+    Ok(AsmrPreviewResult {
+        ok: true,
+        url: final_url_str,
+        rj_code,
+        title: resolved_title,
+        circle,
+        voice_actors,
+        cover_url: resolved_cover,
+        description,
+        site_name,
+        tags,
+        tracks,
+        error: String::new(),
+    })
+}
+
+#[tauri::command]
+async fn cmd_download_asmr_track(
+    app: tauri::AppHandle,
+    item_folder: String,
+    rel_folder: Option<String>,
+    file_name: String,
+    url: String,
+    referer: Option<String>,
+) -> Result<AsmrDownloadResult, String> {
+    let trimmed_url = url.trim();
+    let lower_url = trimmed_url.to_ascii_lowercase();
+    if !lower_url.starts_with("http://") && !lower_url.starts_with("https://") {
+        return Err("仅支持下载 http/https 资源链接".to_string());
+    }
+
+    let asmr_dir = resolve_asmr_dir(&app)?;
+    let safe_item = sanitize_asmr_segment(&item_folder, "asmr_work");
+    let mut dest_dir = asmr_dir.join(&safe_item);
+    if let Some(rel) = rel_folder {
+        for seg in rel.split(['/', '\\']) {
+            let clean_seg = sanitize_asmr_segment(seg, "");
+            if !clean_seg.is_empty() {
+                dest_dir = dest_dir.join(clean_seg);
+            }
+        }
+    }
+    fs::create_dir_all(&dest_dir).map_err(|e| format!("创建下载文件夹失败: {e}"))?;
+
+    let safe_file = sanitize_asmr_segment(&file_name, "track.mp3");
+    let target_path = dest_dir.join(&safe_file);
+    let part_path = dest_dir.join(format!("{safe_file}.part"));
+
+    let storage_base = resolve_storage_dir(&app).ok();
+    let (proxy, ignore_cert) = resolve_effective_network_for_curl(storage_base.as_deref());
+    let mut cmd = build_curl_base_command(proxy.as_deref(), ignore_cert, "4294967296");
+    cmd.args([
+        "--max-time",
+        "1800",
+        "--connect-timeout",
+        "20",
+        "-fSL",
+        "-C",
+        "-",
+        "-H",
+        "Accept: */*",
+    ]);
+    if let Some(ref_u) = referer {
+        if !ref_u.trim().is_empty() {
+            cmd.args(["-e", ref_u.trim()]);
+        }
+    }
+    cmd.arg("-o").arg(&part_path).arg(trimmed_url);
+
+    let output = cmd.output().map_err(|e| format!("执行下载失败: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let hint = stderr.lines().last().unwrap_or("网络异常或目标地址拒绝访问");
+        return Err(format!("下载失败: {hint}"));
+    }
+
+    if !part_path.exists() {
+        return Err("下载未生成有效文件".to_string());
+    }
+    if target_path.exists() {
+        let _ = fs::remove_file(&target_path);
+    }
+    fs::rename(&part_path, &target_path).map_err(|e| format!("保存下载文件失败: {e}"))?;
+
+    let bytes = fs::metadata(&target_path).map(|m| m.len()).unwrap_or(0);
+    let mime = asmr_server::mime_for_media_path(&target_path).to_string();
+    Ok(AsmrDownloadResult {
+        local_path: target_path.to_string_lossy().to_string(),
+        bytes,
+        mime,
+    })
+}
+
+#[tauri::command]
+async fn cmd_get_asmr_stream_url(local_path: String) -> Result<String, String> {
+    let trimmed = local_path.trim();
+    if trimmed.is_empty() {
+        return Err("本地文件路径不能为空".to_string());
+    }
+    asmr_server::register_and_build_url(Path::new(trimmed))
+}
+
+#[tauri::command]
+async fn cmd_read_asmr_text_asset(
+    app: tauri::AppHandle,
+    local_path: Option<String>,
+    url: Option<String>,
+    referer: Option<String>,
+) -> Result<String, String> {
+    if let Some(lp) = local_path {
+        let trimmed = lp.trim();
+        if !trimmed.is_empty() {
+            let p = Path::new(trimmed);
+            if p.is_file() && asmr_server::is_allowed_media_ext(p) {
+                let bytes = fs::read(p).map_err(|e| format!("读取本地字幕失败: {e}"))?;
+                let slice = if bytes.len() > 2 * 1024 * 1024 {
+                    &bytes[..2 * 1024 * 1024]
+                } else {
+                    &bytes[..]
+                };
+                return Ok(String::from_utf8_lossy(slice).to_string());
+            }
+        }
+    }
+
+    if let Some(u) = url {
+        let trimmed = u.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            let base_dir = resolve_storage_dir(&app).ok();
+            let tmp_dir = base_dir.clone().unwrap_or_else(std::env::temp_dir);
+            let _ = fs::create_dir_all(&tmp_dir);
+            let (code, _ct, _f, bytes) = curl_fetch_raw(
+                trimmed,
+                referer.as_deref(),
+                "text/plain,text/vtt,*/*;q=0.8",
+                "2097152",
+                "15",
+                &tmp_dir,
+                base_dir.as_deref(),
+                "asmr_sub",
+            )?;
+            if code >= 400 {
+                return Err(format!("读取字幕文件失败（状态码 {code}）"));
+            }
+            return Ok(String::from_utf8_lossy(&bytes).to_string());
+        }
+    }
+
+    Err("缺少可用的字幕文件地址".to_string())
+}
+
+#[tauri::command]
+async fn cmd_delete_asmr_files(
+    app: tauri::AppHandle,
+    item_folder: Option<String>,
+    local_paths: Option<Vec<String>>,
+) -> Result<(), String> {
+    let asmr_root = resolve_asmr_dir(&app)?;
+    let canon_root = fs::canonicalize(&asmr_root).unwrap_or(asmr_root);
+
+    if let Some(paths) = local_paths {
+        for raw in paths {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(canon) = fs::canonicalize(trimmed) {
+                if canon.starts_with(&canon_root) && canon.is_file() {
+                    let _ = fs::remove_file(&canon);
+                }
+            }
+        }
+    }
+
+    if let Some(folder) = item_folder {
+        let safe = sanitize_asmr_segment(&folder, "");
+        if !safe.is_empty() {
+            let folder_path = canon_root.join(&safe);
+            if let Ok(canon_folder) = fs::canonicalize(&folder_path) {
+                if canon_folder.starts_with(&canon_root) && canon_folder != canon_root && canon_folder.is_dir() {
+                    let _ = fs::remove_dir_all(&canon_folder);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_local_asmr_entries(
+    root: &Path,
+    cur: &Path,
+    depth: usize,
+    cover_path: &mut String,
+    tracks: &mut Vec<AsmrTrackPreviewWithLocal>,
+) {
+    if depth > 4 || tracks.len() >= 300 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(cur) else {
+        return;
+    };
+    let mut items: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    items.sort();
+
+    for path in items {
+        if path.is_dir() {
+            collect_local_asmr_entries(root, &path, depth + 1, cover_path, tracks);
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+            let fname_l = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if cover_path.is_empty()
+                || fname_l.contains("cover")
+                || fname_l.contains("front")
+                || fname_l == "folder"
+            {
+                *cover_path = path.to_string_lossy().to_string();
+            }
+            continue;
+        }
+        let (kind, mime) = classify_asmr_ext(&ext);
+        if kind != "audio" && kind != "subtitle" {
+            continue;
+        }
+        let rel_folder = path
+            .parent()
+            .and_then(|p| p.strip_prefix(root).ok())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let title = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("未命名")
+            .to_string();
+        let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let idx = tracks.len() + 1;
+        tracks.push(AsmrTrackPreviewWithLocal {
+            id: format!("loc-{idx}"),
+            title,
+            folder: rel_folder,
+            kind: kind.to_string(),
+            local_path: path.to_string_lossy().to_string(),
+            downloaded_bytes: bytes,
+            mime: mime.to_string(),
+        });
+    }
+}
+
+#[tauri::command]
+async fn cmd_scan_local_asmr_folder(dir_path: String) -> Result<AsmrLocalScanResult, String> {
+    let trimmed = dir_path.trim();
+    if trimmed.is_empty() {
+        return Err("目录路径不能为空".to_string());
+    }
+    let root = PathBuf::from(trimmed);
+    if !root.is_dir() {
+        return Err("所选路径不是有效文件夹".to_string());
+    }
+    let title = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("本地 ASMR 作品")
+        .to_string();
+    let mut cover_path = String::new();
+    let mut tracks = Vec::new();
+    collect_local_asmr_entries(&root, &root, 0, &mut cover_path, &mut tracks);
+
+    Ok(AsmrLocalScanResult {
+        folder_path: root.to_string_lossy().to_string(),
+        title,
+        cover_path,
+        tracks,
+    })
+}
+
+#[tauri::command]
+async fn cmd_read_local_image_bytes(image_path: String) -> Result<MangaCoverPayload, String> {
+    let trimmed = image_path.trim();
+    if trimmed.is_empty() {
+        return Err("图片路径不能为空".to_string());
+    }
+    let p = Path::new(trimmed);
+    if !p.is_file() {
+        return Err("图片文件不存在".to_string());
+    }
+    let bytes = fs::read(p).map_err(|e| format!("读取本地图片失败: {e}"))?;
+    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+        return Err("本地图片体积超出限制".to_string());
+    }
+    let ext = detect_image_ext_from_bytes(&bytes)
+        .ok_or_else(|| "不支持的本地图片格式".to_string())?;
+    Ok(MangaCoverPayload {
+        mime: mime_for_cover_ext(ext).to_string(),
+        data: bytes,
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     if try_run_deferred_cache_clean_from_args() {
@@ -3737,6 +5203,16 @@ pub fn run() {
             cmd_cache_remote_manga_cover,
             cmd_fetch_remote_image,
             cmd_fetch_manga_preview,
+            cmd_get_asmr_download_dir,
+            cmd_change_asmr_download_dir,
+            cmd_open_asmr_dir,
+            cmd_fetch_asmr_preview,
+            cmd_download_asmr_track,
+            cmd_get_asmr_stream_url,
+            cmd_read_asmr_text_asset,
+            cmd_delete_asmr_files,
+            cmd_scan_local_asmr_folder,
+            cmd_read_local_image_bytes,
             cmd_get_storage_dir,
             cmd_open_storage_dir,
             cmd_change_storage_dir,

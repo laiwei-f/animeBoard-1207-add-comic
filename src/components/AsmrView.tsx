@@ -1,0 +1,2390 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  ChevronDown,
+  ClipboardPaste,
+  Download,
+  ExternalLink,
+  FileAudio,
+  FileText,
+  FolderInput,
+  FolderOpen,
+  Globe,
+  HardDrive,
+  Headphones,
+  Loader2,
+  Mic,
+  Pause,
+  Pencil,
+  Play,
+  Plus,
+  Search,
+  Sparkles,
+  Square,
+  Star,
+  Subtitles,
+  Tag,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import type {
+  AsmrTrackItem,
+  AsmrTrackKind,
+  OpenerConfig,
+  PureAsmrItem,
+  PureAsmrStatus,
+} from '../types';
+import {
+  formatBytes,
+  formatDurationSec,
+  getTrackExtension,
+  loadAsmrSubtitleText,
+  registerRuntimeTrackBlobUrl,
+} from '../utils/asmr';
+import {
+  cacheRemoteCoverLocally,
+  deleteLocalCover,
+  getAllLocalCoverIds,
+  saveLocalCoverBlob,
+  saveLocalCoverFromDataUrl,
+} from '../utils/coverStorage';
+import {
+  getTauriInvoke,
+  openExternalOrLocalLink,
+  safeHref,
+} from '../utils/links';
+import { AsmrCoverThumb } from './AsmrCoverThumb';
+
+interface AsmrViewProps {
+  items: PureAsmrItem[];
+  globalSearchQuery?: string;
+  localOpenMode: string;
+  openerCfg: OpenerConfig;
+  activeWorkId?: string;
+  activeTrackId?: string;
+  isPlaying?: boolean;
+  externalOpenWorkId?: string | null;
+  onClearExternalOpenWorkId?: () => void;
+  onAddItem: (item: PureAsmrItem) => void;
+  onUpdateItem: (item: PureAsmrItem, recordUndo?: boolean) => void;
+  onBatchUpdateItems?: (updater: (prev: PureAsmrItem[]) => PureAsmrItem[], recordUndo?: boolean) => void;
+  onDeleteItem: (id: string, deleteLocalFiles?: boolean) => void;
+  onPlayTrack: (work: PureAsmrItem, track: AsmrTrackItem) => void;
+  onTogglePlay: () => void;
+  onToast: (msg: string) => void;
+}
+
+interface PreviewTrackPayload {
+  id: string;
+  title: string;
+  folder?: string;
+  kind?: string;
+  streamUrl?: string;
+  downloadUrl?: string;
+  totalBytes?: number;
+  durationSec?: number;
+  mime?: string;
+}
+
+interface AsmrPreviewResponse {
+  ok: boolean;
+  url?: string;
+  rjCode?: string;
+  title?: string;
+  circle?: string;
+  voiceActors?: string[];
+  coverUrl?: string;
+  proxiedCoverUrl?: string;
+  description?: string;
+  siteName?: string;
+  tags?: string[];
+  tracks?: PreviewTrackPayload[];
+  error?: string;
+}
+
+const STATUS_OPTIONS: PureAsmrStatus[] = ['想听', '收听中', '已听完', '收藏', '搁置'];
+
+const STATUS_STYLE: Record<PureAsmrStatus, { dot: string; badge: string }> = {
+  想听: { dot: 'bg-sky-500', badge: 'bg-sky-50/95 text-sky-800 border-sky-200' },
+  收听中: { dot: 'bg-violet-500', badge: 'bg-violet-50/95 text-violet-800 border-violet-200' },
+  已听完: { dot: 'bg-emerald-500', badge: 'bg-emerald-50/95 text-emerald-800 border-emerald-200' },
+  收藏: { dot: 'bg-amber-500', badge: 'bg-amber-50/95 text-amber-800 border-amber-200' },
+  搁置: { dot: 'bg-zinc-400', badge: 'bg-zinc-100/95 text-zinc-600 border-zinc-200' },
+};
+
+function sanitizeFolderName(raw: string): string {
+  return String(raw || '')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .replace(/\.+$/g, '')
+    .trim()
+    .slice(0, 72) || 'asmr_work';
+}
+
+function parseListInput(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(/[,，、\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+}
+
+function normalizeUrlInput(raw: string): string {
+  const t = raw.trim();
+  if (!t) return '';
+  if (/^https?:\/\//i.test(t)) return t;
+  if (/^rj\d{5,10}$/i.test(t)) return `https://asmr.one/work/${t.toUpperCase()}`;
+  return `https://${t}`;
+}
+
+function normalizeKind(raw?: string, title = ''): AsmrTrackKind {
+  const k = (raw || '').toLowerCase();
+  if (k === 'audio' || k === 'subtitle' || k === 'archive' || k === 'other') return k;
+  const ext = getTrackExtension(title);
+  if (['mp3', 'flac', 'wav', 'm4a', 'aac', 'ogg', 'opus', 'wma'].includes(ext)) return 'audio';
+  if (['lrc', 'vtt', 'srt', 'txt', 'ass'].includes(ext)) return 'subtitle';
+  if (['zip', 'rar', '7z'].includes(ext)) return 'archive';
+  return 'other';
+}
+
+function makeTrackId(prefix = 'trk'): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function mapPreviewTracks(rawTracks?: PreviewTrackPayload[]): AsmrTrackItem[] {
+  if (!Array.isArray(rawTracks)) return [];
+  return rawTracks.map((t, idx) => ({
+    id: t.id || `trk-${idx + 1}-${Math.random().toString(36).slice(2, 5)}`,
+    title: String(t.title || `音轨 ${idx + 1}`).trim(),
+    folder: String(t.folder || '').trim(),
+    kind: normalizeKind(t.kind, t.title),
+    streamUrl: String(t.streamUrl || t.downloadUrl || '').trim(),
+    downloadUrl: String(t.downloadUrl || t.streamUrl || '').trim(),
+    totalBytes: typeof t.totalBytes === 'number' ? t.totalBytes : undefined,
+    durationSec: typeof t.durationSec === 'number' ? t.durationSec : undefined,
+    mime: String(t.mime || '').trim() || undefined,
+  }));
+}
+
+export const AsmrView: React.FC<AsmrViewProps> = ({
+  items,
+  globalSearchQuery = '',
+  localOpenMode,
+  openerCfg,
+  activeWorkId,
+  activeTrackId,
+  isPlaying = false,
+  externalOpenWorkId,
+  onClearExternalOpenWorkId,
+  onAddItem,
+  onUpdateItem,
+  onBatchUpdateItems,
+  onDeleteItem,
+  onPlayTrack,
+  onTogglePlay,
+  onToast,
+}) => {
+  const invoke = getTauriInvoke();
+  const isTauriEnv = Boolean(invoke);
+
+  // Quick add & parse state
+  const [urlInput, setUrlInput] = useState('');
+  const [resolvedUrl, setResolvedUrl] = useState('');
+  const [rjInput, setRjInput] = useState('');
+  const [titleInput, setTitleInput] = useState('');
+  const [circleInput, setCircleInput] = useState('');
+  const [vaInput, setVaInput] = useState('');
+  const [coverInput, setCoverInput] = useState('');
+  const [siteNameInput, setSiteNameInput] = useState('');
+  const [descInput, setDescInput] = useState('');
+  const [tagsInput, setTagsInput] = useState('');
+  const [noteInput, setNoteInput] = useState('');
+  const [statusInput, setStatusInput] = useState<PureAsmrStatus>('想听');
+  const [draftTracks, setDraftTracks] = useState<AsmrTrackItem[]>([]);
+  const [hasPreviewPanel, setHasPreviewPanel] = useState(false);
+  const [isFetching, setIsFetching] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const fetchSeqRef = useRef(0);
+
+  // Download directory settings modal
+  const [dirModalOpen, setDirModalOpen] = useState(false);
+  const [asmrDownloadDir, setAsmrDownloadDir] = useState('');
+  const [loadingDir, setLoadingDir] = useState(false);
+
+  // Filters & sorting
+  const [statusFilter, setStatusFilter] = useState<'all' | 'localOnly' | PureAsmrStatus>('all');
+  const [vaFilters, setVaFilters] = useState<string[]>([]);
+  const [vaMenuOpen, setVaMenuOpen] = useState(false);
+  const vaMenuRef = useRef<HTMLDivElement | null>(null);
+  const [tagFilters, setTagFilters] = useState<string[]>([]);
+  const [tagMenuOpen, setTagMenuOpen] = useState(false);
+  const tagMenuRef = useRef<HTMLDivElement | null>(null);
+  const [localSearch, setLocalSearch] = useState('');
+  const [sortMode, setSortMode] = useState<'updatedDesc' | 'createdDesc' | 'titleAsc'>('updatedDesc');
+
+  // Cover cache tracking
+  const [cachedCoverIds, setCachedCoverIds] = useState<Set<string>>(() => new Set());
+  const [coverVersions, setCoverVersions] = useState<Record<string, number>>({});
+  const [isSyncingCovers, setIsSyncingCovers] = useState(false);
+
+  // Detail modal, download progress, manual track add, subtitle preview
+  const [detailWorkId, setDetailWorkId] = useState<string | null>(null);
+  const [downloadingTrackIds, setDownloadingTrackIds] = useState<Set<string>>(() => new Set());
+  const [batchProgress, setBatchProgress] = useState<{
+    workId: string;
+    done: number;
+    total: number;
+    currentTitle: string;
+  } | null>(null);
+  const cancelBatchRef = useRef(false);
+
+  const [manualTrackOpen, setManualTrackOpen] = useState(false);
+  const [manualTrackTitle, setManualTrackTitle] = useState('');
+  const [manualTrackUrl, setManualTrackUrl] = useState('');
+  const [manualTrackKind, setManualTrackKind] = useState<AsmrTrackKind>('audio');
+
+  const [subPreview, setSubPreview] = useState<{ title: string; text: string } | null>(null);
+  const [subPreviewLoading, setSubPreviewLoading] = useState(false);
+
+  // Edit & Delete modals
+  const [editingItem, setEditingItem] = useState<PureAsmrItem | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<PureAsmrItem | null>(null);
+  const [deleteLocalWithItem, setDeleteLocalWithItem] = useState(false);
+
+  // Keep latest items ref for sequential async batch downloads
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+
+  const webDirInputRef = useRef<HTMLInputElement | null>(null);
+
+  const refreshCachedCoverIds = async () => {
+    const keys = await getAllLocalCoverIds();
+    setCachedCoverIds(new Set(keys));
+  };
+
+  useEffect(() => {
+    void refreshCachedCoverIds();
+  }, [items.length]);
+
+  useEffect(() => {
+    if (externalOpenWorkId) {
+      setDetailWorkId(externalOpenWorkId);
+      onClearExternalOpenWorkId?.();
+    }
+  }, [externalOpenWorkId, onClearExternalOpenWorkId]);
+
+  useEffect(() => {
+    if (!vaMenuOpen && !tagMenuOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      if (vaMenuOpen && vaMenuRef.current && !vaMenuRef.current.contains(e.target as Node)) {
+        setVaMenuOpen(false);
+      }
+      if (tagMenuOpen && tagMenuRef.current && !tagMenuRef.current.contains(e.target as Node)) {
+        setTagMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onOutside);
+    return () => window.removeEventListener('mousedown', onOutside);
+  }, [vaMenuOpen, tagMenuOpen]);
+
+  const loadAsmrDownloadDir = async () => {
+    if (!invoke) return;
+    setLoadingDir(true);
+    try {
+      const dir = (await invoke('cmd_get_asmr_download_dir')) as string;
+      setAsmrDownloadDir(dir || '');
+    } catch {
+      // ignore
+    } finally {
+      setLoadingDir(false);
+    }
+  };
+
+  useEffect(() => {
+    if (dirModalOpen && invoke) {
+      void loadAsmrDownloadDir();
+    }
+  }, [dirModalOpen]);
+
+  const detailWork = useMemo(
+    () => (detailWorkId ? items.find((it) => it.id === detailWorkId) || null : null),
+    [detailWorkId, items]
+  );
+
+  // Voice actors & tags aggregation
+  const vaStats = useMemo(() => {
+    const m = new Map<string, number>();
+    items.forEach((it) => {
+      (it.voiceActors || []).forEach((va) => {
+        const clean = va.trim();
+        if (clean) m.set(clean, (m.get(clean) || 0) + 1);
+      });
+    });
+    return Array.from(m.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'));
+  }, [items]);
+
+  const tagStats = useMemo(() => {
+    const m = new Map<string, number>();
+    items.forEach((it) => {
+      (it.tags || []).forEach((tg) => {
+        const clean = tg.trim();
+        if (clean) m.set(clean, (m.get(clean) || 0) + 1);
+      });
+    });
+    return Array.from(m.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'));
+  }, [items]);
+
+  const displayedItems = useMemo(() => {
+    const kw = (localSearch || globalSearchQuery).trim().toLowerCase();
+    const list = items.filter((it) => {
+      if (statusFilter === 'localOnly') {
+        const hasLocal = it.tracks.some((t) => Boolean(t.localPath));
+        if (!hasLocal) return false;
+      } else if (statusFilter !== 'all' && it.status !== statusFilter) {
+        return false;
+      }
+
+      if (vaFilters.length > 0) {
+        const vas = it.voiceActors || [];
+        if (!vaFilters.some((va) => vas.includes(va))) return false;
+      }
+
+      if (tagFilters.length > 0) {
+        const tgs = it.tags || [];
+        if (!tagFilters.some((tg) => tgs.includes(tg))) return false;
+      }
+
+      if (kw) {
+        const haystack = [
+          it.title,
+          it.rjCode || '',
+          it.circle || '',
+          ...(it.voiceActors || []),
+          ...(it.tags || []),
+          it.note || '',
+          it.url || '',
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(kw)) return false;
+      }
+      return true;
+    });
+
+    return [...list].sort((a, b) => {
+      if (sortMode === 'titleAsc') return a.title.localeCompare(b.title, 'zh-CN');
+      if (sortMode === 'createdDesc') return (b.createdAt || 0) - (a.createdAt || 0);
+      return (b.updatedAt || 0) - (a.updatedAt || 0);
+    });
+  }, [items, statusFilter, vaFilters, tagFilters, localSearch, globalSearchQuery, sortMode]);
+
+  const resetDraft = () => {
+    setUrlInput('');
+    setResolvedUrl('');
+    setRjInput('');
+    setTitleInput('');
+    setCircleInput('');
+    setVaInput('');
+    setCoverInput('');
+    setSiteNameInput('');
+    setDescInput('');
+    setTagsInput('');
+    setNoteInput('');
+    setStatusInput('想听');
+    setDraftTracks([]);
+    setFetchError(null);
+    setHasPreviewPanel(false);
+  };
+
+  const runPreviewFetch = async (rawInput: string) => {
+    const trimmed = rawInput.trim();
+    if (!trimmed) {
+      onToast('请先输入 ASMR 网址或 RJ 号');
+      return;
+    }
+    const seq = ++fetchSeqRef.current;
+    setIsFetching(true);
+    setFetchError(null);
+    setHasPreviewPanel(true);
+
+    try {
+      let data: AsmrPreviewResponse;
+      if (invoke) {
+        data = (await invoke('cmd_fetch_asmr_preview', { url: trimmed })) as AsmrPreviewResponse;
+      } else {
+        const res = await fetch('/api/asmr-preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: trimmed }),
+        });
+        data = (await res.json()) as AsmrPreviewResponse;
+      }
+
+      if (seq !== fetchSeqRef.current) return;
+      if (!data.ok) {
+        setFetchError(data.error || '未能解析网页，可手动补充信息');
+        if (!titleInput) setTitleInput(data.rjCode || '');
+        if (!resolvedUrl) setResolvedUrl(data.url || normalizeUrlInput(trimmed));
+        return;
+      }
+
+      setResolvedUrl(data.url || normalizeUrlInput(trimmed));
+      setRjInput(data.rjCode || '');
+      setTitleInput(data.title || data.rjCode || '未命名音声');
+      setCircleInput(data.circle || '');
+      setVaInput((data.voiceActors || []).join(', '));
+      setCoverInput(data.coverUrl || '');
+      setSiteNameInput(data.siteName || '');
+      setDescInput(data.description || '');
+      setTagsInput((data.tags || []).slice(0, 8).join(', '));
+      const mappedTracks = mapPreviewTracks(data.tracks);
+      setDraftTracks(mappedTracks);
+
+      const audioCount = mappedTracks.filter((t) => t.kind === 'audio').length;
+      const subCount = mappedTracks.filter((t) => t.kind === 'subtitle').length;
+      if (audioCount > 0) {
+        onToast(`读取成功：共 ${audioCount} 条音轨${subCount > 0 ? `、${subCount} 份字幕` : ''}`);
+      } else {
+        onToast('已读取作品信息（暂未识别到直连音轨，可保存后手动添加或打开原网页）');
+      }
+    } catch (err) {
+      if (seq !== fetchSeqRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      setFetchError(msg || '请求失败，可检查网络或代理设置');
+      setResolvedUrl(normalizeUrlInput(trimmed));
+    } finally {
+      if (seq === fetchSeqRef.current) {
+        setIsFetching(false);
+      }
+    }
+  };
+
+  const handlePasteAndFetch = async () => {
+    try {
+      const clip = await navigator.clipboard.readText();
+      if (!clip.trim()) {
+        onToast('剪贴板为空');
+        return;
+      }
+      setUrlInput(clip.trim());
+      void runPreviewFetch(clip.trim());
+    } catch {
+      onToast('无法读取剪贴板，请手动粘贴到输入框');
+    }
+  };
+
+  const handleSaveDraft = async (andDownloadAll = false) => {
+    const title = titleInput.trim() || rjInput.trim();
+    if (!title) {
+      onToast('请填写作品标题');
+      return;
+    }
+
+    const now = Date.now();
+    const id = `asmr-${now}-${Math.random().toString(36).slice(2, 6)}`;
+    const rawCover = coverInput.trim();
+    const isInlineDataCover = /^data:image\//i.test(rawCover);
+    let storedCoverUrl = rawCover;
+
+    if (isInlineDataCover) {
+      const saved = await saveLocalCoverFromDataUrl(id, rawCover);
+      if (saved) storedCoverUrl = '';
+    }
+
+    const folderBase = rjInput.trim()
+      ? `${sanitizeFolderName(rjInput.trim())}_${id.slice(-4)}`
+      : `${sanitizeFolderName(title)}_${id.slice(-4)}`;
+
+    const newItem: PureAsmrItem = {
+      id,
+      url: resolvedUrl.trim() || (urlInput.trim() ? normalizeUrlInput(urlInput.trim()) : ''),
+      rjCode: rjInput.trim() || undefined,
+      title,
+      circle: circleInput.trim() || undefined,
+      voiceActors: parseListInput(vaInput),
+      coverUrl: storedCoverUrl,
+      localCoverId: id,
+      siteName: siteNameInput.trim() || undefined,
+      description: descInput.trim() || undefined,
+      status: statusInput,
+      localFolder: folderBase,
+      tracks: draftTracks,
+      tags: parseListInput(tagsInput),
+      note: noteInput.trim(),
+      favorite: statusInput === '收藏',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    onAddItem(newItem);
+    resetDraft();
+
+    if (/^https?:\/\//i.test(storedCoverUrl)) {
+      void cacheRemoteCoverLocally(id, storedCoverUrl, newItem.url).then((ok) => {
+        if (ok) void refreshCachedCoverIds();
+      });
+    }
+
+    if (andDownloadAll && newItem.tracks.length > 0) {
+      setDetailWorkId(newItem.id);
+      window.setTimeout(() => {
+        void handleDownloadAllTracks(newItem.id);
+      }, 150);
+    }
+  };
+
+  const handleImportLocalFolder = async () => {
+    const win = window as unknown as {
+      __TAURI__?: { dialog?: { open?: (opts: Record<string, unknown>) => Promise<string | null> } };
+    };
+
+    if (invoke && win.__TAURI__?.dialog?.open) {
+      try {
+        const picked = await win.__TAURI__.dialog.open({
+          directory: true,
+          multiple: false,
+          title: '选择本地 ASMR 作品文件夹',
+        });
+        if (!picked) return;
+        const scan = (await invoke('cmd_scan_local_asmr_folder', { dirPath: picked })) as {
+          folderPath: string;
+          title: string;
+          coverPath: string;
+          tracks: Array<{
+            id: string;
+            title: string;
+            folder: string;
+            kind: string;
+            localPath: string;
+            downloadedBytes: number;
+            mime: string;
+          }>;
+        };
+
+        if (!scan.tracks || scan.tracks.length === 0) {
+          onToast('所选文件夹内未找到音频或字幕文件');
+          return;
+        }
+
+        const now = Date.now();
+        const id = `asmr-${now}-${Math.random().toString(36).slice(2, 6)}`;
+        if (scan.coverPath) {
+          try {
+            const payload = (await invoke('cmd_read_local_image_bytes', {
+              imagePath: scan.coverPath,
+            })) as { mime: string; data: number[] };
+            if (payload?.data?.length) {
+              const blob = new Blob([new Uint8Array(payload.data)], {
+                type: payload.mime || 'image/jpeg',
+              });
+              await saveLocalCoverBlob(id, blob);
+              void refreshCachedCoverIds();
+            }
+          } catch {
+            // ignore cover read error
+          }
+        }
+
+        const rjMatch = scan.title.match(/rj\d{5,10}/i);
+        const imported: PureAsmrItem = {
+          id,
+          url: '',
+          rjCode: rjMatch ? rjMatch[0].toUpperCase() : undefined,
+          title: scan.title || '本地 ASMR 作品',
+          coverUrl: '',
+          localCoverId: id,
+          siteName: '本地导入',
+          status: '收听中',
+          localFolder: scan.folderPath,
+          tracks: scan.tracks.map((t, i) => ({
+            id: t.id || `loc-${i + 1}`,
+            title: t.title,
+            folder: t.folder || '',
+            kind: normalizeKind(t.kind, t.title),
+            streamUrl: '',
+            downloadUrl: '',
+            localPath: t.localPath,
+            downloadedBytes: t.downloadedBytes,
+            totalBytes: t.downloadedBytes,
+            mime: t.mime,
+          })),
+          tags: ['本地导入'],
+          note: '',
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        onAddItem(imported);
+        setDetailWorkId(imported.id);
+        onToast(`已导入本地文件夹「${imported.title}」，共 ${imported.tracks.length} 个文件`);
+      } catch (err) {
+        onToast(`导入本地文件夹失败：${String(err)}`);
+      }
+      return;
+    }
+
+    webDirInputRef.current?.click();
+  };
+
+  const handleWebFilesSelected = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const fileArr = Array.from(files);
+    const now = Date.now();
+    const id = `asmr-${now}-${Math.random().toString(36).slice(2, 6)}`;
+
+    const firstRel = (fileArr[0] as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+    const folderTitle = firstRel.includes('/') ? firstRel.split('/')[0] : '本地选取音频';
+
+    let coverFile: File | null = null;
+    const tracks: AsmrTrackItem[] = [];
+
+    for (const f of fileArr) {
+      const ext = getTrackExtension(f.name);
+      if (['jpg', 'jpeg', 'png', 'webp'].includes(ext)) {
+        const fl = f.name.toLowerCase();
+        if (!coverFile || fl.includes('cover') || fl.includes('front')) {
+          coverFile = f;
+        }
+        continue;
+      }
+      const kind = normalizeKind(undefined, f.name);
+      if (kind !== 'audio' && kind !== 'subtitle') continue;
+
+      const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+      const relParts = rel.split('/');
+      const subfolder = relParts.length > 2 ? relParts.slice(1, -1).join('/') : '';
+      const trkId = makeTrackId('web');
+      const objUrl = URL.createObjectURL(f);
+      registerRuntimeTrackBlobUrl(trkId, objUrl);
+
+      tracks.push({
+        id: trkId,
+        title: f.name,
+        folder: subfolder,
+        kind,
+        streamUrl: objUrl,
+        downloadUrl: '',
+        totalBytes: f.size,
+        downloadedBytes: f.size,
+        mime: f.type || undefined,
+      });
+    }
+
+    if (tracks.length === 0) {
+      onToast('未检测到支持的音频或字幕文件');
+      return;
+    }
+
+    if (coverFile) {
+      await saveLocalCoverBlob(id, coverFile);
+      void refreshCachedCoverIds();
+    }
+
+    const rjMatch = folderTitle.match(/rj\d{5,10}/i);
+    const item: PureAsmrItem = {
+      id,
+      url: '',
+      rjCode: rjMatch ? rjMatch[0].toUpperCase() : undefined,
+      title: folderTitle,
+      coverUrl: '',
+      localCoverId: id,
+      siteName: '本地导入(当前会话)',
+      status: '收听中',
+      tracks,
+      tags: ['本地音频'],
+      note: '浏览器模式下本地音频仅在当前会话有效；桌面 .exe 版支持永久路径绑定与本地下载目录管理',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    onAddItem(item);
+    setDetailWorkId(item.id);
+    onToast(`已加载 ${tracks.length} 个本地音轨/字幕`);
+  };
+
+  const handleDownloadSingleTrack = async (workId: string, trackId: string): Promise<boolean> => {
+    const currentWork = itemsRef.current.find((w) => w.id === workId);
+    if (!currentWork) return false;
+    const track = currentWork.tracks.find((t) => t.id === trackId);
+    if (!track) return false;
+    const targetUrl = (track.downloadUrl || track.streamUrl || '').trim();
+    if (!/^https?:\/\//i.test(targetUrl)) {
+      onToast('该音轨缺少有效的远程下载链接');
+      return false;
+    }
+
+    if (!invoke) {
+      const refPart = /^https?:\/\//i.test(currentWork.url)
+        ? `&ref=${encodeURIComponent(currentWork.url)}`
+        : '';
+      const a = document.createElement('a');
+      a.href = `/api/asmr-media-proxy?url=${encodeURIComponent(targetUrl)}${refPart}&download=1&filename=${encodeURIComponent(
+        track.title
+      )}`;
+      a.download = track.title;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      onToast(`已触发浏览器下载「${track.title}」（桌面 .exe 版支持直接写入指定管理目录）`);
+      return true;
+    }
+
+    const itemFolder =
+      currentWork.localFolder && !/^[a-zA-Z]:[\\/]/.test(currentWork.localFolder) && !currentWork.localFolder.startsWith('/')
+        ? currentWork.localFolder
+        : currentWork.rjCode
+        ? `${sanitizeFolderName(currentWork.rjCode)}_${currentWork.id.slice(-4)}`
+        : `${sanitizeFolderName(currentWork.title)}_${currentWork.id.slice(-4)}`;
+
+    setDownloadingTrackIds((prev) => new Set(prev).add(trackId));
+    try {
+      const res = (await invoke('cmd_download_asmr_track', {
+        itemFolder,
+        relFolder: track.folder || null,
+        fileName: track.title,
+        url: targetUrl,
+        referer: currentWork.url || null,
+      })) as { localPath: string; bytes: number; mime: string };
+
+      const updater = (prevList: PureAsmrItem[]) =>
+        prevList.map((w) => {
+          if (w.id !== workId) return w;
+          return {
+            ...w,
+            localFolder: w.localFolder || itemFolder,
+            updatedAt: Date.now(),
+            tracks: w.tracks.map((t) =>
+              t.id === trackId
+                ? {
+                    ...t,
+                    localPath: res.localPath,
+                    downloadedBytes: res.bytes,
+                    totalBytes: t.totalBytes || res.bytes,
+                    mime: t.mime || res.mime,
+                  }
+                : t
+            ),
+          };
+        });
+
+      if (onBatchUpdateItems) {
+        onBatchUpdateItems(updater, false);
+      } else {
+        const latest = itemsRef.current.find((w) => w.id === workId);
+        if (latest) {
+          onUpdateItem(updater([latest])[0], false);
+        }
+      }
+      return true;
+    } catch (err) {
+      onToast(`下载「${track.title}」失败：${String(err)}`);
+      return false;
+    } finally {
+      setDownloadingTrackIds((prev) => {
+        const next = new Set(prev);
+        next.delete(trackId);
+        return next;
+      });
+    }
+  };
+
+  const handleDownloadAllTracks = async (workId: string) => {
+    const work = itemsRef.current.find((w) => w.id === workId);
+    if (!work) return;
+    const pending = work.tracks.filter(
+      (t) =>
+        (t.kind === 'audio' || t.kind === 'subtitle' || t.kind === 'archive') &&
+        !t.localPath &&
+        /^https?:\/\//i.test(t.downloadUrl || t.streamUrl || '')
+    );
+
+    if (pending.length === 0) {
+      onToast('该作品的所有可下载音轨与字幕已全部保存在本地');
+      return;
+    }
+
+    if (!invoke) {
+      onToast('浏览器模式下逐个触发下载；推荐使用桌面 .exe 版以队列批量保存并管理本地目录');
+      await handleDownloadSingleTrack(workId, pending[0].id);
+      return;
+    }
+
+    cancelBatchRef.current = false;
+    let successCount = 0;
+
+    for (let i = 0; i < pending.length; i++) {
+      if (cancelBatchRef.current) {
+        onToast(`已停止批量下载（已完成 ${successCount}/${pending.length}）`);
+        break;
+      }
+      const trk = pending[i];
+      setBatchProgress({
+        workId,
+        done: i,
+        total: pending.length,
+        currentTitle: trk.title,
+      });
+      const ok = await handleDownloadSingleTrack(workId, trk.id);
+      if (ok) successCount++;
+    }
+
+    setBatchProgress(null);
+    if (!cancelBatchRef.current) {
+      onToast(`下载完成：成功保存 ${successCount}/${pending.length} 个文件到本地`);
+    }
+  };
+
+  const handleOpenAsmrDir = async (subpath?: string) => {
+    if (!invoke) {
+      onToast('浏览器模式无本地管理目录；文件会保存到浏览器默认下载位置');
+      return;
+    }
+    try {
+      await invoke('cmd_open_asmr_dir', { subpath: subpath || null });
+    } catch (err) {
+      onToast(`打开下载目录失败：${String(err)}`);
+    }
+  };
+
+  const handleChangeAsmrDir = async () => {
+    const win = window as unknown as {
+      __TAURI__?: { dialog?: { open?: (opts: Record<string, unknown>) => Promise<string | null> } };
+    };
+    if (!invoke || !win.__TAURI__?.dialog?.open) return;
+    try {
+      const picked = await win.__TAURI__.dialog.open({
+        directory: true,
+        multiple: false,
+        defaultPath: asmrDownloadDir || undefined,
+        title: '选择新的 ASMR 本地下载目录',
+      });
+      if (!picked) return;
+      const updated = (await invoke('cmd_change_asmr_download_dir', { newDir: picked })) as string;
+      setAsmrDownloadDir(updated);
+      onToast(`ASMR 下载目录已修改至：${updated}`);
+    } catch (err) {
+      onToast(`修改下载目录失败：${String(err)}`);
+    }
+  };
+
+  const handleRevealTrackFile = async (localPath: string) => {
+    if (!invoke) return;
+    try {
+      await invoke('cmd_open_local_target', {
+        path: localPath,
+        action: 'reveal',
+        exe: '',
+      });
+    } catch (err) {
+      onToast(`定位本地文件失败：${String(err)}`);
+    }
+  };
+
+  const handlePreviewSubtitle = async (work: PureAsmrItem, track: AsmrTrackItem) => {
+    setSubPreviewLoading(true);
+    try {
+      const text = await loadAsmrSubtitleText(track, work.url);
+      setSubPreview({ title: track.title, text: text || '（字幕文件内容为空）' });
+    } catch (err) {
+      onToast(`读取字幕失败：${String(err)}`);
+    } finally {
+      setSubPreviewLoading(false);
+    }
+  };
+
+  const handleSyncAllCovers = async () => {
+    const missing = items.filter((it) => {
+      const cid = it.localCoverId || it.id;
+      return !cachedCoverIds.has(cid) && /^https?:\/\//i.test(it.coverUrl);
+    });
+    if (missing.length === 0) {
+      onToast('全部作品封面均已缓存在本地');
+      return;
+    }
+    setIsSyncingCovers(true);
+    let okCount = 0;
+    for (const it of missing) {
+      const cid = it.localCoverId || it.id;
+      const ok = await cacheRemoteCoverLocally(cid, it.coverUrl, it.url);
+      if (ok) {
+        okCount++;
+        setCoverVersions((prev) => ({ ...prev, [cid]: (prev[cid] || 0) + 1 }));
+      }
+    }
+    await refreshCachedCoverIds();
+    setIsSyncingCovers(false);
+    onToast(`封面本地化完成：成功 ${okCount}/${missing.length} 张`);
+  };
+
+  const handleAddManualTrackToDetail = () => {
+    if (!detailWork) return;
+    const url = manualTrackUrl.trim();
+    const title = manualTrackTitle.trim();
+    if (!url || !title) {
+      onToast('请填写音轨/字幕名称与链接');
+      return;
+    }
+    const normalized = normalizeUrlInput(url);
+    const kind = normalizeKind(manualTrackKind, title);
+    const newTrk: AsmrTrackItem = {
+      id: makeTrackId('man'),
+      title,
+      folder: '',
+      kind,
+      streamUrl: normalized,
+      downloadUrl: normalized,
+    };
+    onUpdateItem({
+      ...detailWork,
+      tracks: [...detailWork.tracks, newTrk],
+      updatedAt: Date.now(),
+    });
+    setManualTrackTitle('');
+    setManualTrackUrl('');
+    setManualTrackOpen(false);
+    onToast(`已添加「${title}」`);
+  };
+
+  const handleUploadDraftCover = async (file?: File) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setCoverInput(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // Group tracks by folder inside Detail Modal
+  const groupedDetailTracks = useMemo(() => {
+    if (!detailWork) return [];
+    const groups = new Map<string, AsmrTrackItem[]>();
+    for (const t of detailWork.tracks) {
+      const key = t.folder?.trim() || '根目录';
+      const arr = groups.get(key) || [];
+      arr.push(t);
+      groups.set(key, arr);
+    }
+    return Array.from(groups.entries());
+  }, [detailWork]);
+
+  return (
+    <div className="space-y-5 pb-8">
+      {/* Hidden Web Folder Picker */}
+      <input
+        ref={webDirInputRef}
+        type="file"
+        multiple
+        webkitdirectory=""
+        className="hidden"
+        onChange={(e) => {
+          void handleWebFilesSelected(e.target.files);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Quick URL / RJ Parser & Action Header Card */}
+      <section className="bg-white border border-zinc-200/90 rounded-2xl p-4 sm:p-5 shadow-xs space-y-3.5">
+        <div className="flex items-center justify-between flex-wrap gap-2">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-xl bg-violet-50 border border-violet-200/80 flex items-center justify-center text-violet-600 shrink-0">
+              <Headphones className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="font-editorial text-base font-bold text-zinc-900 leading-tight">
+                ASMR 音声库与本地下载中心
+              </h2>
+              <p className="text-[11px] text-zinc-500">
+                粘贴网页链接或 RJ 号读取音轨、字幕与封面，支持在线试听与离线下载至本地目录
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => void handleImportLocalFolder()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 bg-white hover:border-violet-300 hover:bg-violet-50/50 text-xs font-medium text-zinc-700 transition-colors"
+            >
+              <FolderInput className="w-3.5 h-3.5 text-violet-600" />
+              <span>导入本地文件夹</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setHasPreviewPanel((v) => !v);
+                setFetchError(null);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-xs font-medium text-zinc-700 transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5 text-emerald-600" />
+              <span>手动录入</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDirModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 bg-white hover:border-sky-300 hover:bg-sky-50/60 text-xs font-medium text-zinc-700 transition-colors"
+            >
+              <FolderOpen className="w-3.5 h-3.5 text-sky-600" />
+              <span>下载目录</span>
+            </button>
+          </div>
+        </div>
+
+        {/* URL / RJ Input Bar */}
+        <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
+          <div className="relative flex-1 min-w-[220px]">
+            <Globe className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={urlInput}
+              onChange={(e) => setUrlInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void runPreviewFetch(urlInput);
+              }}
+              placeholder="输入 ASMR 网页地址（如 asmr.one/work/RJ...）或直接输入 RJ 号（如 RJ01234567）…"
+              className="w-full pl-9 pr-8 py-2 text-xs bg-zinc-50 border border-zinc-200 rounded-xl focus:outline-none focus:border-violet-400 focus:bg-white transition-colors"
+            />
+            {urlInput && (
+              <button
+                type="button"
+                onClick={() => setUrlInput('')}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void handlePasteAndFetch()}
+            disabled={isFetching}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-xs font-medium text-zinc-700 transition-colors shrink-0 disabled:opacity-50"
+            title="从剪贴板粘贴网址或 RJ 号并立即读取"
+          >
+            <ClipboardPaste className="w-3.5 h-3.5 text-violet-600" />
+            <span>粘贴并读取</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void runPreviewFetch(urlInput)}
+            disabled={isFetching}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-zinc-900 hover:bg-violet-700 text-white text-xs font-medium transition-colors shrink-0 disabled:opacity-60"
+          >
+            {isFetching ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5 text-violet-300" />}
+            <span>{isFetching ? '正在解析…' : '读取内容'}</span>
+          </button>
+        </div>
+
+        {/* Parsed Preview & Save Panel */}
+        {hasPreviewPanel && (
+          <div className="pt-3 border-t border-zinc-100 space-y-3">
+            {fetchError && (
+              <div className="px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
+                {fetchError}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-[150px_1fr] gap-4">
+              {/* Cover Preview */}
+              <div className="space-y-2">
+                <div className="aspect-[4/3] w-full rounded-xl overflow-hidden border border-zinc-200 bg-zinc-50">
+                  <AsmrCoverThumb
+                    coverUrl={coverInput}
+                    pageUrl={resolvedUrl}
+                    title={titleInput || rjInput}
+                  />
+                </div>
+                <label className="w-full inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-[11px] font-medium text-zinc-700 cursor-pointer transition-colors">
+                  <Upload className="w-3 h-3" />
+                  <span>上传本地封面</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      void handleUploadDraftCover(e.target.files?.[0]);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              </div>
+
+              {/* Metadata Inputs */}
+              <div className="space-y-2.5 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] text-zinc-500 mb-1">作品标题 *</label>
+                    <input
+                      type="text"
+                      value={titleInput}
+                      onChange={(e) => setTitleInput(e.target.value)}
+                      placeholder="作品名称"
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white focus:outline-none focus:border-violet-400"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-500 mb-1">RJ 编号 / 标识</label>
+                    <input
+                      type="text"
+                      value={rjInput}
+                      onChange={(e) => setRjInput(e.target.value)}
+                      placeholder="例如 RJ01234567"
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white font-mono-num focus:outline-none focus:border-violet-400"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-[11px] text-zinc-500 mb-1">社团 / 制作方</label>
+                    <input
+                      type="text"
+                      value={circleInput}
+                      onChange={(e) => setCircleInput(e.target.value)}
+                      placeholder="社团名"
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white focus:outline-none focus:border-violet-400"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-500 mb-1">声优 CV（逗号分隔）</label>
+                    <input
+                      type="text"
+                      value={vaInput}
+                      onChange={(e) => setVaInput(e.target.value)}
+                      placeholder="如 凉花みなせ, 上坂すみれ"
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white focus:outline-none focus:border-violet-400"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-500 mb-1">收藏状态</label>
+                    <select
+                      value={statusInput}
+                      onChange={(e) => setStatusInput(e.target.value as PureAsmrStatus)}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white focus:outline-none focus:border-violet-400"
+                    >
+                      {STATUS_OPTIONS.map((st) => (
+                        <option key={st} value={st}>
+                          {st}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] text-zinc-500 mb-1">标签（逗号分隔）</label>
+                    <input
+                      type="text"
+                      value={tagsInput}
+                      onChange={(e) => setTagsInput(e.target.value)}
+                      placeholder="助眠, 耳かき, 治愈"
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white focus:outline-none focus:border-violet-400"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-500 mb-1">封面链接（可选）</label>
+                    <input
+                      type="text"
+                      value={coverInput}
+                      onChange={(e) => setCoverInput(e.target.value)}
+                      placeholder="https://..."
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white focus:outline-none focus:border-violet-400"
+                    />
+                  </div>
+                </div>
+
+                {/* Detected Tracks Preview Summary */}
+                <div className="flex items-center justify-between flex-wrap gap-2 bg-zinc-50 border border-zinc-200/80 rounded-xl px-3 py-2">
+                  <div className="text-xs text-zinc-600 flex items-center gap-2 flex-wrap">
+                    <FileAudio className="w-4 h-4 text-violet-600 shrink-0" />
+                    {draftTracks.length > 0 ? (
+                      <span>
+                        已解析 <strong className="font-mono-num text-zinc-900">{draftTracks.filter((t) => t.kind === 'audio').length}</strong> 条音轨
+                        {draftTracks.some((t) => t.kind === 'subtitle') && (
+                          <> · <strong className="font-mono-num text-zinc-900">{draftTracks.filter((t) => t.kind === 'subtitle').length}</strong> 份字幕</>
+                        )}
+                        {draftTracks.some((t) => t.totalBytes) && (
+                          <> · 总计 <span className="font-mono-num">{formatBytes(draftTracks.reduce((acc, t) => acc + (t.totalBytes || 0), 0))}</span></>
+                        )}
+                      </span>
+                    ) : (
+                      <span className="text-zinc-400">暂未识别到音轨文件（保存后可在作品详情页手动添加或绑定本地文件）</span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={resetDraft}
+                      className="px-3 py-1.5 rounded-lg border border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveDraft(false)}
+                      className="px-3.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white font-medium"
+                    >
+                      保存至 ASMR 库
+                    </button>
+                    {draftTracks.length > 0 && isTauriEnv && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveDraft(true)}
+                        className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white font-medium"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>保存并全部下载到本地</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Filter & Toolbar Row */}
+      <section className="flex items-center justify-between flex-wrap gap-2.5 text-xs">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <div className="inline-flex items-center bg-white border border-zinc-200 rounded-lg p-0.5">
+            {(
+              [
+                { key: 'all', label: `全部 (${items.length})` },
+                ...STATUS_OPTIONS.map((st) => ({
+                  key: st,
+                  label: `${st} (${items.filter((i) => i.status === st).length})`,
+                })),
+                {
+                  key: 'localOnly',
+                  label: `已下载本地 (${items.filter((i) => i.tracks.some((t) => Boolean(t.localPath))).length})`,
+                },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => setStatusFilter(tab.key)}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                  statusFilter === tab.key
+                    ? 'bg-zinc-900 text-white'
+                    : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          {/* CV Multi-select */}
+          {vaStats.length > 0 && (
+            <div className="relative" ref={vaMenuRef}>
+              <button
+                type="button"
+                onClick={() => setVaMenuOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border transition-colors ${
+                  vaFilters.length > 0
+                    ? 'bg-violet-50 border-violet-300 text-violet-900 font-medium'
+                    : 'bg-white border-zinc-200 text-zinc-700 hover:border-zinc-300'
+                }`}
+              >
+                <Mic className="w-3.5 h-3.5 text-violet-600" />
+                <span>{vaFilters.length > 0 ? `CV (${vaFilters.length})` : `全部声优 (${vaStats.length})`}</span>
+                <ChevronDown className="w-3 h-3 opacity-60" />
+              </button>
+              {vaMenuOpen && (
+                <div className="absolute left-0 top-full mt-1.5 z-30 w-60 bg-white border border-zinc-200 rounded-xl shadow-lg p-2 space-y-1 max-h-64 overflow-y-auto">
+                  {vaFilters.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setVaFilters([])}
+                      className="w-full text-right text-[11px] text-rose-600 px-2 pb-1 border-b border-zinc-100"
+                    >
+                      清空已选
+                    </button>
+                  )}
+                  {vaStats.map((va) => {
+                    const checked = vaFilters.includes(va.name);
+                    return (
+                      <button
+                        key={va.name}
+                        type="button"
+                        onClick={() =>
+                          setVaFilters((prev) =>
+                            prev.includes(va.name) ? prev.filter((x) => x !== va.name) : [...prev, va.name]
+                          )
+                        }
+                        className={`w-full flex items-center justify-between px-2 py-1.5 rounded-lg text-left ${
+                          checked ? 'bg-violet-50 text-violet-900 font-medium' : 'text-zinc-700 hover:bg-zinc-50'
+                        }`}
+                      >
+                        <span className="truncate">{va.name}</span>
+                        <span className="font-mono-num text-[11px] text-zinc-400">{va.count}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Tag Multi-select */}
+          {tagStats.length > 0 && (
+            <div className="relative" ref={tagMenuRef}>
+              <button
+                type="button"
+                onClick={() => setTagMenuOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border transition-colors ${
+                  tagFilters.length > 0
+                    ? 'bg-sky-50 border-sky-300 text-sky-900 font-medium'
+                    : 'bg-white border-zinc-200 text-zinc-700 hover:border-zinc-300'
+                }`}
+              >
+                <Tag className="w-3.5 h-3.5 text-sky-600" />
+                <span>{tagFilters.length > 0 ? `标签 (${tagFilters.length})` : `全部标签 (${tagStats.length})`}</span>
+                <ChevronDown className="w-3 h-3 opacity-60" />
+              </button>
+              {tagMenuOpen && (
+                <div className="absolute left-0 top-full mt-1.5 z-30 w-60 bg-white border border-zinc-200 rounded-xl shadow-lg p-2 space-y-1 max-h-64 overflow-y-auto">
+                  {tagFilters.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setTagFilters([])}
+                      className="w-full text-right text-[11px] text-rose-600 px-2 pb-1 border-b border-zinc-100"
+                    >
+                      清空已选
+                    </button>
+                  )}
+                  {tagStats.map((tg) => {
+                    const checked = tagFilters.includes(tg.name);
+                    return (
+                      <button
+                        key={tg.name}
+                        type="button"
+                        onClick={() =>
+                          setTagFilters((prev) =>
+                            prev.includes(tg.name) ? prev.filter((x) => x !== tg.name) : [...prev, tg.name]
+                          )
+                        }
+                        className={`w-full flex items-center justify-between px-2 py-1.5 rounded-lg text-left ${
+                          checked ? 'bg-sky-50 text-sky-900 font-medium' : 'text-zinc-700 hover:bg-zinc-50'
+                        }`}
+                      >
+                        <span className="truncate">{tg.name}</span>
+                        <span className="font-mono-num text-[11px] text-zinc-400">{tg.count}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 ml-auto flex-wrap">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={localSearch}
+              onChange={(e) => setLocalSearch(e.target.value)}
+              placeholder="筛选作品、RJ号、CV…"
+              className="pl-7 pr-6 py-1.5 bg-white border border-zinc-200 rounded-lg text-xs focus:outline-none focus:border-violet-400 w-44"
+            />
+            {localSearch && (
+              <button
+                type="button"
+                onClick={() => setLocalSearch('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+
+          <select
+            value={sortMode}
+            onChange={(e) => setSortMode(e.target.value as 'updatedDesc' | 'createdDesc' | 'titleAsc')}
+            className="px-2.5 py-1.5 bg-white border border-zinc-200 rounded-lg text-zinc-700 focus:outline-none"
+          >
+            <option value="updatedDesc">最近更新 ↓</option>
+            <option value="createdDesc">收录时间 ↓</option>
+            <option value="titleAsc">标题 A-Z</option>
+          </select>
+
+          {items.length > 0 && (
+            <button
+              type="button"
+              onClick={() => void handleSyncAllCovers()}
+              disabled={isSyncingCovers}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-600 disabled:opacity-50"
+              title="将尚未缓存的远程封面图保存到本地，离线也能稳定显示"
+            >
+              {isSyncingCovers ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5 text-emerald-600" />}
+              <span>补全本地封面</span>
+            </button>
+          )}
+        </div>
+      </section>
+
+      {/* Empty State or Cards Grid */}
+      {displayedItems.length === 0 ? (
+        <div className="bg-white border border-dashed border-zinc-300 rounded-2xl py-16 px-6 text-center space-y-3">
+          <div className="w-12 h-12 rounded-2xl bg-violet-50 border border-violet-100 mx-auto flex items-center justify-center text-violet-500">
+            <Headphones className="w-6 h-6" />
+          </div>
+          <div className="space-y-1">
+            <h3 className="font-editorial text-sm font-bold text-zinc-800">
+              {items.length === 0 ? '还没有收录任何 ASMR 作品' : '当前筛选条件下没有匹配的作品'}
+            </h3>
+            <p className="text-xs text-zinc-500 max-w-md mx-auto leading-relaxed">
+              上方可粘贴 ASMR 作品网址（如 asmr.one 链接）或输入 RJ 号自动读取封面、声优、音轨与字幕，也可直接导入电脑里已有的本地音频文件夹。
+            </p>
+          </div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+          {displayedItems.map((item) => {
+            const st = STATUS_STYLE[item.status] || STATUS_STYLE['想听'];
+            const audioTracks = item.tracks.filter((t) => t.kind === 'audio');
+            const subTracks = item.tracks.filter((t) => t.kind === 'subtitle');
+            const downloadedAudioCount = audioTracks.filter((t) => Boolean(t.localPath)).length;
+            const totalLocalBytes = item.tracks.reduce((acc, t) => acc + (t.downloadedBytes || 0), 0);
+            const isWorkPlaying = activeWorkId === item.id && isPlaying;
+            const isWorkCurrent = activeWorkId === item.id;
+            const firstAudioTrack = audioTracks[item.watchedTrackIdx || 0] || audioTracks[0];
+            const isBatchingThis = batchProgress?.workId === item.id;
+
+            return (
+              <article
+                key={item.id}
+                className={`group bg-white border rounded-2xl overflow-hidden flex flex-col transition-all duration-200 shadow-xs hover:shadow-md ${
+                  isWorkCurrent ? 'border-violet-400 ring-1 ring-violet-200' : 'border-zinc-200/90 hover:border-zinc-400'
+                }`}
+              >
+                {/* 4:3 Cover Area */}
+                <div
+                  onClick={() => setDetailWorkId(item.id)}
+                  className="relative aspect-[4/3] w-full bg-zinc-100 border-b border-zinc-100 overflow-hidden cursor-pointer"
+                >
+                  <AsmrCoverThumb
+                    localCoverId={item.localCoverId || item.id}
+                    coverUrl={item.coverUrl}
+                    pageUrl={item.url}
+                    title={item.title}
+                    cacheVersion={coverVersions[item.localCoverId || item.id] || 0}
+                    className="transition-transform duration-300 group-hover:scale-[1.04]"
+                  />
+
+                  {/* Top-left Status Badge */}
+                  <span
+                    className={`absolute top-2.5 left-2.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-medium shadow-xs backdrop-blur-xs ${st.badge}`}
+                  >
+                    <span className={`w-1.5 h-1.5 rounded-full ${st.dot}`} />
+                    {item.status}
+                  </span>
+
+                  {/* Top-right Favorite Star */}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onUpdateItem({
+                        ...item,
+                        favorite: !item.favorite,
+                        updatedAt: Date.now(),
+                      });
+                    }}
+                    className={`absolute top-2.5 right-2.5 w-7 h-7 rounded-full flex items-center justify-center backdrop-blur-xs transition-colors ${
+                      item.favorite
+                        ? 'bg-amber-400 text-white shadow-xs'
+                        : 'bg-black/40 text-white/90 hover:bg-black/65'
+                    }`}
+                    title={item.favorite ? '取消收藏' : '加入收藏'}
+                  >
+                    <Star className={`w-3.5 h-3.5 ${item.favorite ? 'fill-current' : ''}`} />
+                  </button>
+
+                  {/* Bottom-left RJ / Local indicator */}
+                  <div className="pointer-events-none absolute bottom-2 left-2.5 flex items-center gap-1">
+                    {item.rjCode && (
+                      <span className="px-1.5 py-0.5 rounded bg-black/65 backdrop-blur-xs font-mono-num text-[10px] font-medium text-white">
+                        {item.rjCode}
+                      </span>
+                    )}
+                    {downloadedAudioCount > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-600/85 backdrop-blur-xs text-[10px] font-medium text-white">
+                        已本地 {downloadedAudioCount}/{audioTracks.length}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Quick Hover Play Button */}
+                  {firstAudioTrack && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (isWorkCurrent) onTogglePlay();
+                        else onPlayTrack(item, firstAudioTrack);
+                      }}
+                      className={`absolute bottom-2 right-2.5 w-9 h-9 rounded-full flex items-center justify-center shadow-md transition-all ${
+                        isWorkPlaying
+                          ? 'bg-violet-600 text-white opacity-100'
+                          : 'bg-zinc-900/85 hover:bg-violet-600 text-white opacity-0 group-hover:opacity-100'
+                      }`}
+                      title={isWorkPlaying ? '暂停播放' : '立即播放'}
+                    >
+                      {isWorkPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
+                    </button>
+                  )}
+                </div>
+
+                {/* Card Body */}
+                <div className="p-3.5 flex-1 flex flex-col justify-between gap-2.5">
+                  <div className="space-y-1.5 min-w-0">
+                    <h3
+                      onClick={() => setDetailWorkId(item.id)}
+                      className="font-editorial text-[13px] font-bold text-zinc-900 leading-snug line-clamp-2 cursor-pointer hover:text-violet-700 transition-colors"
+                      title={item.title}
+                    >
+                      {item.title}
+                    </h3>
+
+                    {/* Unboxed Clean Metadata Line: Circle · CVs */}
+                    {(item.circle || (item.voiceActors && item.voiceActors.length > 0)) && (
+                      <div className="text-[11px] text-zinc-500 truncate">
+                        {item.circle && <span className="font-medium text-zinc-700">{item.circle}</span>}
+                        {item.circle && item.voiceActors && item.voiceActors.length > 0 && (
+                          <span className="mx-1 text-zinc-300">·</span>
+                        )}
+                        {item.voiceActors && item.voiceActors.length > 0 && (
+                          <span>{item.voiceActors.join(', ')}</span>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Compact Tags */}
+                    {item.tags && item.tags.length > 0 && (
+                      <div className="text-[11px] text-zinc-400 truncate">
+                        {item.tags.slice(0, 4).join(' · ')}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Tracks & Actions Footer */}
+                  <div className="pt-2 border-t border-zinc-100 space-y-2">
+                    <div className="flex items-center justify-between text-[11px] text-zinc-500 font-mono-num">
+                      <span>
+                        {audioTracks.length} 音轨
+                        {subTracks.length > 0 ? ` · ${subTracks.length} 字幕` : ''}
+                      </span>
+                      <span>
+                        {totalLocalBytes > 0
+                          ? `本地 ${formatBytes(totalLocalBytes)}`
+                          : item.siteName || '在线资源'}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (firstAudioTrack) {
+                              if (isWorkCurrent) onTogglePlay();
+                              else onPlayTrack(item, firstAudioTrack);
+                            } else {
+                              setDetailWorkId(item.id);
+                            }
+                          }}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors ${
+                            isWorkPlaying
+                              ? 'bg-violet-600 text-white'
+                              : 'bg-zinc-900 hover:bg-violet-700 text-white'
+                          }`}
+                        >
+                          {isWorkPlaying ? (
+                            <>
+                              <Pause className="w-3 h-3" />
+                              <span>播放中</span>
+                            </>
+                          ) : (
+                            <>
+                              <Play className="w-3 h-3" />
+                              <span>{item.watchedTrackIdx ? `续播 #${item.watchedTrackIdx + 1}` : '试听'}</span>
+                            </>
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setDetailWorkId(item.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-[11px] font-medium text-zinc-700 transition-colors"
+                        >
+                          {isBatchingThis ? (
+                            <Loader2 className="w-3 h-3 animate-spin text-violet-600" />
+                          ) : (
+                            <Download className="w-3 h-3 text-emerald-600" />
+                          )}
+                          <span>音轨/下载</span>
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-0.5 text-zinc-400">
+                        {item.url && safeHref(item.url) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openExternalOrLocalLink(item.url, localOpenMode, openerCfg, onToast)
+                            }
+                            className="p-1 hover:text-violet-600 transition-colors"
+                            title="打开源网页"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setEditingItem({ ...item })}
+                          className="p-1 hover:text-sky-600 transition-colors"
+                          title="编辑作品信息"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingDelete(item);
+                            setDeleteLocalWithItem(false);
+                          }}
+                          className="p-1 hover:text-rose-600 transition-colors"
+                          title="删除"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* Track List, Download & Detail Modal                                  */}
+      {/* ==================================================================== */}
+      {detailWork && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] flex items-center justify-center p-3 sm:p-5"
+          onClick={() => setDetailWorkId(null)}
+        >
+          <div
+            className="bg-white border border-zinc-200 rounded-2xl w-full max-w-4xl max-h-[90vh] shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Modal Header */}
+            <div className="px-5 py-3.5 border-b border-zinc-200 flex items-center justify-between gap-3 bg-zinc-50/70">
+              <div className="flex items-center gap-2 min-w-0">
+                <Headphones className="w-4 h-4 text-violet-600 shrink-0" />
+                <span className="font-editorial font-bold text-sm text-zinc-900 truncate">
+                  {detailWork.title}
+                </span>
+                {detailWork.rjCode && (
+                  <span className="px-2 py-0.5 rounded bg-zinc-200/80 font-mono-num text-[11px] font-medium text-zinc-700 shrink-0">
+                    {detailWork.rjCode}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailWorkId(null)}
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-800 hover:bg-zinc-200/60"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div className="flex-1 overflow-y-auto p-5 space-y-5">
+              {/* Top Info Strip */}
+              <div className="grid grid-cols-1 sm:grid-cols-[180px_1fr] gap-4">
+                <div className="aspect-[4/3] w-full rounded-xl overflow-hidden border border-zinc-200 bg-zinc-100">
+                  <AsmrCoverThumb
+                    localCoverId={detailWork.localCoverId || detailWork.id}
+                    coverUrl={detailWork.coverUrl}
+                    pageUrl={detailWork.url}
+                    title={detailWork.title}
+                    cacheVersion={coverVersions[detailWork.localCoverId || detailWork.id] || 0}
+                  />
+                </div>
+
+                <div className="space-y-2.5 text-xs min-w-0">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="text-zinc-600">
+                      {detailWork.circle && (
+                        <>
+                          社团：<strong className="text-zinc-900">{detailWork.circle}</strong>
+                        </>
+                      )}
+                      {detailWork.voiceActors && detailWork.voiceActors.length > 0 && (
+                        <span className="ml-3">
+                          CV：<strong className="text-zinc-900">{detailWork.voiceActors.join('、')}</strong>
+                        </span>
+                      )}
+                    </div>
+                    <select
+                      value={detailWork.status}
+                      onChange={(e) =>
+                        onUpdateItem({
+                          ...detailWork,
+                          status: e.target.value as PureAsmrStatus,
+                          updatedAt: Date.now(),
+                        })
+                      }
+                      className="px-2.5 py-1 rounded-lg border border-zinc-200 bg-white font-medium text-zinc-700"
+                    >
+                      {STATUS_OPTIONS.map((st) => (
+                        <option key={st} value={st}>
+                          状态：{st}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {detailWork.tags.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {detailWork.tags.map((t) => (
+                        <span
+                          key={t}
+                          className="px-2 py-0.5 rounded bg-zinc-100 text-zinc-600 text-[11px]"
+                        >
+                          {t}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {detailWork.description && (
+                    <p className="text-zinc-500 leading-relaxed line-clamp-3">{detailWork.description}</p>
+                  )}
+
+                  {detailWork.note && (
+                    <div className="px-3 py-1.5 rounded-lg bg-amber-50/70 border border-amber-200/70 text-amber-900">
+                      备注：{detailWork.note}
+                    </div>
+                  )}
+
+                  {/* Batch Download & Folder Action Bar */}
+                  <div className="pt-1 flex items-center gap-2 flex-wrap">
+                    {batchProgress?.workId === detailWork.id ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          cancelBatchRef.current = true;
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium"
+                      >
+                        <Square className="w-3 h-3 fill-current" />
+                        <span>
+                          停止下载 ({batchProgress.done}/{batchProgress.total})
+                        </span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadAllTracks(detailWork.id)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white font-medium transition-colors"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>一键下载全部音轨与字幕</span>
+                      </button>
+                    )}
+
+                    {isTauriEnv && (
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenAsmrDir(detailWork.localFolder)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 font-medium"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5 text-sky-600" />
+                        <span>打开本地文件夹</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setManualTrackOpen((v) => !v)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 font-medium"
+                    >
+                      <Plus className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>添加音轨/字幕链接</span>
+                    </button>
+
+                    {detailWork.url && safeHref(detailWork.url) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openExternalOrLocalLink(
+                            detailWork.url,
+                            localOpenMode,
+                            openerCfg,
+                            onToast
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>打开原网页</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {batchProgress?.workId === detailWork.id && (
+                    <div className="bg-violet-50 border border-violet-200 rounded-xl px-3 py-2 space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] text-violet-900">
+                        <span className="truncate font-medium">正在下载：{batchProgress.currentTitle}</span>
+                        <span className="font-mono-num shrink-0">
+                          {batchProgress.done}/{batchProgress.total}
+                        </span>
+                      </div>
+                      <div className="w-full h-1.5 bg-violet-200 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-violet-600 transition-all duration-300"
+                          style={{
+                            width: `${Math.round(((batchProgress.done + 0.3) / Math.max(1, batchProgress.total)) * 100)}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Manual Add Track Form */}
+              {manualTrackOpen && (
+                <div className="bg-zinc-50 border border-zinc-200 rounded-xl p-3 flex items-end gap-2 flex-wrap text-xs">
+                  <div className="flex-1 min-w-[160px]">
+                    <label className="block text-[11px] text-zinc-500 mb-1">文件名称（建议含扩展名如 .mp3/.lrc）</label>
+                    <input
+                      type="text"
+                      value={manualTrackTitle}
+                      onChange={(e) => setManualTrackTitle(e.target.value)}
+                      placeholder="01_耳かき.mp3"
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white"
+                    />
+                  </div>
+                  <div className="flex-[2] min-w-[220px]">
+                    <label className="block text-[11px] text-zinc-500 mb-1">直链地址 (http/https)</label>
+                    <input
+                      type="text"
+                      value={manualTrackUrl}
+                      onChange={(e) => setManualTrackUrl(e.target.value)}
+                      placeholder="https://..."
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-500 mb-1">类型</label>
+                    <select
+                      value={manualTrackKind}
+                      onChange={(e) => setManualTrackKind(e.target.value as AsmrTrackKind)}
+                      className="px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white"
+                    >
+                      <option value="audio">音频</option>
+                      <option value="subtitle">字幕 (.lrc/.vtt)</option>
+                      <option value="archive">压缩包</option>
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleAddManualTrackToDetail}
+                    className="px-3.5 py-1.5 rounded-lg bg-zinc-900 text-white font-medium"
+                  >
+                    确认添加
+                  </button>
+                </div>
+              )}
+
+              {/* Grouped Track List */}
+              {detailWork.tracks.length === 0 ? (
+                <div className="py-10 text-center text-xs text-zinc-400 border border-dashed border-zinc-200 rounded-xl">
+                  当前作品尚无音轨列表，可点击上方「添加音轨/字幕链接」补充直链。
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {groupedDetailTracks.map(([folderName, groupTracks]) => (
+                    <div key={folderName} className="border border-zinc-200 rounded-xl overflow-hidden">
+                      <div className="px-3.5 py-2 bg-zinc-50 border-b border-zinc-200 flex items-center justify-between text-xs font-medium text-zinc-700">
+                        <span className="inline-flex items-center gap-1.5 truncate">
+                          <FolderOpen className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                          <span className="truncate">{folderName}</span>
+                        </span>
+                        <span className="font-mono-num text-[11px] text-zinc-400 shrink-0">
+                          {groupTracks.length} 项
+                        </span>
+                      </div>
+
+                      <div className="divide-y divide-zinc-100">
+                        {groupTracks.map((trk, idx) => {
+                          const isAudio = trk.kind === 'audio';
+                          const isSub = trk.kind === 'subtitle';
+                          const isThisPlaying =
+                            activeWorkId === detailWork.id && activeTrackId === trk.id && isPlaying;
+                          const isThisCurrent =
+                            activeWorkId === detailWork.id && activeTrackId === trk.id;
+                          const isDownloadingThis = downloadingTrackIds.has(trk.id);
+                          const extLabel = getTrackExtension(trk.title).toUpperCase();
+                          const sizeLabel = formatBytes(trk.downloadedBytes || trk.totalBytes);
+
+                          return (
+                            <div
+                              key={trk.id}
+                              className={`px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs transition-colors ${
+                                isThisCurrent ? 'bg-violet-50/75' : 'hover:bg-zinc-50/80'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                <span className="font-mono-num text-[11px] text-zinc-400 w-5 text-right shrink-0">
+                                  {idx + 1}
+                                </span>
+                                {isAudio ? (
+                                  <FileAudio
+                                    className={`w-4 h-4 shrink-0 ${
+                                      isThisCurrent ? 'text-violet-600' : 'text-zinc-400'
+                                    }`}
+                                  />
+                                ) : isSub ? (
+                                  <Subtitles className="w-4 h-4 shrink-0 text-sky-500" />
+                                ) : (
+                                  <FileText className="w-4 h-4 shrink-0 text-zinc-400" />
+                                )}
+
+                                <div className="min-w-0 flex-1">
+                                  <div
+                                    className={`truncate font-medium ${
+                                      isThisCurrent ? 'text-violet-900' : 'text-zinc-800'
+                                    }`}
+                                    title={trk.title}
+                                  >
+                                    {trk.title}
+                                  </div>
+                                  <div className="text-[11px] text-zinc-400 font-mono-num flex items-center gap-1.5 flex-wrap">
+                                    {extLabel && <span>{extLabel}</span>}
+                                    {trk.durationSec ? (
+                                      <>
+                                        <span>·</span>
+                                        <span>{formatDurationSec(trk.durationSec)}</span>
+                                      </>
+                                    ) : null}
+                                    {sizeLabel && (
+                                      <>
+                                        <span>·</span>
+                                        <span>{sizeLabel}</span>
+                                      </>
+                                    )}
+                                    <span>·</span>
+                                    {trk.localPath ? (
+                                      <span className="inline-flex items-center gap-0.5 text-emerald-700 font-medium">
+                                        <HardDrive className="w-2.5 h-2.5" /> 已本地保存
+                                      </span>
+                                    ) : (
+                                      <span className="inline-flex items-center gap-0.5 text-zinc-400">
+                                        <Globe className="w-2.5 h-2.5" /> 在线
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {isAudio && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (isThisCurrent) onTogglePlay();
+                                      else onPlayTrack(detailWork, trk);
+                                    }}
+                                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium transition-colors ${
+                                      isThisPlaying
+                                        ? 'bg-violet-600 text-white'
+                                        : 'bg-zinc-900 hover:bg-violet-700 text-white'
+                                    }`}
+                                  >
+                                    {isThisPlaying ? (
+                                      <>
+                                        <Pause className="w-3 h-3" />
+                                        <span>暂停</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Play className="w-3 h-3" />
+                                        <span>播放</span>
+                                      </>
+                                    )}
+                                  </button>
+                                )}
+
+                                {isSub && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handlePreviewSubtitle(detailWork, trk)}
+                                    disabled={subPreviewLoading}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-800 font-medium"
+                                  >
+                                    <Subtitles className="w-3 h-3" />
+                                    <span>查看台本</span>
+                                  </button>
+                                )}
+
+                                {trk.localPath && isTauriEnv ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleRevealTrackFile(trk.localPath!)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-medium"
+                                    title="在资源管理器中定位该文件"
+                                  >
+                                    <Check className="w-3 h-3" />
+                                    <span>定位</span>
+                                  </button>
+                                ) : /^https?:\/\//i.test(trk.downloadUrl || trk.streamUrl || '') ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDownloadSingleTrack(detailWork.id, trk.id)}
+                                    disabled={isDownloadingThis}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 text-zinc-700 font-medium disabled:opacity-50"
+                                  >
+                                    {isDownloadingThis ? (
+                                      <Loader2 className="w-3 h-3 animate-spin text-violet-600" />
+                                    ) : (
+                                      <Download className="w-3 h-3 text-emerald-600" />
+                                    )}
+                                    <span>{isDownloadingThis ? '下载中' : '下载'}</span>
+                                  </button>
+                                ) : null}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Subtitle Text Viewer Modal */}
+      {subPreview && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/50 flex items-center justify-center p-4"
+          onClick={() => setSubPreview(null)}
+        >
+          <div
+            className="bg-white border border-zinc-200 rounded-2xl w-full max-w-2xl max-h-[80vh] shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-zinc-200 flex items-center justify-between text-xs font-semibold text-zinc-900">
+              <span className="truncate">{subPreview.title}</span>
+              <button
+                type="button"
+                onClick={() => setSubPreview(null)}
+                className="p-1 text-zinc-400 hover:text-zinc-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <pre className="p-4 text-xs text-zinc-700 leading-relaxed whitespace-pre-wrap overflow-y-auto flex-1 font-sans">
+              {subPreview.text}
+            </pre>
+          </div>
+        </div>
+      )}
+
+      {/* ASMR Download Directory Settings Modal */}
+      {dirModalOpen && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/45 flex items-center justify-center p-4"
+          onClick={() => setDirModalOpen(false)}
+        >
+          <div
+            className="bg-white border border-zinc-200 rounded-2xl w-full max-w-md shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-zinc-200 flex items-center justify-between font-semibold text-sm text-zinc-900">
+              <span>ASMR 下载目录设置</span>
+              <button
+                type="button"
+                onClick={() => setDirModalOpen(false)}
+                className="text-zinc-400 hover:text-zinc-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs text-zinc-600">
+              {isTauriEnv ? (
+                <>
+                  <p>离线下载的音轨与字幕会按作品子目录保存至下方路径（独立于番剧 JSON 数据，不占用备份大小）：</p>
+                  <div className="p-2.5 rounded-xl bg-zinc-50 border border-zinc-200 font-mono-num text-zinc-800 break-all">
+                    {loadingDir ? '读取中…' : asmrDownloadDir || '默认存储目录下的 asmr_library'}
+                  </div>
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleChangeAsmrDir()}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white font-medium"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      <span>更换下载位置（如大容量盘符）</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenAsmrDir()}
+                      className="px-3 py-2 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 font-medium"
+                    >
+                      打开目录
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <p className="leading-relaxed">
+                  当前处于浏览器网页预览模式，点击下载会通过本地安全代理触发浏览器默认下载；打包为桌面端 <code className="font-mono-num">.exe</code> 后支持指定独立大容量目录、断点续传下载与本地无损音轨极速流式播放。
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Metadata Modal */}
+      {editingItem && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/45 flex items-center justify-center p-4"
+          onClick={() => setEditingItem(null)}
+        >
+          <div
+            className="bg-white border border-zinc-200 rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-zinc-200 flex items-center justify-between font-semibold text-sm text-zinc-900">
+              <span>编辑 ASMR 作品信息</span>
+              <button
+                type="button"
+                onClick={() => setEditingItem(null)}
+                className="text-zinc-400 hover:text-zinc-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              <div>
+                <label className="block text-[11px] text-zinc-500 mb-1">作品标题</label>
+                <input
+                  type="text"
+                  value={editingItem.title}
+                  onChange={(e) => setEditingItem({ ...editingItem, title: e.target.value })}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] text-zinc-500 mb-1">RJ 编号</label>
+                  <input
+                    type="text"
+                    value={editingItem.rjCode || ''}
+                    onChange={(e) => setEditingItem({ ...editingItem, rjCode: e.target.value })}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 font-mono-num"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-zinc-500 mb-1">状态</label>
+                  <select
+                    value={editingItem.status}
+                    onChange={(e) =>
+                      setEditingItem({ ...editingItem, status: e.target.value as PureAsmrStatus })
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200"
+                  >
+                    {STATUS_OPTIONS.map((st) => (
+                      <option key={st} value={st}>
+                        {st}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] text-zinc-500 mb-1">社团名</label>
+                  <input
+                    type="text"
+                    value={editingItem.circle || ''}
+                    onChange={(e) => setEditingItem({ ...editingItem, circle: e.target.value })}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-zinc-500 mb-1">声优 CV（逗号分隔）</label>
+                  <input
+                    type="text"
+                    value={(editingItem.voiceActors || []).join(', ')}
+                    onChange={(e) =>
+                      setEditingItem({ ...editingItem, voiceActors: parseListInput(e.target.value) })
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-[11px] text-zinc-500 mb-1">标签（逗号分隔）</label>
+                <input
+                  type="text"
+                  value={(editingItem.tags || []).join(', ')}
+                  onChange={(e) =>
+                    setEditingItem({ ...editingItem, tags: parseListInput(e.target.value) })
+                  }
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-zinc-500 mb-1">源网页链接</label>
+                <input
+                  type="text"
+                  value={editingItem.url}
+                  onChange={(e) => setEditingItem({ ...editingItem, url: e.target.value })}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-zinc-500 mb-1">封面图片链接</label>
+                <input
+                  type="text"
+                  value={editingItem.coverUrl}
+                  onChange={(e) => setEditingItem({ ...editingItem, coverUrl: e.target.value })}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-zinc-500 mb-1">备注心得</label>
+                <textarea
+                  rows={2}
+                  value={editingItem.note}
+                  onChange={(e) => setEditingItem({ ...editingItem, note: e.target.value })}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200"
+                />
+              </div>
+            </div>
+            <div className="px-5 py-3 border-t border-zinc-200 bg-zinc-50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingItem(null)}
+                className="px-3 py-1.5 text-xs rounded-lg border border-zinc-200 bg-white text-zinc-700"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const updated: PureAsmrItem = {
+                    ...editingItem,
+                    title: editingItem.title.trim() || '未命名作品',
+                    updatedAt: Date.now(),
+                  };
+                  onUpdateItem(updated, true);
+                  if (/^https?:\/\//i.test(updated.coverUrl)) {
+                    const cid = updated.localCoverId || updated.id;
+                    void cacheRemoteCoverLocally(cid, updated.coverUrl, updated.url, true).then((ok) => {
+                      if (ok) {
+                        setCoverVersions((prev) => ({ ...prev, [cid]: (prev[cid] || 0) + 1 }));
+                        void refreshCachedCoverIds();
+                      }
+                    });
+                  }
+                  setEditingItem(null);
+                  onToast('已保存作品修改');
+                }}
+                className="px-4 py-1.5 text-xs font-medium rounded-lg bg-zinc-900 text-white hover:bg-zinc-800"
+              >
+                保存修改
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Dialog */}
+      {pendingDelete && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/45 flex items-center justify-center p-4"
+          onClick={() => setPendingDelete(null)}
+        >
+          <div
+            className="bg-white border border-zinc-200 rounded-2xl w-full max-w-md shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-zinc-200 font-semibold text-sm text-zinc-900">
+              删除 ASMR 作品确认
+            </div>
+            <div className="p-5 space-y-3 text-xs text-zinc-600">
+              <p>确定要从 ASMR 列表中移除「{pendingDelete.title}」吗？</p>
+              {isTauriEnv && pendingDelete.tracks.some((t) => Boolean(t.localPath)) && (
+                <label className="flex items-start gap-2 p-2.5 rounded-xl bg-rose-50/70 border border-rose-200 text-rose-900 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={deleteLocalWithItem}
+                    onChange={(e) => setDeleteLocalWithItem(e.target.checked)}
+                    className="mt-0.5 rounded border-rose-300"
+                  />
+                  <span>
+                    同时删除软件下载目录中保存的本地音频与字幕文件（仅删除内置下载目录内文件，不会误删外部导入的原文件夹）
+                  </span>
+                </label>
+              )}
+            </div>
+            <div className="px-5 py-3 border-t border-zinc-200 bg-zinc-50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDelete(null)}
+                className="px-3 py-1.5 text-xs bg-white border border-zinc-200 rounded-lg text-zinc-700"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = pendingDelete;
+                  setPendingDelete(null);
+                  if (detailWorkId === target.id) setDetailWorkId(null);
+                  void deleteLocalCover(target.localCoverId || target.id);
+                  onDeleteItem(target.id, deleteLocalWithItem);
+                }}
+                className="px-3.5 py-1.5 text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white rounded-lg"
+              >
+                确认删除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

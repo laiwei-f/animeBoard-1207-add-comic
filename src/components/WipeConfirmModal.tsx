@@ -8,6 +8,7 @@ interface WipeConfirmModalProps {
   animeCount: number;
   sourceCount: number;
   eventCount: number;
+  asmrCount?: number;
 }
 
 export const WipeConfirmModal: React.FC<WipeConfirmModalProps> = ({
@@ -17,6 +18,7 @@ export const WipeConfirmModal: React.FC<WipeConfirmModalProps> = ({
   animeCount,
   sourceCount,
   eventCount,
+  asmrCount = 0,
 }) => {
   const [step, setStep] = useState<1 | 2>(1);
   const [confirmText, setConfirmText] = useState('');
@@ -63,6 +65,7 @@ export const WipeConfirmModal: React.FC<WipeConfirmModalProps> = ({
                 <div>· 番剧 / 衍生作品：{animeCount} 部</div>
                 <div>· 系列原作书架：{sourceCount} 部</div>
                 <div>· 追番日历手动日程：{eventCount} 条</div>
+                {asmrCount > 0 && <div>· ASMR 音声库：{asmrCount} 部</div>}
               </div>
               <p className="text-zinc-500">建议先在左侧边栏点击「导出备份」保存 JSON 文件。</p>
             </>

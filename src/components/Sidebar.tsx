@@ -12,6 +12,7 @@ import {
   Eraser,
   FolderOpen,
   FolderSync,
+  Headphones,
   Laptop,
   LayoutGrid,
   Mic,
@@ -43,6 +44,7 @@ interface SidebarProps {
     sourceCount: number;
     calendarCount: number;
     pureManga: number;
+    pureAsmr: number;
   };
   activeViewMode?: ViewMode;
   currentFilter: FilterStatus;
@@ -64,6 +66,7 @@ interface SidebarProps {
   onOpenShelf: () => void;
   onOpenCalendar: () => void;
   onSelectPureManga: () => void;
+  onSelectAsmr: () => void;
   onOpenSourceManager: () => void;
   onOpenLocalSettings: () => void;
   onOpenCacheClean: () => void;
@@ -101,6 +104,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenShelf,
   onOpenCalendar,
   onSelectPureManga,
+  onSelectAsmr,
   onOpenSourceManager,
   onOpenLocalSettings,
   onOpenCacheClean,
@@ -208,6 +212,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <div
             className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13px] font-medium transition-colors ${
               activeViewMode !== 'manga' &&
+              activeViewMode !== 'asmr' &&
               currentFilter === 'all' &&
               entryKindFilter === 'all' &&
               !seriesOnly &&
@@ -276,6 +281,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </span>
             <span className={`text-xs font-mono-num ${activeViewMode === 'manga' ? 'text-pink-600 font-semibold' : 'text-zinc-400'}`}>
               {stats.pureManga}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onSelectAsmr}
+            className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13px] font-medium transition-colors ${
+              activeViewMode === 'asmr'
+                ? 'bg-violet-50/90 text-violet-950'
+                : 'text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900'
+            }`}
+          >
+            <span className="flex items-center gap-2.5 whitespace-nowrap">
+              <Headphones className={`w-4 h-4 shrink-0 ${activeViewMode === 'asmr' ? 'text-violet-600' : 'text-violet-500'}`} />
+              <span>ASMR 音声</span>
+            </span>
+            <span className={`text-xs font-mono-num ${activeViewMode === 'asmr' ? 'text-violet-600 font-semibold' : 'text-zinc-400'}`}>
+              {stats.pureAsmr}
             </span>
           </button>
 

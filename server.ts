@@ -733,6 +733,520 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  // ============================================================================
+  // ASMR 版块 Web 预览解析与音轨/字幕安全代理（支持 Range 拖拽与下载）
+  // ============================================================================
+  interface WebAsmrTrackPreview {
+    id: string;
+    title: string;
+    folder: string;
+    kind: 'audio' | 'subtitle' | 'archive' | 'other';
+    streamUrl: string;
+    downloadUrl: string;
+    totalBytes?: number;
+    durationSec?: number;
+    mime: string;
+  }
+
+  const classifyAsmrExtWeb = (extRaw: string): { kind: 'audio' | 'subtitle' | 'archive' | 'other'; mime: string } => {
+    const ext = extRaw.trim().replace(/^\./, '').toLowerCase();
+    switch (ext) {
+      case 'mp3':
+        return { kind: 'audio', mime: 'audio/mpeg' };
+      case 'flac':
+        return { kind: 'audio', mime: 'audio/flac' };
+      case 'wav':
+        return { kind: 'audio', mime: 'audio/wav' };
+      case 'm4a':
+      case 'aac':
+        return { kind: 'audio', mime: 'audio/mp4' };
+      case 'ogg':
+        return { kind: 'audio', mime: 'audio/ogg' };
+      case 'opus':
+        return { kind: 'audio', mime: 'audio/opus' };
+      case 'wma':
+        return { kind: 'audio', mime: 'audio/x-ms-wma' };
+      case 'vtt':
+        return { kind: 'subtitle', mime: 'text/vtt; charset=utf-8' };
+      case 'lrc':
+      case 'srt':
+      case 'txt':
+      case 'ass':
+        return { kind: 'subtitle', mime: 'text/plain; charset=utf-8' };
+      case 'zip':
+      case 'rar':
+      case '7z':
+        return { kind: 'archive', mime: 'application/octet-stream' };
+      default:
+        return { kind: 'other', mime: 'application/octet-stream' };
+    }
+  };
+
+  const extractRjFromInput = (input: string): { rjUpper: string; apiId: string } | null => {
+    const m = input.match(/rj(\d{5,10})/i);
+    if (!m) return null;
+    const digits = m[1];
+    const stripped = digits.replace(/^0+/, '') || '0';
+    return { rjUpper: `RJ${digits}`, apiId: stripped };
+  };
+
+  const resolveApiUrlWeb = (raw: string, apiBase: string): string => {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    if (trimmed.startsWith('//')) return `https:${trimmed}`;
+    if (trimmed.startsWith('/')) return `${apiBase.replace(/\/$/, '')}${trimmed}`;
+    return `${apiBase.replace(/\/$/, '')}/${trimmed}`;
+  };
+
+  const flattenKikoeruTracksWeb = (
+    nodes: unknown[],
+    folderPrefix: string,
+    apiBase: string,
+    out: WebAsmrTrackPreview[]
+  ) => {
+    for (const rawNode of nodes) {
+      if (!rawNode || typeof rawNode !== 'object') continue;
+      const node = rawNode as Record<string, unknown>;
+      const nodeType = String(node.type || '').toLowerCase();
+      const title = String(node.title || '未命名音轨').trim();
+
+      if (nodeType === 'folder') {
+        const nextFolder = folderPrefix ? `${folderPrefix}/${title}` : title;
+        if (Array.isArray(node.children)) {
+          flattenKikoeruTracksWeb(node.children, nextFolder, apiBase, out);
+        }
+        continue;
+      }
+
+      const ext = title.split('.').pop() || '';
+      const classified = classifyAsmrExtWeb(ext);
+      const kind =
+        classified.kind !== 'other'
+          ? classified.kind
+          : nodeType === 'audio'
+          ? 'audio'
+          : nodeType === 'text'
+          ? 'subtitle'
+          : 'other';
+      if (kind !== 'audio' && kind !== 'subtitle' && kind !== 'archive') continue;
+
+      const rawStream = String(
+        node.mediaStreamUrl || node.streamUrl || node.mediaDownloadUrl || node.downloadUrl || ''
+      );
+      const rawDl = String(
+        node.mediaDownloadUrl || node.downloadUrl || node.mediaStreamUrl || node.streamUrl || ''
+      );
+      const streamUrl = resolveApiUrlWeb(rawStream, apiBase);
+      const downloadUrl = resolveApiUrlWeb(rawDl, apiBase);
+      if (!streamUrl && !downloadUrl) continue;
+
+      out.push({
+        id: `trk-${out.length + 1}`,
+        title,
+        folder: folderPrefix,
+        kind,
+        streamUrl: streamUrl || downloadUrl,
+        downloadUrl: downloadUrl || streamUrl,
+        totalBytes: typeof node.size === 'number' ? node.size : undefined,
+        durationSec: typeof node.duration === 'number' ? node.duration : undefined,
+        mime: classified.mime,
+      });
+    }
+  };
+
+  const tryFetchKikoeruWeb = async (rjUpper: string, apiId: string, preferredHost = '') => {
+    const bases: string[] = [];
+    const hl = preferredHost.replace(/^www\./i, '').toLowerCase();
+    if (hl.startsWith('api.')) bases.push(`https://${hl}`);
+    else if (hl.includes('asmr')) bases.push(`https://api.${hl}`);
+    for (const cand of [
+      'https://api.asmr-200.com',
+      'https://api.asmr.one',
+      'https://api.asmr-100.com',
+      'https://api.asmr-300.com',
+    ]) {
+      if (!bases.includes(cand)) bases.push(cand);
+    }
+
+    for (const apiBase of bases) {
+      try {
+        const infoRes = await safeFetchWithRedirects(
+          `${apiBase}/api/workInfo/${apiId}`,
+          {
+            'User-Agent': BROWSER_UA,
+            Accept: 'application/json',
+            Referer: 'https://asmr.one/',
+          },
+          4 * 1024 * 1024
+        );
+        if (!infoRes.response.ok) continue;
+        const info = JSON.parse(new TextDecoder('utf-8').decode(infoRes.bytes)) as Record<string, unknown>;
+        const title = String(info.title || '').trim();
+        if (!title) continue;
+
+        const circleObj = info.circle as Record<string, unknown> | undefined;
+        const circle = String(circleObj?.name || info.name || '').trim();
+        const voiceActors = Array.isArray(info.vas)
+          ? Array.from(
+              new Set(
+                info.vas
+                  .map((v) =>
+                    v && typeof v === 'object' ? String((v as Record<string, unknown>).name || '').trim() : ''
+                  )
+                  .filter(Boolean)
+              )
+            )
+          : [];
+        const tags = Array.isArray(info.tags)
+          ? Array.from(
+              new Set(
+                info.tags
+                  .map((t) => {
+                    if (!t || typeof t !== 'object') return '';
+                    const rec = t as Record<string, unknown>;
+                    const i18n = rec.i18n as Record<string, Record<string, unknown>> | undefined;
+                    return String(i18n?.['zh-cn']?.name || rec.name || '').trim();
+                  })
+                  .filter(Boolean)
+              )
+            )
+          : [];
+
+        const rawCover = String(info.mainCoverUrl || info.coverUrl || info.samCoverUrl || '');
+        const coverUrl = rawCover
+          ? resolveApiUrlWeb(rawCover, apiBase)
+          : `${apiBase}/api/cover/${apiId}.jpg?type=main`;
+        const rjDisplay = String(info.source_id || rjUpper).trim() || rjUpper;
+
+        const tracks: WebAsmrTrackPreview[] = [];
+        try {
+          const trRes = await safeFetchWithRedirects(
+            `${apiBase}/api/tracks/${apiId}?v=2`,
+            {
+              'User-Agent': BROWSER_UA,
+              Accept: 'application/json',
+              Referer: 'https://asmr.one/',
+            },
+            6 * 1024 * 1024
+          );
+          if (trRes.response.ok) {
+            const arr = JSON.parse(new TextDecoder('utf-8').decode(trRes.bytes));
+            if (Array.isArray(arr)) {
+              flattenKikoeruTracksWeb(arr, '', apiBase, tracks);
+            }
+          }
+        } catch {
+          // ignore tracks fetch error on this mirror
+        }
+
+        return {
+          ok: true,
+          url: `https://asmr.one/work/${rjDisplay}`,
+          rjCode: rjDisplay,
+          title,
+          circle,
+          voiceActors,
+          coverUrl,
+          proxiedCoverUrl: coverUrl
+            ? `/api/image-proxy?url=${encodeURIComponent(coverUrl)}&ref=${encodeURIComponent('https://asmr.one/')}`
+            : '',
+          description: String(info.intro || info.description || '').trim(),
+          siteName: 'ASMR.one',
+          tags,
+          tracks,
+        };
+      } catch {
+        // try next mirror
+      }
+    }
+    return null;
+  };
+
+  const extractHtmlAsmrTracksWeb = (html: string, pageUrl: string): WebAsmrTrackPreview[] => {
+    const tracks: WebAsmrTrackPreview[] = [];
+    const seen = new Set<string>();
+    const pushUrl = (raw: string, customTitle = '') => {
+      const resolved = resolveCandidateUrl(raw, pageUrl);
+      if (!resolved || seen.has(resolved)) return;
+      seen.add(resolved);
+      let fileName = '';
+      try {
+        fileName = decodeURIComponent(new URL(resolved).pathname.split('/').pop() || '');
+      } catch {
+        fileName = '';
+      }
+      const ext = fileName.split('.').pop() || '';
+      const cls = classifyAsmrExtWeb(ext);
+      if (cls.kind !== 'audio' && cls.kind !== 'subtitle' && cls.kind !== 'archive') return;
+      tracks.push({
+        id: `trk-${tracks.length + 1}`,
+        title: customTitle.trim() || fileName || `音轨 ${tracks.length + 1}`,
+        folder: '',
+        kind: cls.kind,
+        streamUrl: resolved,
+        downloadUrl: resolved,
+        mime: cls.mime,
+      });
+    };
+
+    const tagMatches = html.match(/<(?:audio|source|a)\b[^>]*>/gi) || [];
+    for (const tag of tagMatches) {
+      const attrs = parseTagAttributes(tag);
+      const cand = attrs.src || attrs['data-src'] || attrs.href || '';
+      if (cand) pushUrl(cand, attrs.title || attrs.download || '');
+    }
+
+    const quotedRegex = /["']((?:https?:\/\/|\/)[^"'\r\n]{4,500}\.(?:mp3|flac|wav|m4a|opus|ogg|aac|lrc|vtt)(?:\?[^"'\r\n]*)?)["']/gi;
+    let qm: RegExpExecArray | null;
+    while ((qm = quotedRegex.exec(html)) !== null && tracks.length < 80) {
+      pushUrl(qm[1]);
+    }
+    return tracks;
+  };
+
+  app.post('/api/asmr-preview', async (req, res) => {
+    try {
+      const rawInput = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      if (!rawInput) {
+        res.status(400).json({ ok: false, error: '请输入 ASMR 作品网址或 RJ 号' });
+        return;
+      }
+
+      const rjInfo = extractRjFromInput(rawInput);
+      const looksLikeUrl = rawInput.includes('.') || /^https?:\/\//i.test(rawInput);
+
+      if (rjInfo && (!looksLikeUrl || /asmr/i.test(rawInput))) {
+        let prefHost = '';
+        if (looksLikeUrl) {
+          try {
+            prefHost = new URL(/^https?:\/\//i.test(rawInput) ? rawInput : `https://${rawInput}`).hostname;
+          } catch {
+            prefHost = '';
+          }
+        }
+        const kikoeruRes = await tryFetchKikoeruWeb(rjInfo.rjUpper, rjInfo.apiId, prefHost);
+        if (kikoeruRes) {
+          res.json(kikoeruRes);
+          return;
+        }
+        if (!looksLikeUrl) {
+          res.status(404).json({ ok: false, error: `未能在公开镜像库检索到 ${rjInfo.rjUpper}，可改填完整网页链接或手动添加` });
+          return;
+        }
+      }
+
+      const targetUrl = (await assertSafePublicHttpUrl(rawInput)).toString();
+      try {
+        const { finalUrl, response, bytes } = await safeFetchWithRedirects(
+          targetUrl,
+          {
+            'User-Agent': BROWSER_UA,
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,audio/*;q=0.8,*/*;q=0.7',
+            'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7',
+          },
+          4 * 1024 * 1024
+        );
+
+        if (!response.ok) {
+          if (rjInfo) {
+            const kikoeruRes = await tryFetchKikoeruWeb(rjInfo.rjUpper, rjInfo.apiId);
+            if (kikoeruRes) {
+              res.json(kikoeruRes);
+              return;
+            }
+          }
+          res.status(502).json({
+            ok: false,
+            url: finalUrl,
+            error: `目标网页返回状态码 ${response.status}，可能存在访问限制，可手动补充作品信息与音轨`,
+          });
+          return;
+        }
+
+        const contentType = (response.headers.get('content-type') || '').toLowerCase();
+        if (contentType.startsWith('audio/')) {
+          const fname = decodeURIComponent(new URL(finalUrl).pathname.split('/').pop() || 'audio.mp3');
+          const cls = classifyAsmrExtWeb(fname.split('.').pop() || 'mp3');
+          res.json({
+            ok: true,
+            url: finalUrl,
+            rjCode: rjInfo?.rjUpper || '',
+            title: fname.replace(/\.[a-z0-9]+$/i, '') || new URL(finalUrl).hostname,
+            circle: '',
+            voiceActors: [],
+            coverUrl: '',
+            proxiedCoverUrl: '',
+            description: '',
+            siteName: new URL(finalUrl).hostname.replace(/^www\./i, ''),
+            tags: [],
+            tracks: [
+              {
+                id: 'trk-1',
+                title: fname,
+                folder: '',
+                kind: 'audio',
+                streamUrl: finalUrl,
+                downloadUrl: finalUrl,
+                mime: cls.mime,
+              },
+            ],
+          });
+          return;
+        }
+
+        const html = decodeHtmlBytes(bytes, contentType);
+        const meta = extractMetadataFromHtml(html, finalUrl);
+        let tracks = extractHtmlAsmrTracksWeb(html, finalUrl);
+        let title = meta.title;
+        let circle = meta.author;
+        let coverUrl = meta.imageUrl;
+        let voiceActors: string[] = [];
+        let tags: string[] = [];
+        const foundRj = rjInfo || extractRjFromInput(html);
+
+        if (tracks.length === 0 && foundRj) {
+          const kikoeru = await tryFetchKikoeruWeb(foundRj.rjUpper, foundRj.apiId);
+          if (kikoeru) {
+            if (!title) title = kikoeru.title;
+            if (!circle) circle = kikoeru.circle;
+            if (!coverUrl) coverUrl = kikoeru.coverUrl;
+            voiceActors = kikoeru.voiceActors;
+            tags = kikoeru.tags;
+            tracks = kikoeru.tracks;
+          }
+        }
+
+        res.json({
+          ok: true,
+          url: finalUrl,
+          rjCode: foundRj?.rjUpper || '',
+          title,
+          circle,
+          voiceActors,
+          coverUrl,
+          proxiedCoverUrl: coverUrl
+            ? `/api/image-proxy?url=${encodeURIComponent(coverUrl)}&ref=${encodeURIComponent(finalUrl)}`
+            : '',
+          description: meta.description,
+          siteName: meta.siteName,
+          tags,
+          tracks,
+        });
+      } catch (fetchErr) {
+        if (rjInfo) {
+          const kikoeruRes = await tryFetchKikoeruWeb(rjInfo.rjUpper, rjInfo.apiId);
+          if (kikoeruRes) {
+            res.json(kikoeruRes);
+            return;
+          }
+        }
+        throw fetchErr;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '读取 ASMR 网页信息失败';
+      res.status(400).json({ ok: false, error: msg });
+    }
+  });
+
+  app.get('/api/asmr-media-proxy', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
+    const rawRef = typeof req.query.ref === 'string' ? req.query.ref : '';
+    const isDownload = req.query.download === '1';
+    const customFilename = typeof req.query.filename === 'string' ? req.query.filename.trim() : '';
+
+    try {
+      let currentUrl = (await assertSafePublicHttpUrl(rawUrl)).toString();
+      let refererHeader = new URL(currentUrl).origin;
+      if (rawRef) {
+        try {
+          refererHeader = (await assertSafePublicHttpUrl(rawRef)).toString();
+        } catch {
+          // keep origin referer
+        }
+      }
+
+      const reqHeaders: Record<string, string> = {
+        'User-Agent': BROWSER_UA,
+        Accept: '*/*',
+        Referer: refererHeader,
+      };
+      if (!isDownload && typeof req.headers.range === 'string' && /^bytes=\d*-\d*$/i.test(req.headers.range)) {
+        reqHeaders.Range = req.headers.range;
+      }
+
+      let upstream: Response | null = null;
+      for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 30000);
+        const r = await fetch(currentUrl, {
+          method: 'GET',
+          headers: reqHeaders,
+          redirect: 'manual',
+          signal: controller.signal,
+        }).finally(() => clearTimeout(timer));
+
+        if (r.status >= 300 && r.status < 400) {
+          const loc = r.headers.get('location');
+          if (!loc) throw new Error('重定向无效');
+          currentUrl = (await assertSafePublicHttpUrl(new URL(loc, currentUrl).toString())).toString();
+          continue;
+        }
+        upstream = r;
+        break;
+      }
+
+      if (!upstream || (!upstream.ok && upstream.status !== 206)) {
+        res.status(502).end();
+        return;
+      }
+
+      const ct = upstream.headers.get('content-type') || 'application/octet-stream';
+      const cr = upstream.headers.get('content-range');
+      const cl = upstream.headers.get('content-length');
+      const ar = upstream.headers.get('accept-ranges');
+
+      res.status(upstream.status);
+      res.setHeader('Content-Type', ct);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (cr) res.setHeader('Content-Range', cr);
+      if (cl) res.setHeader('Content-Length', cl);
+      if (ar) res.setHeader('Accept-Ranges', ar);
+      if (isDownload) {
+        const safeName = (customFilename || path.basename(new URL(currentUrl).pathname) || 'asmr_track.mp3').replace(
+          /["\r\n\\/]/g,
+          '_'
+        );
+        res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(safeName)}`);
+      }
+
+      if (!upstream.body) {
+        res.end();
+        return;
+      }
+      const reader = upstream.body.getReader();
+      req.on('close', () => {
+        void reader.cancel().catch(() => undefined);
+      });
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          if (!res.write(Buffer.from(value))) {
+            await new Promise<void>((resolve) => res.once('drain', resolve));
+          }
+        }
+      }
+      res.end();
+    } catch {
+      if (!res.headersSent) {
+        res.status(400).end();
+      } else {
+        res.end();
+      }
+    }
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

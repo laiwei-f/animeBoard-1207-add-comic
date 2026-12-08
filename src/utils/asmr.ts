@@ -1,0 +1,257 @@
+import type { AsmrTrackItem } from '../types';
+import { getTauriInvoke } from './links';
+
+export interface SubtitleCue {
+  timeSec: number;
+  endSec?: number;
+  text: string;
+}
+
+const runtimeBlobUrlByTrackId = new Map<string, string>();
+
+export function registerRuntimeTrackBlobUrl(trackId: string, url: string): void {
+  const prev = runtimeBlobUrlByTrackId.get(trackId);
+  if (prev && prev !== url && prev.startsWith('blob:')) {
+    try {
+      URL.revokeObjectURL(prev);
+    } catch {
+      // ignore
+    }
+  }
+  runtimeBlobUrlByTrackId.set(trackId, url);
+}
+
+export function getRuntimeTrackBlobUrl(trackId: string): string {
+  return runtimeBlobUrlByTrackId.get(trackId) || '';
+}
+
+export function formatDurationSec(raw?: number): string {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return '--:--';
+  const total = Math.floor(raw);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (h > 0) return `${h}:${pad(m)}:${pad(s)}`;
+  return `${pad(m)}:${pad(s)}`;
+}
+
+export function formatBytes(bytes?: number): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function getTrackExtension(title: string): string {
+  const parts = String(title || '').trim().split('.');
+  return parts.length > 1 ? parts.pop()!.toLowerCase() : '';
+}
+
+export function stripExtension(name: string): string {
+  return String(name || '').replace(/\.[^./\\]+$/, '').toLowerCase();
+}
+
+export function findMatchingSubtitleTrack(
+  tracks: AsmrTrackItem[],
+  audioTrack: AsmrTrackItem | null | undefined
+): AsmrTrackItem | null {
+  if (!audioTrack || tracks.length === 0) return null;
+  const subs = tracks.filter((t) => t.kind === 'subtitle');
+  if (subs.length === 0) return null;
+
+  const audioBase = stripExtension(audioTrack.title);
+  const audioFolder = String(audioTrack.folder || '').toLowerCase();
+
+  // Exact stem match (also covers Track01.wav.lrc -> stem Track01.wav or Track01)
+  const exact = subs.find((s) => {
+    const subStem = stripExtension(s.title);
+    const subStemTwice = stripExtension(subStem);
+    return (
+      (subStem === audioBase || subStemTwice === audioBase) &&
+      (!audioFolder || !s.folder || s.folder.toLowerCase() === audioFolder)
+    );
+  });
+  if (exact) return exact;
+
+  const looseExact = subs.find((s) => {
+    const subStem = stripExtension(s.title);
+    const subStemTwice = stripExtension(subStem);
+    return subStem === audioBase || subStemTwice === audioBase;
+  });
+  if (looseExact) return looseExact;
+
+  // Fallback: match leading number/track token
+  const numMatch = audioBase.match(/(\d{1,3})/);
+  if (numMatch) {
+    const num = numMatch[1];
+    const byNum = subs.find((s) => {
+      const m = stripExtension(s.title).match(/(\d{1,3})/);
+      return m && Number(m[1]) === Number(num);
+    });
+    if (byNum) return byNum;
+  }
+
+  return null;
+}
+
+function parseTimestampSec(raw: string): number | null {
+  const cleaned = raw.trim().replace(',', '.');
+  const parts = cleaned.split(':');
+  if (parts.length === 2) {
+    const m = Number(parts[0]);
+    const s = Number(parts[1]);
+    if (Number.isFinite(m) && Number.isFinite(s)) return m * 60 + s;
+  } else if (parts.length === 3) {
+    const h = Number(parts[0]);
+    const m = Number(parts[1]);
+    const s = Number(parts[2]);
+    if (Number.isFinite(h) && Number.isFinite(m) && Number.isFinite(s)) return h * 3600 + m * 60 + s;
+  }
+  return null;
+}
+
+export function parseSubtitleCues(rawText: string): SubtitleCue[] {
+  const text = String(rawText || '').replace(/^\uFEFF/, '');
+  if (!text.trim()) return [];
+  const lines = text.split(/\r?\n/);
+  const cues: SubtitleCue[] = [];
+
+  // Detect VTT/SRT cue blocks first
+  const hasArrows = lines.some((l) => l.includes('-->'));
+  if (hasArrows) {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line.includes('-->')) continue;
+      const [startRaw, endRaw] = line.split('-->');
+      const startSec = parseTimestampSec(startRaw);
+      const endSec = parseTimestampSec((endRaw || '').trim().split(/\s+/)[0] || '');
+      if (startSec === null) continue;
+      const bodyLines: string[] = [];
+      let j = i + 1;
+      while (j < lines.length && lines[j].trim() !== '') {
+        bodyLines.push(lines[j].replace(/<[^>]+>/g, '').trim());
+        j++;
+      }
+      const joined = bodyLines.filter(Boolean).join(' ');
+      if (joined) {
+        cues.push({ timeSec: startSec, endSec: endSec ?? undefined, text: joined });
+      }
+      i = j;
+    }
+    if (cues.length > 0) {
+      return cues.sort((a, b) => a.timeSec - b.timeSec);
+    }
+  }
+
+  // LRC format: [mm:ss.xx]lyric
+  const lrcTagRe = /\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]/g;
+  for (const rawLine of lines) {
+    const tags: number[] = [];
+    let m: RegExpExecArray | null;
+    lrcTagRe.lastIndex = 0;
+    while ((m = lrcTagRe.exec(rawLine)) !== null) {
+      const sec = parseTimestampSec(m[1]);
+      if (sec !== null) tags.push(sec);
+    }
+    if (tags.length > 0) {
+      const lyric = rawLine.replace(lrcTagRe, '').trim();
+      if (lyric) {
+        for (const t of tags) {
+          cues.push({ timeSec: t, text: lyric });
+        }
+      }
+    }
+  }
+
+  return cues.sort((a, b) => a.timeSec - b.timeSec);
+}
+
+export function findActiveSubtitleCue(cues: SubtitleCue[], currentSec: number): SubtitleCue | null {
+  if (!cues || cues.length === 0) return null;
+  let lo = 0;
+  let hi = cues.length - 1;
+  let ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (cues[mid].timeSec <= currentSec + 0.08) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (ans < 0) return null;
+  const cue = cues[ans];
+  if (typeof cue.endSec === 'number' && currentSec > cue.endSec + 0.25) {
+    return null;
+  }
+  return cue;
+}
+
+export async function resolveAsmrPlayableAudioUrl(
+  track: AsmrTrackItem,
+  workUrl = ''
+): Promise<string> {
+  const memUrl = getRuntimeTrackBlobUrl(track.id);
+  if (memUrl) return memUrl;
+
+  const invoke = getTauriInvoke();
+  if (invoke && track.localPath) {
+    try {
+      const streamUrl = (await invoke('cmd_get_asmr_stream_url', {
+        localPath: track.localPath,
+      })) as string;
+      if (streamUrl) return streamUrl;
+    } catch {
+      // fall back to remote url if local path moved
+    }
+  }
+
+  const remote = String(track.streamUrl || track.downloadUrl || '').trim();
+  if (!remote) return '';
+
+  if (invoke) {
+    return remote;
+  }
+
+  // Web mode uses SSRF-safe Range proxy so hotlink-protected/CORS audio streams smoothly
+  if (/^https?:\/\//i.test(remote)) {
+    const refPart = /^https?:\/\//i.test(workUrl) ? `&ref=${encodeURIComponent(workUrl)}` : '';
+    return `/api/asmr-media-proxy?url=${encodeURIComponent(remote)}${refPart}`;
+  }
+  return remote;
+}
+
+export async function loadAsmrSubtitleText(
+  track: AsmrTrackItem,
+  workUrl = ''
+): Promise<string> {
+  if (track.subtitleText && track.subtitleText.trim()) {
+    return track.subtitleText;
+  }
+
+  const memUrl = getRuntimeTrackBlobUrl(track.id);
+  if (memUrl) {
+    const res = await fetch(memUrl);
+    if (res.ok) return await res.text();
+  }
+
+  const invoke = getTauriInvoke();
+  if (invoke) {
+    const text = (await invoke('cmd_read_asmr_text_asset', {
+      localPath: track.localPath || null,
+      url: track.downloadUrl || track.streamUrl || null,
+      referer: workUrl || null,
+    })) as string;
+    return text || '';
+  }
+
+  const remote = String(track.downloadUrl || track.streamUrl || '').trim();
+  if (!remote) return '';
+  const refPart = /^https?:\/\//i.test(workUrl) ? `&ref=${encodeURIComponent(workUrl)}` : '';
+  const res = await fetch(`/api/asmr-media-proxy?url=${encodeURIComponent(remote)}${refPart}`);
+  if (!res.ok) throw new Error('读取字幕文件失败');
+  return await res.text();
+}

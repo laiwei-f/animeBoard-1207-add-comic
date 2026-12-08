@@ -326,15 +326,58 @@ export interface PureMangaItem {
   updatedAt: number;
 }
 
+export type PureAsmrStatus = '想听' | '收听中' | '已听完' | '收藏' | '搁置';
+export type AsmrTrackKind = 'audio' | 'subtitle' | 'archive' | 'other';
+
+export interface AsmrTrackItem {
+  id: string;
+  title: string;
+  folder?: string;
+  kind: AsmrTrackKind;
+  streamUrl: string;
+  downloadUrl: string;
+  localPath?: string;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  durationSec?: number;
+  mime?: string;
+  subtitleText?: string;
+}
+
+export interface PureAsmrItem {
+  id: string;
+  url: string;
+  rjCode?: string;
+  links?: LinkItem[];
+  title: string;
+  circle?: string;
+  voiceActors?: string[];
+  coverUrl: string;
+  localCoverId?: string;
+  siteName?: string;
+  description?: string;
+  status: PureAsmrStatus;
+  watchedTrackIdx?: number;
+  lastPositionSec?: number;
+  localFolder?: string;
+  tracks: AsmrTrackItem[];
+  tags: string[];
+  note: string;
+  favorite?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface TrackerStore {
   animeList: AnimeItem[];
   seriesSources: SeriesSource[];
   calendarEvents: CalendarEvent[];
   pureMangaList?: PureMangaItem[];
+  pureAsmrList?: PureAsmrItem[];
   savedAt?: number;
 }
 
-export type ViewMode = 'grid' | 'year' | 'series' | 'bookshelf' | 'mindmap' | 'manga';
+export type ViewMode = 'grid' | 'year' | 'series' | 'bookshelf' | 'mindmap' | 'manga' | 'asmr';
 export type SortMode = 'updatedDesc' | 'storyOrderAsc' | 'endDateAsc' | 'stockDesc';
 export type FilterStatus = 'all' | '养肥中' | '追更中' | '可开宰' | '已看完' | '搁置' | 'today' | 'spinoff' | 'sub_spinoff' | 'movie' | 'media_only';
 export type EntryKindFilter = 'all' | 'main' | 'all_spinoff' | 'spinoff' | 'sub_spinoff' | 'movie' | 'media_only';

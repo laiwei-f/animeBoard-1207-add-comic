@@ -1,4 +1,4 @@
-import type { AnimeItem, CalendarEvent, PureMangaItem, SeriesSource, TrackerStore } from '../types';
+import type { AnimeItem, CalendarEvent, PureAsmrItem, PureMangaItem, SeriesSource, TrackerStore } from '../types';
 import { clearAllLocalCovers } from './coverStorage';
 import { addDays, formatDate } from './date';
 import { getTauriInvoke } from './links';
@@ -138,6 +138,10 @@ export function getDefaultCalendarEvents(): CalendarEvent[] {
 }
 
 export function getDefaultPureMangaList(): PureMangaItem[] {
+  return [];
+}
+
+export function getDefaultPureAsmrList(): PureAsmrItem[] {
   return [];
 }
 
@@ -528,6 +532,7 @@ export function loadInitialStore(): TrackerStore {
           seriesSources: mig.sources,
           calendarEvents: Array.isArray(parsed.calendarEvents) ? parsed.calendarEvents : [],
           pureMangaList: Array.isArray(parsed.pureMangaList) ? parsed.pureMangaList : [],
+          pureAsmrList: Array.isArray(parsed.pureAsmrList) ? parsed.pureAsmrList : [],
           savedAt: parsed.savedAt,
         };
       }
@@ -562,7 +567,13 @@ export function loadInitialStore(): TrackerStore {
               });
             }
           });
-          return { animeList: oldArr, seriesSources: migratedSources, calendarEvents: [], pureMangaList: [] };
+          return {
+            animeList: oldArr,
+            seriesSources: migratedSources,
+            calendarEvents: [],
+            pureMangaList: [],
+            pureAsmrList: [],
+          };
         }
       }
     }
@@ -574,6 +585,7 @@ export function loadInitialStore(): TrackerStore {
     seriesSources: getDefaultSeriesSources(),
     calendarEvents: getDefaultCalendarEvents(),
     pureMangaList: getDefaultPureMangaList(),
+    pureAsmrList: getDefaultPureAsmrList(),
   };
 }
 
@@ -672,6 +684,7 @@ export async function wipeAllDataStorage(): Promise<void> {
     seriesSources: [],
     calendarEvents: [],
     pureMangaList: [],
+    pureAsmrList: [],
     savedAt: Date.now() + 60000,
   });
   try {
