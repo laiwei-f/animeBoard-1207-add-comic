@@ -438,88 +438,88 @@ export function buildCleanWindowUserscript(): string {
   return `// ==UserScript==
 // @name         追番看板纯净窗防跳出助手
 // @namespace    anime-tracker-pro
-// @version      1.0.0
-// @description  使用主浏览器（保留全部插件与登录态）以 --app 纯净窗打开网页时，将外跳链接与弹窗留在当前纯净窗内打开，不影响普通浏览器标签页。
+// @version      1.1.0
+// @description  使用主浏览器（保留全部插件与登录态）以 --app 纯净窗打开网页时，将外跳链接留在当前纯净窗内打开，不影响普通标签页与内嵌播放器。
 // @match        http://*/*
 // @match        https://*/*
 // @run-at       document-start
+// @noframes
 // @grant        none
 // ==/UserScript==
 
 (function () {
   'use strict';
+  if (window !== window.top) return;
   if (window.__atpMainProfileAppGuard) return;
+
+  var looksChromeless = false;
+  try {
+    looksChromeless = Boolean(
+      window.toolbar &&
+      window.toolbar.visible === false &&
+      window.locationbar &&
+      window.locationbar.visible === false &&
+      window.menubar &&
+      window.menubar.visible === false
+    );
+  } catch (_) {}
+  if (!looksChromeless) return;
+
   window.__atpMainProfileAppGuard = true;
 
+  var verifiedState = null;
+  var origOpen = window.open;
   function isAppWinActive() {
-    try {
-      var docFlag = document.documentElement && document.documentElement.getAttribute('data-atp-app-window');
-      if (docFlag === '0') return false;
-      if (docFlag === '1') return true;
-      return Boolean(
-        window.toolbar &&
-        window.toolbar.visible === false &&
-        window.locationbar &&
-        window.locationbar.visible === false &&
-        window.menubar &&
-        window.menubar.visible === false
-      );
-    } catch (_) {
-      return false;
-    }
+    if (verifiedState === false) return false;
+    return true;
   }
 
-  function navTop(rawUrl) {
+  window.addEventListener('__atp_app_win_state', function (ev) {
+    if (ev && ev.detail && typeof ev.detail.isApp === 'boolean') {
+      verifiedState = ev.detail.isApp;
+      if (verifiedState === false && origOpen) {
+        try {
+          window.open = origOpen;
+        } catch (_) {}
+      }
+    }
+  });
+
+  function navSelf(rawUrl) {
     if (!rawUrl) return;
     try {
       var abs = new URL(String(rawUrl), location.href).href;
-      if (/^https?:\\/\\//i.test(abs)) {
-        try {
-          (window.top || window).location.assign(abs);
-        } catch (_) {
-          location.assign(abs);
-        }
+      if (!/^https?:\\/\\//i.test(abs)) return;
+      var a = document.createElement('a');
+      a.href = abs;
+      a.target = '_self';
+      a.rel = 'opener';
+      a.style.display = 'none';
+      if (document.body || document.documentElement) {
+        (document.body || document.documentElement).appendChild(a);
+        a.click();
+        a.remove();
+        return;
       }
+      location.assign(abs);
     } catch (_) {}
   }
 
-  function makeFakeWin() {
-    var fw = {
-      closed: false,
-      focus: function () {},
-      close: function () {},
-      document: { open: function () {}, write: function () {}, writeln: function () {}, close: function () {} }
-    };
-    var locObj = {
-      set href(v) { navTop(v); },
-      get href() { return location.href; },
-      assign: navTop,
-      replace: navTop
-    };
-    try {
-      Object.defineProperty(fw, 'location', {
-        configurable: true,
-        get: function () { return locObj; },
-        set: function (v) { navTop(v); }
-      });
-    } catch (_) {
-      fw.location = locObj;
-    }
-    return fw;
-  }
-
   try {
-    var origOpen = window.open;
-    window.open = function (url) {
+    window.open = function (url, target, features) {
       if (!isAppWinActive()) {
         return origOpen.apply(window, arguments);
       }
-      var s = url ? String(url).trim() : '';
-      if (s && s.toLowerCase() !== 'about:blank') {
-        navTop(s);
-        return window;
+      var feat = features ? String(features) : '';
+      if (/\\b(width|height|left|top|popup)\\s*=/i.test(feat)) {
+        return origOpen.apply(window, arguments);
       }
-      return makeFakeWin();
+      var s = url ? String(url).trim() : '';
+      if (!s || s.toLowerCase() === 'about:blank' || /^javascript:/i.test(s)) {
+        return origOpen.apply(window, arguments);
+      }
+      navSelf(s);
+      return window;
     };
   } catch (_) {}
 
@@ -536,14 +536,7 @@ export function buildCleanWindowUserscript(): string {
     if (!anchor) return;
     var tgt = (anchor.getAttribute('target') || resolveBaseTarget() || '').trim().toLowerCase();
     if (tgt && tgt !== '_self' && tgt !== '_top' && tgt !== '_parent') {
-      var rawHref = (anchor.getAttribute('href') || '').trim();
-      if (rawHref && rawHref !== '#' && !/^javascript:/i.test(rawHref)) {
-        e.preventDefault();
-        e.stopPropagation();
-        navTop(anchor.href || rawHref);
-      } else {
-        anchor.setAttribute('target', '_top');
-      }
+      anchor.setAttribute('target', '_self');
     }
   }, true);
 
@@ -554,8 +547,8 @@ export function buildCleanWindowUserscript(): string {
     var anchor = rawTarget.closest('a');
     if (anchor && anchor.href && /^https?:/i.test(anchor.href)) {
       e.preventDefault();
-      e.stopPropagation();
-      navTop(anchor.href);
+      anchor.setAttribute('target', '_self');
+      navSelf(anchor.href);
     }
   }, true);
 
@@ -565,7 +558,7 @@ export function buildCleanWindowUserscript(): string {
     if (form && form.tagName === 'FORM') {
       var tgt = (form.getAttribute('target') || resolveBaseTarget() || '').trim().toLowerCase();
       if (tgt && tgt !== '_self' && tgt !== '_top' && tgt !== '_parent') {
-        form.setAttribute('target', '_top');
+        form.setAttribute('target', '_self');
       }
     }
   }, true);

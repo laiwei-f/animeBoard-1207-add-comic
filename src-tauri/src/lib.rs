@@ -3277,8 +3277,8 @@ async fn cmd_prepare_clean_window_extension(
     let manifest_json = r##"{
   "manifest_version": 3,
   "name": "追番看板纯净窗防跳出助手",
-  "version": "1.0.0",
-  "description": "在使用主浏览器插件和登录态打开纯净播放/阅读窗时，自动将窗内外跳链接与新标签页留在当前纯净窗内打开。",
+  "version": "1.1.0",
+  "description": "在使用主浏览器插件和登录态打开纯净播放/阅读窗时，自动将窗内外跳链接与新标签页留在当前纯净窗内打开（不影响普通标签页与内嵌播放器）。",
   "permissions": ["tabs", "webNavigation"],
   "background": {
     "service_worker": "background.js"
@@ -3288,13 +3288,13 @@ async fn cmd_prepare_clean_window_extension(
       "matches": ["http://*/*", "https://*/*"],
       "js": ["content_bridge.js"],
       "run_at": "document_start",
-      "all_frames": true
+      "all_frames": false
     },
     {
       "matches": ["http://*/*", "https://*/*"],
       "js": ["content.js"],
       "run_at": "document_start",
-      "all_frames": true,
+      "all_frames": false,
       "world": "MAIN"
     }
   ]
@@ -3321,9 +3321,22 @@ async function isAppWindowByTabId(tabId) {
   return null;
 }
 
+async function isIntentionalPopupTab(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab || typeof tab.windowId !== 'number') return false;
+    const win = await chrome.windows.get(tab.windowId);
+    return Boolean(win && win.type === 'popup');
+  } catch (_) {
+    return false;
+  }
+}
+
 async function redirectNewTabToSource(newTabId, sourceTabId, sourceWindowId, url) {
   if (!isHttpUrl(url)) return false;
   if (handledTabIds.has(newTabId)) return true;
+  if (await isIntentionalPopupTab(newTabId)) return false;
+
   handledTabIds.add(newTabId);
   pendingByTabId.delete(newTabId);
   setTimeout(() => handledTabIds.delete(newTabId), 10000);
@@ -3359,8 +3372,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 chrome.webNavigation.onCreatedNavigationTarget.addListener(async (details) => {
   if (handledTabIds.has(details.tabId)) return;
+  if (typeof details.sourceFrameId === 'number' && details.sourceFrameId !== 0) return;
   const ctx = await isAppWindowByTabId(details.sourceTabId);
   if (!ctx) return;
+  if (await isIntentionalPopupTab(details.tabId)) return;
+
   if (isHttpUrl(details.url)) {
     await redirectNewTabToSource(details.tabId, details.sourceTabId, ctx.win.id, details.url);
   } else {
@@ -3377,6 +3393,8 @@ chrome.tabs.onCreated.addListener(async (tab) => {
   if (handledTabIds.has(tab.id)) return;
   const ctx = await isAppWindowByTabId(tab.openerTabId);
   if (!ctx) return;
+  if (await isIntentionalPopupTab(tab.id)) return;
+
   const targetUrl = tab.pendingUrl || tab.url || '';
   if (isHttpUrl(targetUrl)) {
     await redirectNewTabToSource(tab.id, tab.openerTabId, ctx.win.id, targetUrl);
@@ -3408,17 +3426,24 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 "##;
 
     let content_bridge_js = r##"(function() {
+  if (window !== window.top) return;
   try {
+    var looksChromeless = Boolean(
+      window.toolbar &&
+      window.toolbar.visible === false &&
+      window.locationbar &&
+      window.locationbar.visible === false &&
+      window.menubar &&
+      window.menubar.visible === false
+    );
+    if (!looksChromeless) return;
+
     chrome.runtime.sendMessage({ type: 'CHECK_APP_WINDOW' }, function(res) {
       if (chrome.runtime.lastError || !res) return;
-      var isApp = Boolean(res.isApp);
       try {
-        if (document.documentElement) {
-          document.documentElement.setAttribute('data-atp-app-window', isApp ? '1' : '0');
-        }
-      } catch (_) {}
-      try {
-        window.dispatchEvent(new CustomEvent('__atp_app_win_state', { detail: { isApp: isApp } }));
+        window.dispatchEvent(
+          new CustomEvent('__atp_app_win_state', { detail: { isApp: Boolean(res.isApp) } })
+        );
       } catch (_) {}
     });
   } catch (_) {}
@@ -3426,87 +3451,77 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 "##;
 
     let content_js = r##"(function() {
+  if (window !== window.top) return;
   if (window.__atpMainProfileAppGuard) return;
+
+  var looksChromeless = false;
+  try {
+    looksChromeless = Boolean(
+      window.toolbar &&
+      window.toolbar.visible === false &&
+      window.locationbar &&
+      window.locationbar.visible === false &&
+      window.menubar &&
+      window.menubar.visible === false
+    );
+  } catch (_) {}
+  if (!looksChromeless) return;
+
   window.__atpMainProfileAppGuard = true;
 
   var verifiedState = null;
+  var origOpen = window.open;
   function isAppWinActive() {
     if (verifiedState === false) return false;
-    if (verifiedState === true) return true;
-    try {
-      var docFlag = document.documentElement && document.documentElement.getAttribute('data-atp-app-window');
-      if (docFlag === '0') { verifiedState = false; return false; }
-      if (docFlag === '1') { verifiedState = true; return true; }
-      return Boolean(
-        window.toolbar &&
-        window.toolbar.visible === false &&
-        window.locationbar &&
-        window.locationbar.visible === false &&
-        window.menubar &&
-        window.menubar.visible === false
-      );
-    } catch (_) {
-      return false;
-    }
+    return true;
   }
 
   window.addEventListener('__atp_app_win_state', function(ev) {
     if (ev && ev.detail && typeof ev.detail.isApp === 'boolean') {
       verifiedState = ev.detail.isApp;
+      if (verifiedState === false && origOpen) {
+        try {
+          window.open = origOpen;
+        } catch (_) {}
+      }
     }
   });
 
-  function navTop(rawUrl) {
+  function navSelf(rawUrl) {
     if (!rawUrl) return;
     try {
       var abs = new URL(String(rawUrl), location.href).href;
-      if (/^https?:\/\//i.test(abs)) {
-        try {
-          (window.top || window).location.assign(abs);
-        } catch (_) {
-          location.assign(abs);
-        }
+      if (!/^https?:\/\//i.test(abs)) return;
+      var a = document.createElement('a');
+      a.href = abs;
+      a.target = '_self';
+      a.rel = 'opener';
+      a.style.display = 'none';
+      if (document.body || document.documentElement) {
+        (document.body || document.documentElement).appendChild(a);
+        a.click();
+        a.remove();
+        return;
       }
+      location.assign(abs);
     } catch (_) {}
   }
 
-  function makeFakeWin() {
-    var fw = {
-      closed: false,
-      focus: function() {},
-      close: function() {},
-      document: { open: function() {}, write: function() {}, writeln: function() {}, close: function() {} }
-    };
-    var locObj = {
-      set href(v) { navTop(v); },
-      get href() { return location.href; },
-      assign: navTop,
-      replace: navTop
-    };
-    try {
-      Object.defineProperty(fw, 'location', {
-        configurable: true,
-        get: function() { return locObj; },
-        set: function(v) { navTop(v); }
-      });
-    } catch (_) {
-      fw.location = locObj;
-    }
-    return fw;
-  }
-
   try {
-    var origOpen = window.open;
-    window.open = function(url) {
+    window.open = function(url, target, features) {
       if (!isAppWinActive()) {
         return origOpen.apply(window, arguments);
       }
-      var s = url ? String(url).trim() : '';
-      if (s && s.toLowerCase() !== 'about:blank') {
-        navTop(s);
-        return window;
+      var feat = features ? String(features) : '';
+      if (/\b(width|height|left|top|popup)\s*=/i.test(feat)) {
+        return origOpen.apply(window, arguments);
       }
-      return makeFakeWin();
+      var s = url ? String(url).trim() : '';
+      if (!s || s.toLowerCase() === 'about:blank' || /^javascript:/i.test(s)) {
+        return origOpen.apply(window, arguments);
+      }
+      navSelf(s);
+      return window;
     };
   } catch (_) {}
 
@@ -3523,14 +3538,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     if (!anchor) return;
     var tgt = (anchor.getAttribute('target') || resolveBaseTarget() || '').trim().toLowerCase();
     if (tgt && tgt !== '_self' && tgt !== '_top' && tgt !== '_parent') {
-      var rawHref = (anchor.getAttribute('href') || '').trim();
-      if (rawHref && rawHref !== '#' && !/^javascript:/i.test(rawHref)) {
-        e.preventDefault();
-        e.stopPropagation();
-        navTop(anchor.href || rawHref);
-      } else {
-        anchor.setAttribute('target', '_top');
-      }
+      anchor.setAttribute('target', '_self');
     }
   }, true);
 
@@ -3541,8 +3549,8 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     var anchor = rawTarget.closest('a');
     if (anchor && anchor.href && /^https?:/i.test(anchor.href)) {
       e.preventDefault();
-      e.stopPropagation();
-      navTop(anchor.href);
+      anchor.setAttribute('target', '_self');
+      navSelf(anchor.href);
     }
   }, true);
 
@@ -3552,7 +3560,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     if (form && form.tagName === 'FORM') {
       var tgt = (form.getAttribute('target') || resolveBaseTarget() || '').trim().toLowerCase();
       if (tgt && tgt !== '_self' && tgt !== '_top' && tgt !== '_parent') {
-        form.setAttribute('target', '_top');
+        form.setAttribute('target', '_self');
       }
     }
   }, true);
