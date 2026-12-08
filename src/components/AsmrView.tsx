@@ -14,11 +14,14 @@ import {
   Headphones,
   Loader2,
   Mic,
+  MoveVertical,
   Pause,
   Pencil,
   Play,
   Plus,
+  RotateCcw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Star,
@@ -104,6 +107,26 @@ interface AsmrPreviewResponse {
 }
 
 const STATUS_OPTIONS: PureAsmrStatus[] = ['想听', '收听中', '已听完', '收藏', '搁置'];
+
+const ASMR_CARD_HEIGHT_KEY = 'anime_tracker_asmr_card_height_v1';
+const DEFAULT_ASMR_CARD_HEIGHT = 360;
+const MIN_ASMR_CARD_HEIGHT = 240;
+const MAX_ASMR_CARD_HEIGHT = 680;
+
+function clampAsmrCardHeight(val: number): number {
+  if (!Number.isFinite(val)) return DEFAULT_ASMR_CARD_HEIGHT;
+  return Math.max(MIN_ASMR_CARD_HEIGHT, Math.min(MAX_ASMR_CARD_HEIGHT, Math.round(val)));
+}
+
+function loadSavedAsmrCardHeight(): number {
+  try {
+    const raw = localStorage.getItem(ASMR_CARD_HEIGHT_KEY);
+    if (!raw) return DEFAULT_ASMR_CARD_HEIGHT;
+    return clampAsmrCardHeight(Number(raw));
+  } catch {
+    return DEFAULT_ASMR_CARD_HEIGHT;
+  }
+}
 
 const STATUS_STYLE: Record<PureAsmrStatus, { dot: string; badge: string }> = {
   想听: { dot: 'bg-sky-500', badge: 'bg-sky-50/95 text-sky-800 border-sky-200' },
@@ -214,16 +237,23 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
   const [asmrDownloadDir, setAsmrDownloadDir] = useState('');
   const [loadingDir, setLoadingDir] = useState(false);
 
-  // Filters & sorting
+  // Filters, sorting & card height
   const [statusFilter, setStatusFilter] = useState<'all' | 'localOnly' | PureAsmrStatus>('all');
   const [vaFilters, setVaFilters] = useState<string[]>([]);
+  const [vaMatchMode, setVaMatchMode] = useState<'or' | 'and'>('or');
+  const [vaSearchQuery, setVaSearchQuery] = useState('');
   const [vaMenuOpen, setVaMenuOpen] = useState(false);
   const vaMenuRef = useRef<HTMLDivElement | null>(null);
   const [tagFilters, setTagFilters] = useState<string[]>([]);
+  const [tagMatchMode, setTagMatchMode] = useState<'or' | 'and'>('or');
+  const [tagSearchQuery, setTagSearchQuery] = useState('');
   const [tagMenuOpen, setTagMenuOpen] = useState(false);
   const tagMenuRef = useRef<HTMLDivElement | null>(null);
   const [localSearch, setLocalSearch] = useState('');
   const [sortMode, setSortMode] = useState<'updatedDesc' | 'createdDesc' | 'titleAsc'>('updatedDesc');
+  const [cardHeight, setCardHeight] = useState<number>(loadSavedAsmrCardHeight);
+  const [heightMenuOpen, setHeightMenuOpen] = useState(false);
+  const heightMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Cover cache tracking
   const [cachedCoverIds, setCachedCoverIds] = useState<Set<string>>(() => new Set());
@@ -277,7 +307,15 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
   }, [externalOpenWorkId, onClearExternalOpenWorkId]);
 
   useEffect(() => {
-    if (!vaMenuOpen && !tagMenuOpen) return;
+    try {
+      localStorage.setItem(ASMR_CARD_HEIGHT_KEY, String(clampAsmrCardHeight(cardHeight)));
+    } catch {
+      // ignore storage failure
+    }
+  }, [cardHeight]);
+
+  useEffect(() => {
+    if (!vaMenuOpen && !tagMenuOpen && !heightMenuOpen) return;
     const onOutside = (e: MouseEvent) => {
       if (vaMenuOpen && vaMenuRef.current && !vaMenuRef.current.contains(e.target as Node)) {
         setVaMenuOpen(false);
@@ -285,10 +323,13 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
       if (tagMenuOpen && tagMenuRef.current && !tagMenuRef.current.contains(e.target as Node)) {
         setTagMenuOpen(false);
       }
+      if (heightMenuOpen && heightMenuRef.current && !heightMenuRef.current.contains(e.target as Node)) {
+        setHeightMenuOpen(false);
+      }
     };
     window.addEventListener('mousedown', onOutside);
     return () => window.removeEventListener('mousedown', onOutside);
-  }, [vaMenuOpen, tagMenuOpen]);
+  }, [vaMenuOpen, tagMenuOpen, heightMenuOpen]);
 
   const loadAsmrDownloadDir = async () => {
     if (!invoke) return;
@@ -341,6 +382,43 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
       .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'));
   }, [items]);
 
+  const toggleVaFilter = (va: string) => {
+    const clean = va.trim();
+    if (!clean) return;
+    setVaFilters((prev) => (prev.includes(clean) ? prev.filter((x) => x !== clean) : [...prev, clean]));
+  };
+
+  const toggleTagFilter = (tg: string) => {
+    const clean = tg.trim();
+    if (!clean) return;
+    setTagFilters((prev) => (prev.includes(clean) ? prev.filter((x) => x !== clean) : [...prev, clean]));
+  };
+
+  const resetAllFilters = () => {
+    setStatusFilter('all');
+    setVaFilters([]);
+    setTagFilters([]);
+    setLocalSearch('');
+  };
+
+  const safeCardHeight = clampAsmrCardHeight(cardHeight);
+  const isCompactCard = safeCardHeight <= 290;
+  const isVeryCompactCard = safeCardHeight <= 265;
+  const hasActiveFilters =
+    statusFilter !== 'all' || vaFilters.length > 0 || tagFilters.length > 0 || Boolean(localSearch.trim());
+
+  const filteredVaOptions = useMemo(() => {
+    const q = vaSearchQuery.trim().toLowerCase();
+    if (!q) return vaStats;
+    return vaStats.filter((va) => va.name.toLowerCase().includes(q));
+  }, [vaStats, vaSearchQuery]);
+
+  const filteredTagOptions = useMemo(() => {
+    const q = tagSearchQuery.trim().toLowerCase();
+    if (!q) return tagStats;
+    return tagStats.filter((tg) => tg.name.toLowerCase().includes(q));
+  }, [tagStats, tagSearchQuery]);
+
   const displayedItems = useMemo(() => {
     const kw = (localSearch || globalSearchQuery).trim().toLowerCase();
     const list = items.filter((it) => {
@@ -352,13 +430,21 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
       }
 
       if (vaFilters.length > 0) {
-        const vas = it.voiceActors || [];
-        if (!vaFilters.some((va) => vas.includes(va))) return false;
+        const vas = (it.voiceActors || []).map((v) => v.trim());
+        const matched =
+          vaMatchMode === 'and'
+            ? vaFilters.every((va) => vas.includes(va))
+            : vaFilters.some((va) => vas.includes(va));
+        if (!matched) return false;
       }
 
       if (tagFilters.length > 0) {
-        const tgs = it.tags || [];
-        if (!tagFilters.some((tg) => tgs.includes(tg))) return false;
+        const tgs = (it.tags || []).map((tg) => tg.trim());
+        const matched =
+          tagMatchMode === 'and'
+            ? tagFilters.every((tg) => tgs.includes(tg))
+            : tagFilters.some((tg) => tgs.includes(tg));
+        if (!matched) return false;
       }
 
       if (kw) {
@@ -383,7 +469,17 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
       if (sortMode === 'createdDesc') return (b.createdAt || 0) - (a.createdAt || 0);
       return (b.updatedAt || 0) - (a.updatedAt || 0);
     });
-  }, [items, statusFilter, vaFilters, tagFilters, localSearch, globalSearchQuery, sortMode]);
+  }, [
+    items,
+    statusFilter,
+    vaFilters,
+    vaMatchMode,
+    tagFilters,
+    tagMatchMode,
+    localSearch,
+    globalSearchQuery,
+    sortMode,
+  ]);
 
   const resetDraft = () => {
     setUrlInput('');
@@ -1260,186 +1356,472 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
       </section>
 
       {/* Filter & Toolbar Row */}
-      <section className="flex items-center justify-between flex-wrap gap-2.5 text-xs">
-        <div className="flex items-center gap-1.5 flex-wrap">
-          <div className="inline-flex items-center bg-white border border-zinc-200 rounded-lg p-0.5">
-            {(
-              [
-                { key: 'all', label: `全部 (${items.length})` },
-                ...STATUS_OPTIONS.map((st) => ({
-                  key: st,
-                  label: `${st} (${items.filter((i) => i.status === st).length})`,
-                })),
-                {
-                  key: 'localOnly',
-                  label: `已下载本地 (${items.filter((i) => i.tracks.some((t) => Boolean(t.localPath))).length})`,
-                },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.key}
-                type="button"
-                onClick={() => setStatusFilter(tab.key)}
-                className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
-                  statusFilter === tab.key
-                    ? 'bg-zinc-900 text-white'
-                    : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
+      <section className="space-y-2.5 text-xs">
+        <div className="flex items-center justify-between flex-wrap gap-2.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <div className="inline-flex items-center bg-white border border-zinc-200 rounded-lg p-0.5 flex-wrap">
+              {(
+                [
+                  { key: 'all', label: `全部 (${items.length})` },
+                  ...STATUS_OPTIONS.map((st) => ({
+                    key: st,
+                    label: `${st} (${items.filter((i) => i.status === st).length})`,
+                  })),
+                  {
+                    key: 'localOnly',
+                    label: `已下载本地 (${items.filter((i) => i.tracks.some((t) => Boolean(t.localPath))).length})`,
+                  },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setStatusFilter(tab.key)}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                    statusFilter === tab.key
+                      ? 'bg-zinc-900 text-white'
+                      : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
 
-          {/* CV Multi-select */}
-          {vaStats.length > 0 && (
+            {/* CV Multi-select Popover */}
             <div className="relative" ref={vaMenuRef}>
               <button
                 type="button"
                 onClick={() => setVaMenuOpen((v) => !v)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border transition-colors ${
-                  vaFilters.length > 0
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border transition-colors whitespace-nowrap ${
+                  vaFilters.length > 0 || vaMenuOpen
                     ? 'bg-violet-50 border-violet-300 text-violet-900 font-medium'
                     : 'bg-white border-zinc-200 text-zinc-700 hover:border-zinc-300'
                 }`}
+                title="支持多选声优筛选作品（可切换匹配任一 / 同时参演）"
               >
-                <Mic className="w-3.5 h-3.5 text-violet-600" />
-                <span>{vaFilters.length > 0 ? `CV (${vaFilters.length})` : `全部声优 (${vaStats.length})`}</span>
+                <Mic className={`w-3.5 h-3.5 ${vaFilters.length > 0 ? 'text-violet-600' : 'text-zinc-400'}`} />
+                <span>
+                  {vaFilters.length === 0
+                    ? `全部声优 (${vaStats.length})`
+                    : vaFilters.length === 1
+                    ? `声优: ${vaFilters[0]}`
+                    : `声优: 已选 ${vaFilters.length} 人${vaMatchMode === 'and' ? '(同台)' : ''}`}
+                </span>
                 <ChevronDown className="w-3 h-3 opacity-60" />
               </button>
+
               {vaMenuOpen && (
-                <div className="absolute left-0 top-full mt-1.5 z-30 w-60 bg-white border border-zinc-200 rounded-xl shadow-lg p-2 space-y-1 max-h-64 overflow-y-auto">
-                  {vaFilters.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setVaFilters([])}
-                      className="w-full text-right text-[11px] text-rose-600 px-2 pb-1 border-b border-zinc-100"
-                    >
-                      清空已选
-                    </button>
-                  )}
-                  {vaStats.map((va) => {
-                    const checked = vaFilters.includes(va.name);
-                    return (
+                <div className="absolute left-0 top-full mt-1.5 z-40 w-[280px] bg-white border border-zinc-200 rounded-xl shadow-lg p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 border-b border-zinc-100 pb-2">
+                    <span className="font-semibold text-zinc-900">
+                      声优多选筛选 {vaFilters.length > 0 && `(${vaFilters.length})`}
+                    </span>
+                    {vaFilters.length > 0 && (
                       <button
-                        key={va.name}
                         type="button"
-                        onClick={() =>
-                          setVaFilters((prev) =>
-                            prev.includes(va.name) ? prev.filter((x) => x !== va.name) : [...prev, va.name]
-                          )
-                        }
-                        className={`w-full flex items-center justify-between px-2 py-1.5 rounded-lg text-left ${
-                          checked ? 'bg-violet-50 text-violet-900 font-medium' : 'text-zinc-700 hover:bg-zinc-50'
+                        onClick={() => setVaFilters([])}
+                        className="text-[11px] text-rose-600 hover:text-rose-800"
+                      >
+                        清空 ({vaFilters.length})
+                      </button>
+                    )}
+                  </div>
+
+                  {vaStats.length > 0 && (
+                    <div className="flex items-center justify-between gap-1 bg-zinc-50 p-1 rounded-lg border border-zinc-100 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setVaMatchMode('or')}
+                        className={`flex-1 py-1 rounded-md transition-colors ${
+                          vaMatchMode === 'or' ? 'bg-white text-violet-700 font-medium shadow-xs' : 'text-zinc-500'
                         }`}
                       >
-                        <span className="truncate">{va.name}</span>
-                        <span className="font-mono-num text-[11px] text-zinc-400">{va.count}</span>
+                        满足任一 CV
                       </button>
-                    );
-                  })}
+                      <button
+                        type="button"
+                        onClick={() => setVaMatchMode('and')}
+                        className={`flex-1 py-1 rounded-md transition-colors ${
+                          vaMatchMode === 'and' ? 'bg-white text-violet-700 font-medium shadow-xs' : 'text-zinc-500'
+                        }`}
+                      >
+                        同时参演全部
+                      </button>
+                    </div>
+                  )}
+
+                  {vaStats.length > 5 && (
+                    <input
+                      type="text"
+                      value={vaSearchQuery}
+                      onChange={(e) => setVaSearchQuery(e.target.value)}
+                      placeholder="搜索声优姓名…"
+                      className="w-full px-2.5 py-1.5 bg-zinc-50 border border-zinc-200 rounded-lg text-xs focus:outline-none focus:border-violet-400"
+                    />
+                  )}
+
+                  {vaStats.length === 0 ? (
+                    <p className="text-[11px] text-zinc-400 py-3 text-center">暂无声优数据（可在编辑作品中补充）</p>
+                  ) : filteredVaOptions.length === 0 ? (
+                    <p className="text-[11px] text-zinc-400 py-3 text-center">未找到匹配的声优</p>
+                  ) : (
+                    <div className="max-h-56 overflow-y-auto space-y-1 pr-0.5">
+                      {filteredVaOptions.map((va) => {
+                        const checked = vaFilters.includes(va.name);
+                        return (
+                          <button
+                            key={va.name}
+                            type="button"
+                            onClick={() => toggleVaFilter(va.name)}
+                            className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-left transition-colors ${
+                              checked ? 'bg-violet-50 text-violet-900 font-medium' : 'text-zinc-700 hover:bg-zinc-50'
+                            }`}
+                          >
+                            <span className="inline-flex items-center gap-2 min-w-0">
+                              <span
+                                className={`w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 transition-colors ${
+                                  checked ? 'bg-violet-600 border-violet-600 text-white' : 'border-zinc-300 bg-white'
+                                }`}
+                              >
+                                {checked && <Check className="w-2.5 h-2.5" />}
+                              </span>
+                              <span className="truncate">{va.name}</span>
+                            </span>
+                            <span className="font-mono-num text-[11px] text-zinc-400 shrink-0">{va.count} 部</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
-          )}
 
-          {/* Tag Multi-select */}
-          {tagStats.length > 0 && (
+            {/* Tag Multi-select Popover */}
             <div className="relative" ref={tagMenuRef}>
               <button
                 type="button"
                 onClick={() => setTagMenuOpen((v) => !v)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border transition-colors ${
-                  tagFilters.length > 0
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border transition-colors whitespace-nowrap ${
+                  tagFilters.length > 0 || tagMenuOpen
                     ? 'bg-sky-50 border-sky-300 text-sky-900 font-medium'
                     : 'bg-white border-zinc-200 text-zinc-700 hover:border-zinc-300'
                 }`}
+                title="支持多选标签筛选作品（可切换满足任一 / 同时满足）"
               >
-                <Tag className="w-3.5 h-3.5 text-sky-600" />
-                <span>{tagFilters.length > 0 ? `标签 (${tagFilters.length})` : `全部标签 (${tagStats.length})`}</span>
+                <Tag className={`w-3.5 h-3.5 ${tagFilters.length > 0 ? 'text-sky-600' : 'text-zinc-400'}`} />
+                <span>
+                  {tagFilters.length === 0
+                    ? `全部标签 (${tagStats.length})`
+                    : tagFilters.length === 1
+                    ? `标签: ${tagFilters[0]}`
+                    : `标签: 已选 ${tagFilters.length} 个${tagMatchMode === 'and' ? '(全含)' : ''}`}
+                </span>
                 <ChevronDown className="w-3 h-3 opacity-60" />
               </button>
+
               {tagMenuOpen && (
-                <div className="absolute left-0 top-full mt-1.5 z-30 w-60 bg-white border border-zinc-200 rounded-xl shadow-lg p-2 space-y-1 max-h-64 overflow-y-auto">
-                  {tagFilters.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setTagFilters([])}
-                      className="w-full text-right text-[11px] text-rose-600 px-2 pb-1 border-b border-zinc-100"
-                    >
-                      清空已选
-                    </button>
-                  )}
-                  {tagStats.map((tg) => {
-                    const checked = tagFilters.includes(tg.name);
-                    return (
+                <div className="absolute left-0 top-full mt-1.5 z-40 w-[280px] bg-white border border-zinc-200 rounded-xl shadow-lg p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 border-b border-zinc-100 pb-2">
+                    <span className="font-semibold text-zinc-900">
+                      标签多选筛选 {tagFilters.length > 0 && `(${tagFilters.length})`}
+                    </span>
+                    {tagFilters.length > 0 && (
                       <button
-                        key={tg.name}
                         type="button"
-                        onClick={() =>
-                          setTagFilters((prev) =>
-                            prev.includes(tg.name) ? prev.filter((x) => x !== tg.name) : [...prev, tg.name]
-                          )
-                        }
-                        className={`w-full flex items-center justify-between px-2 py-1.5 rounded-lg text-left ${
-                          checked ? 'bg-sky-50 text-sky-900 font-medium' : 'text-zinc-700 hover:bg-zinc-50'
+                        onClick={() => setTagFilters([])}
+                        className="text-[11px] text-rose-600 hover:text-rose-800"
+                      >
+                        清空 ({tagFilters.length})
+                      </button>
+                    )}
+                  </div>
+
+                  {tagStats.length > 0 && (
+                    <div className="flex items-center justify-between gap-1 bg-zinc-50 p-1 rounded-lg border border-zinc-100 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setTagMatchMode('or')}
+                        className={`flex-1 py-1 rounded-md transition-colors ${
+                          tagMatchMode === 'or' ? 'bg-white text-sky-700 font-medium shadow-xs' : 'text-zinc-500'
                         }`}
                       >
-                        <span className="truncate">{tg.name}</span>
-                        <span className="font-mono-num text-[11px] text-zinc-400">{tg.count}</span>
+                        满足任一标签
                       </button>
-                    );
-                  })}
+                      <button
+                        type="button"
+                        onClick={() => setTagMatchMode('and')}
+                        className={`flex-1 py-1 rounded-md transition-colors ${
+                          tagMatchMode === 'and' ? 'bg-white text-sky-700 font-medium shadow-xs' : 'text-zinc-500'
+                        }`}
+                      >
+                        同时包含全部
+                      </button>
+                    </div>
+                  )}
+
+                  {tagStats.length > 5 && (
+                    <input
+                      type="text"
+                      value={tagSearchQuery}
+                      onChange={(e) => setTagSearchQuery(e.target.value)}
+                      placeholder="搜索标签…"
+                      className="w-full px-2.5 py-1.5 bg-zinc-50 border border-zinc-200 rounded-lg text-xs focus:outline-none focus:border-sky-400"
+                    />
+                  )}
+
+                  {tagStats.length === 0 ? (
+                    <p className="text-[11px] text-zinc-400 py-3 text-center">暂无标签数据（可在编辑作品中添加）</p>
+                  ) : filteredTagOptions.length === 0 ? (
+                    <p className="text-[11px] text-zinc-400 py-3 text-center">未找到匹配的标签</p>
+                  ) : (
+                    <div className="max-h-56 overflow-y-auto space-y-1 pr-0.5">
+                      {filteredTagOptions.map((tg) => {
+                        const checked = tagFilters.includes(tg.name);
+                        return (
+                          <button
+                            key={tg.name}
+                            type="button"
+                            onClick={() => toggleTagFilter(tg.name)}
+                            className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-left transition-colors ${
+                              checked ? 'bg-sky-50 text-sky-900 font-medium' : 'text-zinc-700 hover:bg-zinc-50'
+                            }`}
+                          >
+                            <span className="inline-flex items-center gap-2 min-w-0">
+                              <span
+                                className={`w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 transition-colors ${
+                                  checked ? 'bg-sky-600 border-sky-600 text-white' : 'border-zinc-300 bg-white'
+                                }`}
+                              >
+                                {checked && <Check className="w-2.5 h-2.5" />}
+                              </span>
+                              <span className="truncate">#{tg.name}</span>
+                            </span>
+                            <span className="font-mono-num text-[11px] text-zinc-400 shrink-0">{tg.count} 部</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
-          )}
-        </div>
 
-        <div className="flex items-center gap-2 ml-auto flex-wrap">
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={localSearch}
-              onChange={(e) => setLocalSearch(e.target.value)}
-              placeholder="筛选作品、RJ号、CV…"
-              className="pl-7 pr-6 py-1.5 bg-white border border-zinc-200 rounded-lg text-xs focus:outline-none focus:border-violet-400 w-44"
-            />
-            {localSearch && (
+            {hasActiveFilters && (
               <button
                 type="button"
-                onClick={() => setLocalSearch('')}
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700"
+                onClick={resetAllFilters}
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] text-rose-600 hover:bg-rose-50 transition-colors"
               >
-                <X className="w-3 h-3" />
+                <RotateCcw className="w-3 h-3" />
+                <span>
+                  重置筛选 ({displayedItems.length}/{items.length})
+                </span>
               </button>
             )}
           </div>
 
-          <select
-            value={sortMode}
-            onChange={(e) => setSortMode(e.target.value as 'updatedDesc' | 'createdDesc' | 'titleAsc')}
-            className="px-2.5 py-1.5 bg-white border border-zinc-200 rounded-lg text-zinc-700 focus:outline-none"
-          >
-            <option value="updatedDesc">最近更新 ↓</option>
-            <option value="createdDesc">收录时间 ↓</option>
-            <option value="titleAsc">标题 A-Z</option>
-          </select>
+          <div className="flex items-center gap-2 ml-auto flex-wrap">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={localSearch}
+                onChange={(e) => setLocalSearch(e.target.value)}
+                placeholder="筛选作品、RJ号、CV…"
+                className="pl-7 pr-6 py-1.5 bg-white border border-zinc-200 rounded-lg text-xs focus:outline-none focus:border-violet-400 w-44"
+              />
+              {localSearch && (
+                <button
+                  type="button"
+                  onClick={() => setLocalSearch('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
 
-          {items.length > 0 && (
-            <button
-              type="button"
-              onClick={() => void handleSyncAllCovers()}
-              disabled={isSyncingCovers}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-600 disabled:opacity-50"
-              title="将尚未缓存的远程封面图保存到本地，离线也能稳定显示"
+            <select
+              value={sortMode}
+              onChange={(e) => setSortMode(e.target.value as 'updatedDesc' | 'createdDesc' | 'titleAsc')}
+              className="px-2.5 py-1.5 bg-white border border-zinc-200 rounded-lg text-zinc-700 focus:outline-none"
             >
-              {isSyncingCovers ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5 text-emerald-600" />}
-              <span>补全本地封面</span>
-            </button>
-          )}
+              <option value="updatedDesc">最近更新 ↓</option>
+              <option value="createdDesc">收录时间 ↓</option>
+              <option value="titleAsc">标题 A-Z</option>
+            </select>
+
+            {/* Custom ASMR Card Height Popover */}
+            <div className="relative" ref={heightMenuRef}>
+              <button
+                type="button"
+                onClick={() => setHeightMenuOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition-colors whitespace-nowrap ${
+                  heightMenuOpen || safeCardHeight !== DEFAULT_ASMR_CARD_HEIGHT
+                    ? 'bg-violet-50/85 border-violet-300 text-violet-900 font-medium'
+                    : 'bg-white border-zinc-200 text-zinc-700 hover:border-zinc-300'
+                }`}
+                title="自定义 ASMR 卡片高度"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-violet-600" />
+                <span>卡片高度</span>
+                <span className="font-mono-num text-[11px] text-zinc-500">{safeCardHeight}px</span>
+              </button>
+
+              {heightMenuOpen && (
+                <div className="absolute right-0 top-full mt-1.5 z-40 w-[290px] bg-white border border-zinc-200 rounded-xl shadow-lg p-3.5 space-y-3 text-xs">
+                  <div className="flex items-center justify-between border-b border-zinc-100 pb-2">
+                    <span className="font-semibold text-zinc-900">自定义 ASMR 卡片高度</span>
+                    {safeCardHeight !== DEFAULT_ASMR_CARD_HEIGHT && (
+                      <button
+                        type="button"
+                        onClick={() => setCardHeight(DEFAULT_ASMR_CARD_HEIGHT)}
+                        className="inline-flex items-center gap-1 text-[11px] text-violet-600 hover:text-violet-800"
+                      >
+                        <RotateCcw className="w-3 h-3" /> 恢复默认
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-zinc-700 font-medium">
+                        <MoveVertical className="w-3.5 h-3.5 text-violet-600" />
+                        高度设置
+                      </span>
+                      <div className="inline-flex items-center gap-1">
+                        <input
+                          type="number"
+                          min={MIN_ASMR_CARD_HEIGHT}
+                          max={MAX_ASMR_CARD_HEIGHT}
+                          step={10}
+                          value={cardHeight}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            if (Number.isFinite(val)) setCardHeight(val);
+                          }}
+                          onBlur={() => setCardHeight((h) => clampAsmrCardHeight(h))}
+                          className="w-16 px-1.5 py-0.5 text-right font-mono-num bg-zinc-50 border border-zinc-200 rounded text-zinc-800 focus:outline-none focus:border-violet-400"
+                        />
+                        <span className="text-[11px] text-zinc-400">px</span>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={MIN_ASMR_CARD_HEIGHT}
+                      max={MAX_ASMR_CARD_HEIGHT}
+                      step={10}
+                      value={safeCardHeight}
+                      onChange={(e) => setCardHeight(Number(e.target.value))}
+                      className="w-full accent-violet-600"
+                    />
+                  </div>
+
+                  <div className="pt-1.5 border-t border-zinc-100 space-y-1.5">
+                    <div className="text-[11px] text-zinc-400">快速高度预设</div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {(
+                        [
+                          { label: '紧凑', h: 270 },
+                          { label: '标准', h: 360 },
+                          { label: '大图', h: 460 },
+                          { label: '巨幕', h: 580 },
+                        ] as const
+                      ).map((preset) => {
+                        const active = safeCardHeight === preset.h;
+                        return (
+                          <button
+                            key={preset.label}
+                            type="button"
+                            onClick={() => setCardHeight(preset.h)}
+                            className={`px-2 py-1 rounded-md border text-[11px] flex items-center justify-between transition-colors ${
+                              active
+                                ? 'bg-zinc-900 text-white border-zinc-900'
+                                : 'bg-zinc-50 text-zinc-700 border-zinc-200 hover:bg-zinc-100'
+                            }`}
+                          >
+                            <span>{preset.label}</span>
+                            <span className={`font-mono-num ${active ? 'text-zinc-300' : 'text-zinc-400'}`}>
+                              {preset.h}px
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {items.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleSyncAllCovers()}
+                disabled={isSyncingCovers}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-600 disabled:opacity-50"
+                title="将尚未缓存的远程封面图保存到本地，离线也能稳定显示"
+              >
+                {isSyncingCovers ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5 text-emerald-600" />}
+                <span>补全本地封面</span>
+              </button>
+            )}
+          </div>
         </div>
+
+        {/* Active Multi-Select Filter Chips */}
+        {(vaFilters.length > 0 || tagFilters.length > 0) && (
+          <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+            {vaFilters.length > 1 && (
+              <button
+                type="button"
+                onClick={() => setVaMatchMode((m) => (m === 'or' ? 'and' : 'or'))}
+                className="px-2 py-0.5 rounded-md border border-violet-200 bg-violet-50 text-[11px] font-medium text-violet-700 hover:bg-violet-100 transition-colors"
+                title="点击切换声优匹配逻辑"
+              >
+                CV：{vaMatchMode === 'and' ? '同时参演' : '任一匹配'}
+              </button>
+            )}
+            {vaFilters.map((va) => (
+              <button
+                key={`chip-va-${va}`}
+                type="button"
+                onClick={() => toggleVaFilter(va)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-violet-600 text-white text-[11px] font-medium hover:bg-violet-700 transition-colors"
+                title={`点击移除声优筛选：${va}`}
+              >
+                <Mic className="w-2.5 h-2.5" />
+                <span>{va}</span>
+                <X className="w-3 h-3 opacity-80" />
+              </button>
+            ))}
+
+            {tagFilters.length > 1 && (
+              <button
+                type="button"
+                onClick={() => setTagMatchMode((m) => (m === 'or' ? 'and' : 'or'))}
+                className="px-2 py-0.5 rounded-md border border-sky-200 bg-sky-50 text-[11px] font-medium text-sky-700 hover:bg-sky-100 transition-colors"
+                title="点击切换标签匹配逻辑"
+              >
+                标签：{tagMatchMode === 'and' ? '同时包含' : '任一匹配'}
+              </button>
+            )}
+            {tagFilters.map((tg) => (
+              <button
+                key={`chip-tg-${tg}`}
+                type="button"
+                onClick={() => toggleTagFilter(tg)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-600 text-white text-[11px] font-medium hover:bg-sky-700 transition-colors"
+                title={`点击移除标签筛选：${tg}`}
+              >
+                <Tag className="w-2.5 h-2.5" />
+                <span>{tg}</span>
+                <X className="w-3 h-3 opacity-80" />
+              </button>
+            ))}
+          </div>
+        )}
       </section>
 
       {/* Empty State or Cards Grid */}
@@ -1453,9 +1835,21 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
               {items.length === 0 ? '还没有收录任何 ASMR 作品' : '当前筛选条件下没有匹配的作品'}
             </h3>
             <p className="text-xs text-zinc-500 max-w-md mx-auto leading-relaxed">
-              上方可粘贴 ASMR 作品网址（如 asmr.one 链接）或输入 RJ 号自动读取封面、声优、音轨与字幕，也可直接导入电脑里已有的本地音频文件夹。
+              {items.length === 0
+                ? '上方可粘贴 ASMR 作品网址（如 asmr.one 链接）或输入 RJ 号自动读取封面、声优、音轨与字幕，也可直接导入电脑里已有的本地音频文件夹。'
+                : '可尝试切换状态、声优、标签或清空搜索关键词。'}
             </p>
           </div>
+          {items.length > 0 && hasActiveFilters && (
+            <button
+              type="button"
+              onClick={resetAllFilters}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 text-white text-xs font-medium hover:bg-zinc-800 transition-colors"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>重置全部筛选</span>
+            </button>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
@@ -1469,27 +1863,33 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
             const isWorkCurrent = activeWorkId === item.id;
             const firstAudioTrack = audioTracks[item.watchedTrackIdx || 0] || audioTracks[0];
             const isBatchingThis = batchProgress?.workId === item.id;
+            const hasCvs = Boolean(item.voiceActors && item.voiceActors.length > 0);
+            const hasTags = Boolean(item.tags && item.tags.length > 0);
 
             return (
               <article
                 key={item.id}
+                style={{ height: `${safeCardHeight}px` }}
                 className={`group bg-white border rounded-2xl overflow-hidden flex flex-col transition-all duration-200 shadow-xs hover:shadow-md ${
                   isWorkCurrent ? 'border-violet-400 ring-1 ring-violet-200' : 'border-zinc-200/90 hover:border-zinc-400'
                 }`}
               >
-                {/* 4:3 Cover Area */}
+                {/* Flexible Cover Area scaling with custom card height */}
                 <div
                   onClick={() => setDetailWorkId(item.id)}
-                  className="relative aspect-[4/3] w-full bg-zinc-100 border-b border-zinc-100 overflow-hidden cursor-pointer"
+                  className="relative flex-1 min-h-[100px] w-full bg-zinc-100 border-b border-zinc-100 overflow-hidden cursor-pointer"
                 >
-                  <AsmrCoverThumb
-                    localCoverId={item.localCoverId || item.id}
-                    coverUrl={item.coverUrl}
-                    pageUrl={item.url}
-                    title={item.title}
-                    cacheVersion={coverVersions[item.localCoverId || item.id] || 0}
-                    className="transition-transform duration-300 group-hover:scale-[1.04]"
-                  />
+                  <div className="absolute inset-0">
+                    <AsmrCoverThumb
+                      localCoverId={item.localCoverId || item.id}
+                      coverUrl={item.coverUrl}
+                      pageUrl={item.url}
+                      title={item.title}
+                      cacheVersion={coverVersions[item.localCoverId || item.id] || 0}
+                      compact={isVeryCompactCard}
+                      className="transition-transform duration-300 group-hover:scale-[1.04]"
+                    />
+                  </div>
 
                   {/* Top-left Status Badge */}
                   <span
@@ -1556,45 +1956,94 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                 </div>
 
                 {/* Card Body */}
-                <div className="p-3.5 flex-1 flex flex-col justify-between gap-2.5">
-                  <div className="space-y-1.5 min-w-0">
+                <div
+                  className={`${
+                    isCompactCard ? 'p-2.5 gap-1.5' : 'p-3.5 gap-2'
+                  } shrink-0 flex flex-col justify-between bg-white`}
+                >
+                  <div className="space-y-1 min-w-0">
                     <h3
                       onClick={() => setDetailWorkId(item.id)}
-                      className="font-editorial text-[13px] font-bold text-zinc-900 leading-snug line-clamp-2 cursor-pointer hover:text-violet-700 transition-colors"
+                      className={`font-editorial text-[13px] font-bold text-zinc-900 leading-snug ${
+                        isCompactCard ? 'line-clamp-1' : 'line-clamp-2'
+                      } cursor-pointer hover:text-violet-700 transition-colors`}
                       title={item.title}
                     >
                       {item.title}
                     </h3>
 
-                    {/* Unboxed Clean Metadata Line: Circle · CVs */}
-                    {(item.circle || (item.voiceActors && item.voiceActors.length > 0)) && (
-                      <div className="text-[11px] text-zinc-500 truncate">
-                        {item.circle && <span className="font-medium text-zinc-700">{item.circle}</span>}
-                        {item.circle && item.voiceActors && item.voiceActors.length > 0 && (
-                          <span className="mx-1 text-zinc-300">·</span>
+                    {/* Circle & Clickable CV Multi-Filter Pills */}
+                    {(item.circle || hasCvs) && (
+                      <div className="flex items-center gap-1 flex-wrap max-h-[22px] overflow-hidden text-[11px] text-zinc-500">
+                        {item.circle && (
+                          <span className="font-medium text-zinc-700 truncate max-w-[120px]">{item.circle}</span>
                         )}
-                        {item.voiceActors && item.voiceActors.length > 0 && (
-                          <span>{item.voiceActors.join(', ')}</span>
-                        )}
+                        {item.circle && hasCvs && <span className="text-zinc-300">·</span>}
+                        {hasCvs &&
+                          item.voiceActors!.slice(0, 3).map((va) => {
+                            const clean = va.trim();
+                            const selected = vaFilters.includes(clean);
+                            return (
+                              <button
+                                key={clean}
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleVaFilter(clean);
+                                }}
+                                className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] transition-colors truncate max-w-[110px] ${
+                                  selected
+                                    ? 'bg-violet-600 text-white font-medium'
+                                    : 'bg-zinc-100 hover:bg-violet-50 text-zinc-600 hover:text-violet-700'
+                                }`}
+                                title={selected ? `取消筛选声优：${clean}` : `添加声优筛选：${clean}`}
+                              >
+                                <Mic className={`w-2.5 h-2.5 shrink-0 ${selected ? 'opacity-90' : 'opacity-60'}`} />
+                                <span className="truncate">{clean}</span>
+                              </button>
+                            );
+                          })}
                       </div>
                     )}
 
-                    {/* Compact Tags */}
-                    {item.tags && item.tags.length > 0 && (
-                      <div className="text-[11px] text-zinc-400 truncate">
-                        {item.tags.slice(0, 4).join(' · ')}
+                    {/* Clickable Tag Multi-Filter Pills */}
+                    {hasTags && !isVeryCompactCard && (
+                      <div className="flex items-center gap-1 flex-wrap max-h-[22px] overflow-hidden">
+                        {item.tags.slice(0, 4).map((tg) => {
+                          const clean = tg.trim();
+                          const selected = tagFilters.includes(clean);
+                          return (
+                            <button
+                              key={clean}
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleTagFilter(clean);
+                              }}
+                              className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] transition-colors truncate max-w-[100px] ${
+                                selected
+                                  ? 'bg-sky-600 text-white font-medium'
+                                  : 'bg-zinc-100 hover:bg-sky-50 text-zinc-500 hover:text-sky-700'
+                              }`}
+                              title={selected ? `取消筛选标签：${clean}` : `添加标签筛选：${clean}`}
+                            >
+                              <Tag className={`w-2.5 h-2.5 shrink-0 ${selected ? 'opacity-90' : 'opacity-50'}`} />
+                              <span className="truncate">{clean}</span>
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
 
                   {/* Tracks & Actions Footer */}
-                  <div className="pt-2 border-t border-zinc-100 space-y-2">
+                  <div className="pt-1.5 border-t border-zinc-100 space-y-1.5">
                     <div className="flex items-center justify-between text-[11px] text-zinc-500 font-mono-num">
                       <span>
                         {audioTracks.length} 音轨
                         {subTracks.length > 0 ? ` · ${subTracks.length} 字幕` : ''}
                       </span>
-                      <span>
+                      <span className="truncate max-w-[120px]">
                         {totalLocalBytes > 0
                           ? `本地 ${formatBytes(totalLocalBytes)}`
                           : item.siteName || '在线资源'}
