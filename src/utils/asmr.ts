@@ -7,6 +7,134 @@ export interface SubtitleCue {
   text: string;
 }
 
+export type AsmrSubtitleFontKey =
+  | 'sans'
+  | 'serif'
+  | 'kai'
+  | 'jp'
+  | 'rounded'
+  | 'mono'
+  | 'custom';
+
+export interface AsmrSubtitlePrefs {
+  fontKey: AsmrSubtitleFontKey;
+  customFont: string;
+  fontSize: number;
+}
+
+export const ASMR_SUBTITLE_PREFS_STORAGE_KEY = 'anime_tracker_asmr_subtitle_prefs_v1';
+export const ASMR_SUBTITLE_PREFS_EVENT = 'asmr-subtitle-prefs-changed';
+
+export const ASMR_SUBTITLE_FONT_PRESETS: Array<{
+  key: AsmrSubtitleFontKey;
+  label: string;
+  stack: string;
+}> = [
+  {
+    key: 'sans',
+    label: '默认黑体',
+    stack: '"DM Sans", "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif',
+  },
+  {
+    key: 'serif',
+    label: '优雅宋体',
+    stack: '"Noto Serif SC", "Songti SC", "STSong", "Yu Mincho", Georgia, serif',
+  },
+  {
+    key: 'kai',
+    label: '楷体手写',
+    stack: '"LXGW WenKai", "Kaiti SC", "STKaiti", "KaiTi", "DFKai-SB", serif',
+  },
+  {
+    key: 'jp',
+    label: '日系明朝',
+    stack: '"Yu Mincho", "Hiragino Mincho ProN", "Yu Gothic", "Noto Sans JP", "Meiryo", sans-serif',
+  },
+  {
+    key: 'rounded',
+    label: '圆体柔和',
+    stack: '"PingFang SC", "Hiragino Maru Gothic ProN", "Yuanti SC", "Microsoft YaHei UI", sans-serif',
+  },
+  {
+    key: 'mono',
+    label: '等宽字体',
+    stack: '"JetBrains Mono", "SF Mono", "Consolas", "Noto Sans SC", monospace',
+  },
+  {
+    key: 'custom',
+    label: '自定义',
+    stack: '"DM Sans", "Noto Sans SC", "Microsoft YaHei", sans-serif',
+  },
+];
+
+export const DEFAULT_ASMR_SUBTITLE_PREFS: AsmrSubtitlePrefs = {
+  fontKey: 'sans',
+  customFont: '',
+  fontSize: 14,
+};
+
+export function clampAsmrSubtitleFontSize(raw: number): number {
+  if (!Number.isFinite(raw)) return DEFAULT_ASMR_SUBTITLE_PREFS.fontSize;
+  return Math.min(32, Math.max(12, Math.round(raw)));
+}
+
+export function loadAsmrSubtitlePrefs(): AsmrSubtitlePrefs {
+  try {
+    const raw = localStorage.getItem(ASMR_SUBTITLE_PREFS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_ASMR_SUBTITLE_PREFS };
+    const parsed = JSON.parse(raw) as Partial<AsmrSubtitlePrefs>;
+    const validKey = ASMR_SUBTITLE_FONT_PRESETS.some((p) => p.key === parsed.fontKey)
+      ? (parsed.fontKey as AsmrSubtitleFontKey)
+      : 'sans';
+    return {
+      fontKey: validKey,
+      customFont: typeof parsed.customFont === 'string' ? parsed.customFont.slice(0, 120) : '',
+      fontSize: clampAsmrSubtitleFontSize(Number(parsed.fontSize)),
+    };
+  } catch {
+    return { ...DEFAULT_ASMR_SUBTITLE_PREFS };
+  }
+}
+
+export function saveAsmrSubtitlePrefs(next: AsmrSubtitlePrefs): AsmrSubtitlePrefs {
+  const sanitized: AsmrSubtitlePrefs = {
+    fontKey: ASMR_SUBTITLE_FONT_PRESETS.some((p) => p.key === next.fontKey) ? next.fontKey : 'sans',
+    customFont: String(next.customFont || '').slice(0, 120),
+    fontSize: clampAsmrSubtitleFontSize(next.fontSize),
+  };
+  try {
+    localStorage.setItem(ASMR_SUBTITLE_PREFS_STORAGE_KEY, JSON.stringify(sanitized));
+    window.dispatchEvent(new CustomEvent(ASMR_SUBTITLE_PREFS_EVENT, { detail: sanitized }));
+  } catch {
+    // ignore storage errors
+  }
+  return sanitized;
+}
+
+export function resolveAsmrSubtitleFontFamily(prefs: AsmrSubtitlePrefs): string {
+  if (prefs.fontKey === 'custom') {
+    const custom = prefs.customFont.trim().replace(/[;"<>]/g, '');
+    if (custom) {
+      const quoted = custom
+        .split(',')
+        .map((part) => {
+          const t = part.trim().replace(/^['"]+|['"]+$/g, '');
+          if (!t) return '';
+          return /\s/.test(t) ? `"${t}"` : t;
+        })
+        .filter(Boolean)
+        .join(', ');
+      if (quoted) {
+        return `${quoted}, "Noto Sans SC", "Microsoft YaHei", sans-serif`;
+      }
+    }
+  }
+  return (
+    ASMR_SUBTITLE_FONT_PRESETS.find((p) => p.key === prefs.fontKey)?.stack ||
+    ASMR_SUBTITLE_FONT_PRESETS[0].stack
+  );
+}
+
 const runtimeBlobUrlByTrackId = new Map<string, string>();
 
 export function registerRuntimeTrackBlobUrl(trackId: string, url: string): void {
@@ -145,8 +273,34 @@ export function parseSubtitleCues(rawText: string): SubtitleCue[] {
     }
   }
 
-  // LRC format: [mm:ss.xx]lyric
-  const lrcTagRe = /\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]/g;
+  // ASS/SSA format: Dialogue: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
+  const hasAssDialogue = lines.some((l) => /^\s*Dialogue\s*:/i.test(l));
+  if (hasAssDialogue) {
+    for (const rawLine of lines) {
+      const m = rawLine.match(/^\s*Dialogue\s*:\s*(.*)$/i);
+      if (!m) continue;
+      const parts = m[1].split(',');
+      if (parts.length < 10) continue;
+      const startSec = parseTimestampSec(parts[1] || '');
+      const endSec = parseTimestampSec(parts[2] || '');
+      if (startSec === null) continue;
+      const body = parts
+        .slice(9)
+        .join(',')
+        .replace(/\{[^}]*\}/g, '')
+        .replace(/\\N|\\n/g, ' ')
+        .trim();
+      if (body) {
+        cues.push({ timeSec: startSec, endSec: endSec ?? undefined, text: body });
+      }
+    }
+    if (cues.length > 0) {
+      return cues.sort((a, b) => a.timeSec - b.timeSec);
+    }
+  }
+
+  // LRC format: [mm:ss.xx]lyric or [hh:mm:ss.xx]lyric
+  const lrcTagRe = /\[(\d{1,3}:\d{2}(?::\d{2})?(?:[.:]\d{1,3})?)\]/g;
   for (const rawLine of lines) {
     const tags: number[] = [];
     let m: RegExpExecArray | null;

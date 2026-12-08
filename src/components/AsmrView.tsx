@@ -17,6 +17,7 @@ import {
   Headphones,
   Loader2,
   Mic,
+  Minus,
   MoveVertical,
   Pause,
   Pencil,
@@ -32,6 +33,7 @@ import {
   Subtitles,
   Tag,
   Trash2,
+  Type,
   Upload,
   Users,
   X,
@@ -44,11 +46,19 @@ import type {
   PureAsmrStatus,
 } from '../types';
 import {
+  ASMR_SUBTITLE_FONT_PRESETS,
+  ASMR_SUBTITLE_PREFS_EVENT,
+  DEFAULT_ASMR_SUBTITLE_PREFS,
+  clampAsmrSubtitleFontSize,
   formatBytes,
   formatDurationSec,
   getTrackExtension,
+  loadAsmrSubtitlePrefs,
   loadAsmrSubtitleText,
   registerRuntimeTrackBlobUrl,
+  resolveAsmrSubtitleFontFamily,
+  saveAsmrSubtitlePrefs,
+  type AsmrSubtitlePrefs,
 } from '../utils/asmr';
 import {
   cacheRemoteCoverLocally,
@@ -785,6 +795,23 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
 
   const [subPreview, setSubPreview] = useState<{ title: string; text: string } | null>(null);
   const [subPreviewLoading, setSubPreviewLoading] = useState(false);
+  const [subtitlePrefs, setSubtitlePrefs] = useState<AsmrSubtitlePrefs>(() => loadAsmrSubtitlePrefs());
+  const [showSubPreviewStyle, setShowSubPreviewStyle] = useState(false);
+
+  useEffect(() => {
+    const handlePrefsEvent = (e: Event) => {
+      const detail = (e as CustomEvent<AsmrSubtitlePrefs>).detail;
+      if (detail) setSubtitlePrefs(detail);
+      else setSubtitlePrefs(loadAsmrSubtitlePrefs());
+    };
+    const handleStorage = () => setSubtitlePrefs(loadAsmrSubtitlePrefs());
+    window.addEventListener(ASMR_SUBTITLE_PREFS_EVENT, handlePrefsEvent);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener(ASMR_SUBTITLE_PREFS_EVENT, handlePrefsEvent);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, []);
 
   // Edit & Delete modals
   const [editingItem, setEditingItem] = useState<PureAsmrItem | null>(null);
@@ -3332,20 +3359,138 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
           onClick={() => setSubPreview(null)}
         >
           <div
-            className="bg-white border border-zinc-200 rounded-2xl w-full max-w-2xl max-h-[80vh] shadow-2xl flex flex-col overflow-hidden"
+            className="bg-white border border-zinc-200 rounded-2xl w-full max-w-2xl max-h-[82vh] shadow-2xl flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-4 py-3 border-b border-zinc-200 flex items-center justify-between text-xs font-semibold text-zinc-900">
+            <div className="px-4 py-3 border-b border-zinc-200 flex items-center justify-between gap-2 text-xs font-semibold text-zinc-900">
               <span className="truncate">{subPreview.title}</span>
-              <button
-                type="button"
-                onClick={() => setSubPreview(null)}
-                className="p-1 text-zinc-400 hover:text-zinc-800"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0 font-normal">
+                <button
+                  type="button"
+                  onClick={() => setShowSubPreviewStyle((v) => !v)}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] border transition-colors ${
+                    showSubPreviewStyle
+                      ? 'bg-zinc-900 border-zinc-900 text-white'
+                      : 'bg-white border-zinc-200 text-zinc-700 hover:bg-zinc-50'
+                  }`}
+                >
+                  <Type className="w-3 h-3" />
+                  <span>字体 · {subtitlePrefs.fontSize}px</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSubPreview(null)}
+                  className="p-1 text-zinc-400 hover:text-zinc-800"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
-            <pre className="p-4 text-xs text-zinc-700 leading-relaxed whitespace-pre-wrap overflow-y-auto flex-1 font-sans">
+
+            {showSubPreviewStyle && (
+              <div className="px-4 py-2.5 bg-zinc-50 border-b border-zinc-200 space-y-2 text-[11px]">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-zinc-500 font-medium">字体：</span>
+                  {ASMR_SUBTITLE_FONT_PRESETS.map((preset) => (
+                    <button
+                      key={preset.key}
+                      type="button"
+                      onClick={() =>
+                        setSubtitlePrefs(saveAsmrSubtitlePrefs({ ...subtitlePrefs, fontKey: preset.key }))
+                      }
+                      className={`px-2 py-0.5 rounded-md border transition-colors ${
+                        subtitlePrefs.fontKey === preset.key
+                          ? 'bg-violet-600 border-violet-600 text-white font-medium'
+                          : 'bg-white border-zinc-200 text-zinc-700 hover:border-zinc-300'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                  {subtitlePrefs.fontKey === 'custom' && (
+                    <input
+                      type="text"
+                      value={subtitlePrefs.customFont}
+                      onChange={(e) =>
+                        setSubtitlePrefs(
+                          saveAsmrSubtitlePrefs({ ...subtitlePrefs, customFont: e.target.value })
+                        )
+                      }
+                      placeholder="输入系统字体名，如 霞鹜文楷, Yu Mincho"
+                      className="flex-1 min-w-[160px] px-2 py-0.5 rounded-md border border-zinc-300 bg-white text-zinc-800 focus:outline-none focus:border-violet-500"
+                    />
+                  )}
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-zinc-500 font-medium">字号：</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSubtitlePrefs(
+                        saveAsmrSubtitlePrefs({
+                          ...subtitlePrefs,
+                          fontSize: clampAsmrSubtitleFontSize(subtitlePrefs.fontSize - 1),
+                        })
+                      )
+                    }
+                    className="p-1 rounded border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100"
+                  >
+                    <Minus className="w-3 h-3" />
+                  </button>
+                  <input
+                    type="range"
+                    min={12}
+                    max={32}
+                    step={1}
+                    value={subtitlePrefs.fontSize}
+                    onChange={(e) =>
+                      setSubtitlePrefs(
+                        saveAsmrSubtitlePrefs({
+                          ...subtitlePrefs,
+                          fontSize: clampAsmrSubtitleFontSize(Number(e.target.value)),
+                        })
+                      )
+                    }
+                    className="w-28 accent-violet-600 cursor-pointer h-1"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSubtitlePrefs(
+                        saveAsmrSubtitlePrefs({
+                          ...subtitlePrefs,
+                          fontSize: clampAsmrSubtitleFontSize(subtitlePrefs.fontSize + 1),
+                        })
+                      )
+                    }
+                    className="p-1 rounded border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100"
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                  <span className="font-mono-num font-semibold text-zinc-800">
+                    {subtitlePrefs.fontSize}px
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSubtitlePrefs(saveAsmrSubtitlePrefs({ ...DEFAULT_ASMR_SUBTITLE_PREFS }))
+                    }
+                    className="ml-auto inline-flex items-center gap-1 px-2 py-0.5 rounded border border-zinc-200 bg-white text-zinc-600 hover:text-zinc-900"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>重置</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <pre
+              className="p-4 text-zinc-700 leading-relaxed whitespace-pre-wrap overflow-y-auto flex-1"
+              style={{
+                fontFamily: resolveAsmrSubtitleFontFamily(subtitlePrefs),
+                fontSize: `${subtitlePrefs.fontSize}px`,
+              }}
+            >
               {subPreview.text}
             </pre>
           </div>
