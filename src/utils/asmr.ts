@@ -16,14 +16,18 @@ export type AsmrSubtitleFontKey =
   | 'mono'
   | 'custom';
 
+export type AsmrSubtitleDisplayMode = 'single' | 'full' | 'both';
+
 export interface AsmrSubtitlePrefs {
   fontKey: AsmrSubtitleFontKey;
   customFont: string;
   fontSize: number;
+  displayMode: AsmrSubtitleDisplayMode;
 }
 
 export const ASMR_SUBTITLE_PREFS_STORAGE_KEY = 'anime_tracker_asmr_subtitle_prefs_v1';
 export const ASMR_SUBTITLE_PREFS_EVENT = 'asmr-subtitle-prefs-changed';
+export const ASMR_SUBTITLE_MAX_FONT_SIZE = 64;
 
 export const ASMR_SUBTITLE_FONT_PRESETS: Array<{
   key: AsmrSubtitleFontKey;
@@ -70,12 +74,18 @@ export const ASMR_SUBTITLE_FONT_PRESETS: Array<{
 export const DEFAULT_ASMR_SUBTITLE_PREFS: AsmrSubtitlePrefs = {
   fontKey: 'sans',
   customFont: '',
-  fontSize: 14,
+  fontSize: 15,
+  displayMode: 'single',
 };
 
 export function clampAsmrSubtitleFontSize(raw: number): number {
   if (!Number.isFinite(raw)) return DEFAULT_ASMR_SUBTITLE_PREFS.fontSize;
-  return Math.min(32, Math.max(12, Math.round(raw)));
+  return Math.min(ASMR_SUBTITLE_MAX_FONT_SIZE, Math.max(12, Math.round(raw)));
+}
+
+function normalizeDisplayMode(raw: unknown): AsmrSubtitleDisplayMode {
+  if (raw === 'single' || raw === 'full' || raw === 'both') return raw;
+  return DEFAULT_ASMR_SUBTITLE_PREFS.displayMode;
 }
 
 export function loadAsmrSubtitlePrefs(): AsmrSubtitlePrefs {
@@ -90,6 +100,7 @@ export function loadAsmrSubtitlePrefs(): AsmrSubtitlePrefs {
       fontKey: validKey,
       customFont: typeof parsed.customFont === 'string' ? parsed.customFont.slice(0, 120) : '',
       fontSize: clampAsmrSubtitleFontSize(Number(parsed.fontSize)),
+      displayMode: normalizeDisplayMode(parsed.displayMode),
     };
   } catch {
     return { ...DEFAULT_ASMR_SUBTITLE_PREFS };
@@ -101,6 +112,7 @@ export function saveAsmrSubtitlePrefs(next: AsmrSubtitlePrefs): AsmrSubtitlePref
     fontKey: ASMR_SUBTITLE_FONT_PRESETS.some((p) => p.key === next.fontKey) ? next.fontKey : 'sans',
     customFont: String(next.customFont || '').slice(0, 120),
     fontSize: clampAsmrSubtitleFontSize(next.fontSize),
+    displayMode: normalizeDisplayMode(next.displayMode),
   };
   try {
     localStorage.setItem(ASMR_SUBTITLE_PREFS_STORAGE_KEY, JSON.stringify(sanitized));

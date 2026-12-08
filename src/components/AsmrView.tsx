@@ -47,6 +47,7 @@ import type {
 } from '../types';
 import {
   ASMR_SUBTITLE_FONT_PRESETS,
+  ASMR_SUBTITLE_MAX_FONT_SIZE,
   ASMR_SUBTITLE_PREFS_EVENT,
   DEFAULT_ASMR_SUBTITLE_PREFS,
   clampAsmrSubtitleFontSize,
@@ -3440,7 +3441,7 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                   <input
                     type="range"
                     min={12}
-                    max={32}
+                    max={ASMR_SUBTITLE_MAX_FONT_SIZE}
                     step={1}
                     value={subtitlePrefs.fontSize}
                     onChange={(e) =>
