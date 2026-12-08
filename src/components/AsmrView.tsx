@@ -29,6 +29,7 @@ import {
   Tag,
   Trash2,
   Upload,
+  Users,
   X,
 } from 'lucide-react';
 import type {
@@ -208,6 +209,7 @@ interface AsmrWorkCardProps {
   isBatchingThis: boolean;
   vaFilters: string[];
   tagFilters: string[];
+  circleFilters: string[];
   localOpenMode: string;
   openerCfg: OpenerConfig;
   onAspectRatio: (id: string, ratio: number) => void;
@@ -216,6 +218,7 @@ interface AsmrWorkCardProps {
   onPlayOrToggle: (item: PureAsmrItem, firstAudioTrack?: AsmrTrackItem) => void;
   onToggleVaFilter: (va: string) => void;
   onToggleTagFilter: (tg: string) => void;
+  onToggleCircleFilter: (circle: string) => void;
   onEdit: (item: PureAsmrItem) => void;
   onRequestDelete: (item: PureAsmrItem) => void;
   onToast: (msg: string) => void;
@@ -233,6 +236,7 @@ const AsmrWorkCard: React.FC<AsmrWorkCardProps> = ({
   isBatchingThis,
   vaFilters,
   tagFilters,
+  circleFilters,
   localOpenMode,
   openerCfg,
   onAspectRatio,
@@ -241,6 +245,7 @@ const AsmrWorkCard: React.FC<AsmrWorkCardProps> = ({
   onPlayOrToggle,
   onToggleVaFilter,
   onToggleTagFilter,
+  onToggleCircleFilter,
   onEdit,
   onRequestDelete,
   onToast,
@@ -411,12 +416,31 @@ const AsmrWorkCard: React.FC<AsmrWorkCardProps> = ({
             {item.title}
           </h3>
 
-          {/* Circle & Clickable CV Multi-Filter Pills */}
+          {/* Clickable Circle & CV Multi-Filter Pills */}
           {(item.circle || hasCvs) && (
             <div className="flex items-center gap-1 flex-wrap max-h-[22px] overflow-hidden text-[11px] text-zinc-500">
-              {item.circle && (
-                <span className="font-medium text-zinc-700 truncate max-w-[120px]">{item.circle}</span>
-              )}
+              {item.circle && (() => {
+                const cleanCircle = item.circle.trim();
+                const selectedCircle = circleFilters.includes(cleanCircle);
+                return (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleCircleFilter(cleanCircle);
+                    }}
+                    className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] transition-colors truncate max-w-[120px] ${
+                      selectedCircle
+                        ? 'bg-emerald-600 text-white font-medium'
+                        : 'bg-zinc-100 hover:bg-emerald-50 text-zinc-700 hover:text-emerald-700 font-medium'
+                    }`}
+                    title={selectedCircle ? `取消筛选社团：${cleanCircle}` : `按社团筛选：${cleanCircle}`}
+                  >
+                    <Users className={`w-2.5 h-2.5 shrink-0 ${selectedCircle ? 'opacity-90' : 'opacity-60'}`} />
+                    <span className="truncate">{cleanCircle}</span>
+                  </button>
+                );
+              })()}
               {item.circle && hasCvs && <span className="text-zinc-300">·</span>}
               {hasCvs &&
                 item.voiceActors!.slice(0, 3).map((va) => {
@@ -615,6 +639,10 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
 
   // Filters, sorting & card height
   const [statusFilter, setStatusFilter] = useState<'all' | 'localOnly' | PureAsmrStatus>('all');
+  const [circleFilters, setCircleFilters] = useState<string[]>([]);
+  const [circleSearchQuery, setCircleSearchQuery] = useState('');
+  const [circleMenuOpen, setCircleMenuOpen] = useState(false);
+  const circleMenuRef = useRef<HTMLDivElement | null>(null);
   const [vaFilters, setVaFilters] = useState<string[]>([]);
   const [vaMatchMode, setVaMatchMode] = useState<'or' | 'and'>('or');
   const [vaSearchQuery, setVaSearchQuery] = useState('');
@@ -701,8 +729,11 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
   }, [cardHeight]);
 
   useEffect(() => {
-    if (!vaMenuOpen && !tagMenuOpen && !heightMenuOpen) return;
+    if (!circleMenuOpen && !vaMenuOpen && !tagMenuOpen && !heightMenuOpen) return;
     const onOutside = (e: MouseEvent) => {
+      if (circleMenuOpen && circleMenuRef.current && !circleMenuRef.current.contains(e.target as Node)) {
+        setCircleMenuOpen(false);
+      }
       if (vaMenuOpen && vaMenuRef.current && !vaMenuRef.current.contains(e.target as Node)) {
         setVaMenuOpen(false);
       }
@@ -715,7 +746,7 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
     };
     window.addEventListener('mousedown', onOutside);
     return () => window.removeEventListener('mousedown', onOutside);
-  }, [vaMenuOpen, tagMenuOpen, heightMenuOpen]);
+  }, [circleMenuOpen, vaMenuOpen, tagMenuOpen, heightMenuOpen]);
 
   const loadAsmrDownloadDir = async () => {
     if (!invoke) return;
@@ -741,7 +772,18 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
     [detailWorkId, items]
   );
 
-  // Voice actors & tags aggregation
+  // Circles, voice actors & tags aggregation
+  const circleStats = useMemo(() => {
+    const m = new Map<string, number>();
+    items.forEach((it) => {
+      const clean = (it.circle || '').trim();
+      if (clean) m.set(clean, (m.get(clean) || 0) + 1);
+    });
+    return Array.from(m.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'));
+  }, [items]);
+
   const vaStats = useMemo(() => {
     const m = new Map<string, number>();
     items.forEach((it) => {
@@ -768,6 +810,12 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
       .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'));
   }, [items]);
 
+  const toggleCircleFilter = (circle: string) => {
+    const clean = circle.trim();
+    if (!clean) return;
+    setCircleFilters((prev) => (prev.includes(clean) ? prev.filter((x) => x !== clean) : [...prev, clean]));
+  };
+
   const toggleVaFilter = (va: string) => {
     const clean = va.trim();
     if (!clean) return;
@@ -782,6 +830,7 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
 
   const resetAllFilters = () => {
     setStatusFilter('all');
+    setCircleFilters([]);
     setVaFilters([]);
     setTagFilters([]);
     setLocalSearch('');
@@ -791,7 +840,17 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
   const isCompactCard = safeCardHeight <= 290;
   const isVeryCompactCard = safeCardHeight <= 265;
   const hasActiveFilters =
-    statusFilter !== 'all' || vaFilters.length > 0 || tagFilters.length > 0 || Boolean(localSearch.trim());
+    statusFilter !== 'all' ||
+    circleFilters.length > 0 ||
+    vaFilters.length > 0 ||
+    tagFilters.length > 0 ||
+    Boolean(localSearch.trim());
+
+  const filteredCircleOptions = useMemo(() => {
+    const q = circleSearchQuery.trim().toLowerCase();
+    if (!q) return circleStats;
+    return circleStats.filter((c) => c.name.toLowerCase().includes(q));
+  }, [circleStats, circleSearchQuery]);
 
   const filteredVaOptions = useMemo(() => {
     const q = vaSearchQuery.trim().toLowerCase();
@@ -815,6 +874,11 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
         if (!isAsmrFavorited(it)) return false;
       } else if (statusFilter !== 'all' && it.status !== statusFilter) {
         return false;
+      }
+
+      if (circleFilters.length > 0) {
+        const circleName = (it.circle || '').trim();
+        if (!circleName || !circleFilters.includes(circleName)) return false;
       }
 
       if (vaFilters.length > 0) {
@@ -860,6 +924,7 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
   }, [
     items,
     statusFilter,
+    circleFilters,
     vaFilters,
     vaMatchMode,
     tagFilters,
@@ -1776,6 +1841,93 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
               ))}
             </div>
 
+            {/* Circle Multi-select Popover */}
+            <div className="relative" ref={circleMenuRef}>
+              <button
+                type="button"
+                onClick={() => setCircleMenuOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border transition-colors whitespace-nowrap ${
+                  circleFilters.length > 0 || circleMenuOpen
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-medium'
+                    : 'bg-white border-zinc-200 text-zinc-700 hover:border-zinc-300'
+                }`}
+                title="支持多选社团筛选作品"
+              >
+                <Users className={`w-3.5 h-3.5 ${circleFilters.length > 0 ? 'text-emerald-600' : 'text-zinc-400'}`} />
+                <span>
+                  {circleFilters.length === 0
+                    ? `全部社团 (${circleStats.length})`
+                    : circleFilters.length === 1
+                    ? `社团: ${circleFilters[0]}`
+                    : `社团: 已选 ${circleFilters.length} 个`}
+                </span>
+                <ChevronDown className="w-3 h-3 opacity-60" />
+              </button>
+
+              {circleMenuOpen && (
+                <div className="absolute left-0 top-full mt-1.5 z-40 w-[280px] bg-white border border-zinc-200 rounded-xl shadow-lg p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 border-b border-zinc-100 pb-2">
+                    <span className="font-semibold text-zinc-900">
+                      社团多选筛选 {circleFilters.length > 0 && `(${circleFilters.length})`}
+                    </span>
+                    {circleFilters.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setCircleFilters([])}
+                        className="text-[11px] text-rose-600 hover:text-rose-800"
+                      >
+                        清空 ({circleFilters.length})
+                      </button>
+                    )}
+                  </div>
+
+                  {circleStats.length > 5 && (
+                    <input
+                      type="text"
+                      value={circleSearchQuery}
+                      onChange={(e) => setCircleSearchQuery(e.target.value)}
+                      placeholder="搜索社团名称…"
+                      className="w-full px-2.5 py-1.5 bg-zinc-50 border border-zinc-200 rounded-lg text-xs focus:outline-none focus:border-emerald-400"
+                    />
+                  )}
+
+                  {circleStats.length === 0 ? (
+                    <p className="text-[11px] text-zinc-400 py-3 text-center">暂无社团数据（可在编辑作品中补充）</p>
+                  ) : filteredCircleOptions.length === 0 ? (
+                    <p className="text-[11px] text-zinc-400 py-3 text-center">未找到匹配的社团</p>
+                  ) : (
+                    <div className="max-h-56 overflow-y-auto space-y-1 pr-0.5">
+                      {filteredCircleOptions.map((c) => {
+                        const checked = circleFilters.includes(c.name);
+                        return (
+                          <button
+                            key={c.name}
+                            type="button"
+                            onClick={() => toggleCircleFilter(c.name)}
+                            className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-left transition-colors ${
+                              checked ? 'bg-emerald-50 text-emerald-900 font-medium' : 'text-zinc-700 hover:bg-zinc-50'
+                            }`}
+                          >
+                            <span className="inline-flex items-center gap-2 min-w-0">
+                              <span
+                                className={`w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 transition-colors ${
+                                  checked ? 'bg-emerald-600 border-emerald-600 text-white' : 'border-zinc-300 bg-white'
+                                }`}
+                              >
+                                {checked && <Check className="w-2.5 h-2.5" />}
+                              </span>
+                              <span className="truncate">{c.name}</span>
+                            </span>
+                            <span className="font-mono-num text-[11px] text-zinc-400 shrink-0">{c.count} 部</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
             {/* CV Multi-select Popover */}
             <div className="relative" ref={vaMenuRef}>
               <button
@@ -2017,7 +2169,7 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                 type="text"
                 value={localSearch}
                 onChange={(e) => setLocalSearch(e.target.value)}
-                placeholder="筛选作品、RJ号、CV…"
+                placeholder="筛选作品、RJ号、社团、CV…"
                 className="pl-7 pr-6 py-1.5 bg-white border border-zinc-200 rounded-lg text-xs focus:outline-none focus:border-violet-400 w-44"
               />
               {localSearch && (
@@ -2163,8 +2315,22 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
         </div>
 
         {/* Active Multi-Select Filter Chips */}
-        {(vaFilters.length > 0 || tagFilters.length > 0) && (
+        {(circleFilters.length > 0 || vaFilters.length > 0 || tagFilters.length > 0) && (
           <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+            {circleFilters.map((c) => (
+              <button
+                key={`chip-circle-${c}`}
+                type="button"
+                onClick={() => toggleCircleFilter(c)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[11px] font-medium hover:bg-emerald-700 transition-colors"
+                title={`点击移除社团筛选：${c}`}
+              >
+                <Users className="w-2.5 h-2.5" />
+                <span>{c}</span>
+                <X className="w-3 h-3 opacity-80" />
+              </button>
+            ))}
+
             {vaFilters.length > 1 && (
               <button
                 type="button"
@@ -2229,7 +2395,7 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
             <p className="text-xs text-zinc-500 max-w-md mx-auto leading-relaxed">
               {items.length === 0
                 ? '上方可粘贴 ASMR 作品网址（如 asmr.one 链接）或输入 RJ 号自动读取封面、声优、音轨与字幕，也可直接导入电脑里已有的本地音频文件夹。'
-                : '可尝试切换状态、声优、标签或清空搜索关键词。'}
+                : '可尝试切换状态、社团、声优、标签或清空搜索关键词。'}
             </p>
           </div>
           {items.length > 0 && hasActiveFilters && (
@@ -2259,6 +2425,7 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
               isBatchingThis={batchProgress?.workId === item.id}
               vaFilters={vaFilters}
               tagFilters={tagFilters}
+              circleFilters={circleFilters}
               localOpenMode={localOpenMode}
               openerCfg={openerCfg}
               onAspectRatio={recordCoverRatio}
@@ -2282,6 +2449,7 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
               }}
               onToggleVaFilter={toggleVaFilter}
               onToggleTagFilter={toggleTagFilter}
+              onToggleCircleFilter={toggleCircleFilter}
               onEdit={(it) => setEditingItem({ ...it })}
               onRequestDelete={(it) => {
                 setPendingDelete(it);
