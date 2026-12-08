@@ -18,16 +18,22 @@ export type AsmrSubtitleFontKey =
 
 export type AsmrSubtitleDisplayMode = 'single' | 'full' | 'both';
 
+export const ASMR_SUBTITLE_PREFS_STORAGE_KEY = 'anime_tracker_asmr_subtitle_prefs_v1';
+export const ASMR_SUBTITLE_PREFS_EVENT = 'asmr-subtitle-prefs-changed';
+export const ASMR_SUBTITLE_MAX_FONT_SIZE = 64;
+export const ASMR_SUBTITLE_MIN_LINE_HEIGHT = 1.0;
+export const ASMR_SUBTITLE_MAX_LINE_HEIGHT = 3.0;
+export const ASMR_SUBTITLE_MIN_DRAWER_HEIGHT = 180;
+export const ASMR_SUBTITLE_MAX_DRAWER_HEIGHT = 760;
+
 export interface AsmrSubtitlePrefs {
   fontKey: AsmrSubtitleFontKey;
   customFont: string;
   fontSize: number;
+  lineHeight: number;
+  drawerHeightPx: number;
   displayMode: AsmrSubtitleDisplayMode;
 }
-
-export const ASMR_SUBTITLE_PREFS_STORAGE_KEY = 'anime_tracker_asmr_subtitle_prefs_v1';
-export const ASMR_SUBTITLE_PREFS_EVENT = 'asmr-subtitle-prefs-changed';
-export const ASMR_SUBTITLE_MAX_FONT_SIZE = 64;
 
 export const ASMR_SUBTITLE_FONT_PRESETS: Array<{
   key: AsmrSubtitleFontKey;
@@ -75,12 +81,25 @@ export const DEFAULT_ASMR_SUBTITLE_PREFS: AsmrSubtitlePrefs = {
   fontKey: 'sans',
   customFont: '',
   fontSize: 15,
+  lineHeight: 1.6,
+  drawerHeightPx: 340,
   displayMode: 'single',
 };
 
 export function clampAsmrSubtitleFontSize(raw: number): number {
   if (!Number.isFinite(raw)) return DEFAULT_ASMR_SUBTITLE_PREFS.fontSize;
   return Math.min(ASMR_SUBTITLE_MAX_FONT_SIZE, Math.max(12, Math.round(raw)));
+}
+
+export function clampAsmrSubtitleLineHeight(raw: number): number {
+  if (!Number.isFinite(raw)) return DEFAULT_ASMR_SUBTITLE_PREFS.lineHeight;
+  const rounded = Math.round(raw * 10) / 10;
+  return Math.min(ASMR_SUBTITLE_MAX_LINE_HEIGHT, Math.max(ASMR_SUBTITLE_MIN_LINE_HEIGHT, rounded));
+}
+
+export function clampAsmrSubtitleDrawerHeight(raw: number): number {
+  if (!Number.isFinite(raw)) return DEFAULT_ASMR_SUBTITLE_PREFS.drawerHeightPx;
+  return Math.min(ASMR_SUBTITLE_MAX_DRAWER_HEIGHT, Math.max(ASMR_SUBTITLE_MIN_DRAWER_HEIGHT, Math.round(raw)));
 }
 
 function normalizeDisplayMode(raw: unknown): AsmrSubtitleDisplayMode {
@@ -100,6 +119,8 @@ export function loadAsmrSubtitlePrefs(): AsmrSubtitlePrefs {
       fontKey: validKey,
       customFont: typeof parsed.customFont === 'string' ? parsed.customFont.slice(0, 120) : '',
       fontSize: clampAsmrSubtitleFontSize(Number(parsed.fontSize)),
+      lineHeight: clampAsmrSubtitleLineHeight(Number(parsed.lineHeight)),
+      drawerHeightPx: clampAsmrSubtitleDrawerHeight(Number(parsed.drawerHeightPx)),
       displayMode: normalizeDisplayMode(parsed.displayMode),
     };
   } catch {
@@ -112,6 +133,8 @@ export function saveAsmrSubtitlePrefs(next: AsmrSubtitlePrefs): AsmrSubtitlePref
     fontKey: ASMR_SUBTITLE_FONT_PRESETS.some((p) => p.key === next.fontKey) ? next.fontKey : 'sans',
     customFont: String(next.customFont || '').slice(0, 120),
     fontSize: clampAsmrSubtitleFontSize(next.fontSize),
+    lineHeight: clampAsmrSubtitleLineHeight(next.lineHeight),
+    drawerHeightPx: clampAsmrSubtitleDrawerHeight(next.drawerHeightPx),
     displayMode: normalizeDisplayMode(next.displayMode),
   };
   try {

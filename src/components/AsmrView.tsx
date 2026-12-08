@@ -3486,10 +3486,11 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
             )}
 
             <pre
-              className="p-4 text-zinc-700 leading-relaxed whitespace-pre-wrap overflow-y-auto flex-1"
+              className="p-4 text-zinc-700 whitespace-pre-wrap overflow-y-auto flex-1"
               style={{
                 fontFamily: resolveAsmrSubtitleFontFamily(subtitlePrefs),
                 fontSize: `${subtitlePrefs.fontSize}px`,
+                lineHeight: subtitlePrefs.lineHeight,
               }}
             >
               {subPreview.text}

@@ -25,10 +25,16 @@ import {
 import type { AsmrTrackItem, PureAsmrItem } from '../types';
 import {
   ASMR_SUBTITLE_FONT_PRESETS,
+  ASMR_SUBTITLE_MAX_DRAWER_HEIGHT,
   ASMR_SUBTITLE_MAX_FONT_SIZE,
+  ASMR_SUBTITLE_MAX_LINE_HEIGHT,
+  ASMR_SUBTITLE_MIN_DRAWER_HEIGHT,
+  ASMR_SUBTITLE_MIN_LINE_HEIGHT,
   ASMR_SUBTITLE_PREFS_EVENT,
   DEFAULT_ASMR_SUBTITLE_PREFS,
+  clampAsmrSubtitleDrawerHeight,
   clampAsmrSubtitleFontSize,
+  clampAsmrSubtitleLineHeight,
   formatDurationSec,
   loadAsmrSubtitlePrefs,
   resolveAsmrSubtitleFontFamily,
@@ -74,6 +80,8 @@ interface AsmrMiniPlayerProps {
 
 const SPEED_OPTIONS = [0.8, 1.0, 1.15, 1.25, 1.5];
 const QUICK_FONT_SIZES = [14, 18, 24, 32, 48, 64];
+const QUICK_LINE_HEIGHTS = [1.2, 1.5, 1.8, 2.2, 2.6];
+const QUICK_DRAWER_HEIGHTS = [260, 360, 480, 620];
 const DISPLAY_MODE_OPTIONS: Array<{ key: AsmrSubtitleDisplayMode; label: string; title: string }> = [
   { key: 'single', label: '仅单行', title: '仅显示下方单行同步字幕' },
   { key: 'full', label: '仅完整', title: '仅显示完整多行同步台本（隐藏下方单行）' },
@@ -114,6 +122,7 @@ export const AsmrMiniPlayer: React.FC<AsmrMiniPlayerProps> = ({
   const [showSubtitleDrawer, setShowSubtitleDrawer] = useState(
     () => loadAsmrSubtitlePrefs().displayMode !== 'single'
   );
+  const [showSubtitleHeaderBar, setShowSubtitleHeaderBar] = useState(false);
   const [showSubtitleStylePanel, setShowSubtitleStylePanel] = useState(false);
   const [autoFollowSubtitle, setAutoFollowSubtitle] = useState(true);
   const [manualScrollPaused, setManualScrollPaused] = useState(false);
@@ -127,6 +136,9 @@ export const AsmrMiniPlayer: React.FC<AsmrMiniPlayerProps> = ({
   const hideFontPanelTimerRef = useRef<number | null>(null);
   const isPointerInsideFontPanelRef = useRef(false);
   const isFontInputFocusedRef = useRef(false);
+  const hideHeaderTimerRef = useRef<number | null>(null);
+  const isPointerInsideHeaderRef = useRef(false);
+  const isResizingDrawerRef = useRef(false);
 
   const safeDuration = Number.isFinite(duration) && duration > 0 ? duration : 0;
   const clampedTime = Math.min(safeDuration || Number.MAX_SAFE_INTEGER, Math.max(0, currentTime));
@@ -154,6 +166,9 @@ export const AsmrMiniPlayer: React.FC<AsmrMiniPlayerProps> = ({
       }
       if (hideFontPanelTimerRef.current !== null) {
         window.clearTimeout(hideFontPanelTimerRef.current);
+      }
+      if (hideHeaderTimerRef.current !== null) {
+        window.clearTimeout(hideHeaderTimerRef.current);
       }
     };
   }, []);
@@ -189,6 +204,63 @@ export const AsmrMiniPlayer: React.FC<AsmrMiniPlayerProps> = ({
       }
     }, 320);
   }, []);
+
+  const openHeaderBar = useCallback(() => {
+    if (hideHeaderTimerRef.current !== null) {
+      window.clearTimeout(hideHeaderTimerRef.current);
+      hideHeaderTimerRef.current = null;
+    }
+    setShowSubtitleHeaderBar(true);
+  }, []);
+
+  const scheduleHideHeaderBar = useCallback((delayMs = 360) => {
+    if (hideHeaderTimerRef.current !== null) {
+      window.clearTimeout(hideHeaderTimerRef.current);
+    }
+    hideHeaderTimerRef.current = window.setTimeout(() => {
+      hideHeaderTimerRef.current = null;
+      if (!isPointerInsideHeaderRef.current && !isResizingDrawerRef.current) {
+        setShowSubtitleHeaderBar(false);
+      }
+    }, delayMs);
+  }, []);
+
+  const handleStartDrawerResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      isResizingDrawerRef.current = true;
+      const startY = e.clientY;
+      const startHeight = subtitlePrefs.drawerHeightPx;
+      let latestHeight = startHeight;
+
+      const onMove = (ev: PointerEvent) => {
+        const delta = startY - ev.clientY;
+        const maxAvail = Math.max(
+          ASMR_SUBTITLE_MIN_DRAWER_HEIGHT,
+          Math.min(ASMR_SUBTITLE_MAX_DRAWER_HEIGHT, window.innerHeight - 135)
+        );
+        latestHeight = Math.min(maxAvail, clampAsmrSubtitleDrawerHeight(startHeight + delta));
+        setSubtitlePrefs((prev) => ({ ...prev, drawerHeightPx: latestHeight }));
+      };
+
+      const onUp = () => {
+        isResizingDrawerRef.current = false;
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        setSubtitlePrefs((prev) => saveAsmrSubtitlePrefs({ ...prev, drawerHeightPx: latestHeight }));
+        if (!isPointerInsideHeaderRef.current) {
+          scheduleHideHeaderBar(400);
+        }
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    },
+    [subtitlePrefs.drawerHeightPx, scheduleHideHeaderBar]
+  );
 
   const resolvedFontFamily = useMemo(
     () => resolveAsmrSubtitleFontFamily(subtitlePrefs),
@@ -276,6 +348,8 @@ export const AsmrMiniPlayer: React.FC<AsmrMiniPlayerProps> = ({
         window.clearTimeout(manualPauseTimerRef.current);
         manualPauseTimerRef.current = null;
       }
+      openHeaderBar();
+      scheduleHideHeaderBar(1800);
       const raf = requestAnimationFrame(() => {
         scrollToCueIndex(targetIdx, 'auto');
       });
@@ -295,6 +369,10 @@ export const AsmrMiniPlayer: React.FC<AsmrMiniPlayerProps> = ({
     subtitlePrefs.fontSize,
     subtitlePrefs.fontKey,
     subtitlePrefs.customFont,
+    subtitlePrefs.lineHeight,
+    subtitlePrefs.drawerHeightPx,
+    openHeaderBar,
+    scheduleHideHeaderBar,
     scrollToCueIndex,
   ]);
 
@@ -310,13 +388,73 @@ export const AsmrMiniPlayer: React.FC<AsmrMiniPlayerProps> = ({
     (activeCue || cues.length > 0) &&
     (subtitlePrefs.displayMode === 'single' || subtitlePrefs.displayMode === 'both');
 
+  const cueRowGapPx = Math.max(1, Math.round((subtitlePrefs.lineHeight - 1.0) * 10));
+  const cueRowPadY = Math.max(2, Math.round((subtitlePrefs.lineHeight - 0.85) * 6));
+
   return (
     <div className="shrink-0 bg-white/95 backdrop-blur-md border-t border-zinc-200/90 shadow-[0_-4px_20px_-6px_rgba(0,0,0,0.08)] z-30 relative">
       {/* Expandable Full Subtitle Drawer */}
       {showSubtitleDrawer && cues.length > 0 && (
-        <div className="absolute bottom-full left-0 right-0 bg-white/98 backdrop-blur-md border-t border-zinc-200 shadow-2xl flex flex-col h-[46vh] min-h-[250px] max-h-[460px]">
-          {/* Pinned Drawer Header */}
-          <div className="shrink-0 px-4 sm:px-6 py-2 border-b border-zinc-100 bg-white/95">
+        <div
+          className="absolute bottom-full left-0 right-0 bg-white/98 backdrop-blur-md border-t border-zinc-200 shadow-2xl flex flex-col"
+          style={{
+            height: `${subtitlePrefs.drawerHeightPx}px`,
+            minHeight: `${ASMR_SUBTITLE_MIN_DRAWER_HEIGHT}px`,
+            maxHeight: 'calc(100vh - 135px)',
+          }}
+        >
+          {/* Top-Edge Drag Handle for Height Resize */}
+          <div
+            onPointerDown={handleStartDrawerResize}
+            onMouseEnter={() => {
+              isPointerInsideHeaderRef.current = true;
+              openHeaderBar();
+            }}
+            onMouseLeave={() => {
+              isPointerInsideHeaderRef.current = false;
+              scheduleHideHeaderBar();
+            }}
+            className="absolute -top-1.5 left-0 right-0 h-3 cursor-ns-resize z-40 flex items-center justify-center group"
+            title="上下拖拽调整完整台本区域高度"
+          >
+            <div className="w-12 h-1 rounded-full bg-zinc-300/75 group-hover:bg-violet-400 transition-colors" />
+          </div>
+
+          {/* Top Hover Strip (reveals top header bar on hover when faded out) */}
+          <div
+            onMouseEnter={() => {
+              isPointerInsideHeaderRef.current = true;
+              openHeaderBar();
+            }}
+            onMouseLeave={() => {
+              isPointerInsideHeaderRef.current = false;
+              scheduleHideHeaderBar();
+            }}
+            className={`absolute top-0 left-0 right-0 h-8 z-20 flex items-start justify-center pt-1.5 transition-opacity duration-200 ${
+              showSubtitleHeaderBar ? 'pointer-events-none opacity-0' : 'pointer-events-auto opacity-100'
+            }`}
+          >
+            <span className="px-2.5 py-0.5 rounded-full bg-white/85 border border-zinc-200/80 shadow-2xs text-[10px] text-zinc-400 backdrop-blur-xs">
+              移入顶部显示控制栏 · 拖拽顶边调高度
+            </span>
+          </div>
+
+          {/* Auto-Fading Overlay Top Header Bar */}
+          <div
+            onMouseEnter={() => {
+              isPointerInsideHeaderRef.current = true;
+              openHeaderBar();
+            }}
+            onMouseLeave={() => {
+              isPointerInsideHeaderRef.current = false;
+              scheduleHideHeaderBar();
+            }}
+            className={`absolute top-0 left-0 right-0 z-30 px-4 sm:px-6 py-2 border-b border-zinc-200/80 bg-white/95 backdrop-blur-md shadow-sm transition-all duration-300 ease-out ${
+              showSubtitleHeaderBar
+                ? 'opacity-100 translate-y-0 pointer-events-auto'
+                : 'opacity-0 -translate-y-2 pointer-events-none'
+            }`}
+          >
             <div className="max-w-5xl mx-auto flex items-center justify-between gap-2 flex-wrap">
               <div className="inline-flex items-center gap-2 text-xs font-medium text-zinc-700 min-w-0">
                 <Subtitles className="w-3.5 h-3.5 text-violet-600 shrink-0" />
@@ -395,7 +533,7 @@ export const AsmrMiniPlayer: React.FC<AsmrMiniPlayerProps> = ({
                       ? 'bg-zinc-900 border-zinc-900 text-white'
                       : 'bg-white border-zinc-200 text-zinc-700 hover:bg-zinc-50'
                   }`}
-                  title="移入或点击打开右侧字体设置（鼠标离开自动淡出隐藏）"
+                  title="移入或点击打开右侧排版设置（字体 / 字号 / 行距 / 高度）"
                 >
                   <Type className="w-3 h-3" />
                   <span>字体 · {subtitlePrefs.fontSize}px</span>
@@ -412,7 +550,7 @@ export const AsmrMiniPlayer: React.FC<AsmrMiniPlayerProps> = ({
             </div>
           </div>
 
-          {/* Drawer Body: Scrollable Full Cues + Right-Side Auto-Hiding Font Panel */}
+          {/* Drawer Body: Scrollable Full Cues + Right-Side Auto-Hiding Font/Spacing/Height Panel */}
           <div className="relative flex-1 min-h-0 flex overflow-hidden">
             {/* Scrollable Cue List */}
             <div
@@ -424,9 +562,12 @@ export const AsmrMiniPlayer: React.FC<AsmrMiniPlayerProps> = ({
                   pauseAutoScrollTemporarily();
                 }
               }}
-              className="flex-1 min-w-0 overflow-y-auto px-4 sm:px-6 py-2.5 pr-10"
+              className="flex-1 min-w-0 overflow-y-auto px-4 sm:px-6 pt-5 pb-3 pr-10"
             >
-              <div className="max-w-4xl mx-auto space-y-1">
+              <div
+                className="max-w-4xl mx-auto flex flex-col"
+                style={{ gap: `${cueRowGapPx}px` }}
+              >
                 {cues.map((cue, idx) => {
                   const isCur = idx === activeCueIndex;
                   return (
@@ -445,7 +586,11 @@ export const AsmrMiniPlayer: React.FC<AsmrMiniPlayerProps> = ({
                         setManualScrollPaused(false);
                         onSeek(cue.timeSec);
                       }}
-                      className={`w-full text-left flex items-baseline gap-3 px-3 py-1.5 rounded-lg transition-colors border-l-2 ${
+                      style={{
+                        paddingTop: `${cueRowPadY}px`,
+                        paddingBottom: `${cueRowPadY}px`,
+                      }}
+                      className={`w-full text-left flex items-baseline gap-3 px-3 rounded-lg transition-colors border-l-2 ${
                         isCur
                           ? 'bg-violet-50 border-violet-600 text-violet-950 font-semibold'
                           : 'border-transparent text-zinc-600 hover:bg-zinc-50 hover:text-zinc-900'
@@ -455,10 +600,11 @@ export const AsmrMiniPlayer: React.FC<AsmrMiniPlayerProps> = ({
                         {formatDurationSec(cue.timeSec)}
                       </span>
                       <span
-                        className="leading-relaxed break-words"
+                        className="break-words"
                         style={{
                           fontFamily: resolvedFontFamily,
                           fontSize: `${subtitlePrefs.fontSize}px`,
+                          lineHeight: subtitlePrefs.lineHeight,
                         }}
                       >
                         {cue.text}
@@ -469,7 +615,7 @@ export const AsmrMiniPlayer: React.FC<AsmrMiniPlayerProps> = ({
               </div>
             </div>
 
-            {/* Subtle Right-Edge Hover Handle (reveals right-side font settings on hover) */}
+            {/* Subtle Right-Edge Hover Handle (reveals right-side font/layout settings on hover) */}
             <div
               onMouseEnter={openFontPanel}
               className={`absolute top-1/2 -translate-y-1/2 right-2 z-10 transition-opacity duration-200 ${
@@ -480,14 +626,14 @@ export const AsmrMiniPlayer: React.FC<AsmrMiniPlayerProps> = ({
                 type="button"
                 onClick={openFontPanel}
                 className="flex flex-col items-center gap-1 px-1.5 py-2.5 rounded-lg border border-zinc-200/90 bg-white/90 hover:bg-white shadow-sm text-[10px] text-zinc-500 hover:text-violet-700"
-                title="移入此处调整台本字体与大小"
+                title="移入此处调整台本字体、字号、行距与区域高度"
               >
                 <Type className="w-3.5 h-3.5" />
-                <span className="writing-vertical-rl tracking-wider">字体</span>
+                <span className="writing-vertical-rl tracking-wider">排版</span>
               </button>
             </div>
 
-            {/* Right-Side Font & Size Customization Region (Auto fades out & hides on mouse leave) */}
+            {/* Right-Side Font, Size, Line-Height & Drawer Height Panel (Auto fades out & hides on mouse leave) */}
             <div
               onMouseEnter={() => {
                 isPointerInsideFontPanelRef.current = true;
@@ -506,13 +652,13 @@ export const AsmrMiniPlayer: React.FC<AsmrMiniPlayerProps> = ({
               <div className="flex items-center justify-between pb-1.5 border-b border-zinc-100">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-800">
                   <Type className="w-3.5 h-3.5 text-violet-600" />
-                  <span>字体与字号设置</span>
+                  <span>台本排版与区域设置</span>
                 </span>
                 <button
                   type="button"
                   onClick={() => updateSubtitlePrefs({ ...DEFAULT_ASMR_SUBTITLE_PREFS })}
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-zinc-200 bg-white text-zinc-600 hover:text-zinc-900"
-                  title="恢复默认字体与字号"
+                  title="恢复默认字体、字号、行距与高度"
                 >
                   <RotateCcw className="w-3 h-3" />
                   <span>重置</span>
@@ -564,7 +710,7 @@ export const AsmrMiniPlayer: React.FC<AsmrMiniPlayerProps> = ({
               </div>
 
               {/* Font Size (12px - 64px) */}
-              <div className="space-y-1.5 pt-1 border-t border-zinc-100">
+              <div className="space-y-1.5 pt-1.5 border-t border-zinc-100">
                 <div className="flex items-center justify-between">
                   <span className="text-zinc-500 font-medium">字幕字号 (12–{ASMR_SUBTITLE_MAX_FONT_SIZE}px)</span>
                   <span className="font-mono-num text-zinc-900 font-semibold">
@@ -622,6 +768,138 @@ export const AsmrMiniPlayer: React.FC<AsmrMiniPlayerProps> = ({
                       }`}
                     >
                       {sz}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Line Height / Spacing (1.0 - 3.0) */}
+              <div className="space-y-1.5 pt-1.5 border-t border-zinc-100">
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-500 font-medium">台本行距</span>
+                  <span className="font-mono-num text-zinc-900 font-semibold">
+                    {subtitlePrefs.lineHeight.toFixed(1)}x
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateSubtitlePrefs({
+                        lineHeight: clampAsmrSubtitleLineHeight(subtitlePrefs.lineHeight - 0.1),
+                      })
+                    }
+                    className="p-1 rounded-md border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100 shrink-0"
+                    title="减小行距"
+                  >
+                    <Minus className="w-3 h-3" />
+                  </button>
+                  <input
+                    type="range"
+                    min={ASMR_SUBTITLE_MIN_LINE_HEIGHT}
+                    max={ASMR_SUBTITLE_MAX_LINE_HEIGHT}
+                    step={0.1}
+                    value={subtitlePrefs.lineHeight}
+                    onChange={(e) =>
+                      updateSubtitlePrefs({
+                        lineHeight: clampAsmrSubtitleLineHeight(Number(e.target.value)),
+                      })
+                    }
+                    className="flex-1 accent-violet-600 cursor-pointer h-1.5"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateSubtitlePrefs({
+                        lineHeight: clampAsmrSubtitleLineHeight(subtitlePrefs.lineHeight + 0.1),
+                      })
+                    }
+                    className="p-1 rounded-md border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100 shrink-0"
+                    title="增大行距"
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-5 gap-1">
+                  {QUICK_LINE_HEIGHTS.map((lh) => (
+                    <button
+                      key={lh}
+                      type="button"
+                      onClick={() => updateSubtitlePrefs({ lineHeight: lh })}
+                      className={`py-0.5 rounded border font-mono-num text-center transition-colors ${
+                        Math.abs(subtitlePrefs.lineHeight - lh) < 0.05
+                          ? 'bg-zinc-900 border-zinc-900 text-white'
+                          : 'bg-zinc-50 border-zinc-200 text-zinc-600 hover:bg-white hover:text-zinc-900'
+                      }`}
+                    >
+                      {lh.toFixed(1)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Full Subtitle Drawer Height (180 - 760px) */}
+              <div className="space-y-1.5 pt-1.5 border-t border-zinc-100">
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-500 font-medium">台本区域高度 (支持拖顶边)</span>
+                  <span className="font-mono-num text-zinc-900 font-semibold">
+                    {subtitlePrefs.drawerHeightPx}px
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateSubtitlePrefs({
+                        drawerHeightPx: clampAsmrSubtitleDrawerHeight(subtitlePrefs.drawerHeightPx - 20),
+                      })
+                    }
+                    className="p-1 rounded-md border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100 shrink-0"
+                    title="降低高度"
+                  >
+                    <Minus className="w-3 h-3" />
+                  </button>
+                  <input
+                    type="range"
+                    min={ASMR_SUBTITLE_MIN_DRAWER_HEIGHT}
+                    max={ASMR_SUBTITLE_MAX_DRAWER_HEIGHT}
+                    step={10}
+                    value={subtitlePrefs.drawerHeightPx}
+                    onChange={(e) =>
+                      updateSubtitlePrefs({
+                        drawerHeightPx: clampAsmrSubtitleDrawerHeight(Number(e.target.value)),
+                      })
+                    }
+                    className="flex-1 accent-violet-600 cursor-pointer h-1.5"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateSubtitlePrefs({
+                        drawerHeightPx: clampAsmrSubtitleDrawerHeight(subtitlePrefs.drawerHeightPx + 20),
+                      })
+                    }
+                    className="p-1 rounded-md border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100 shrink-0"
+                    title="增加高度"
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-4 gap-1">
+                  {QUICK_DRAWER_HEIGHTS.map((dh) => (
+                    <button
+                      key={dh}
+                      type="button"
+                      onClick={() => updateSubtitlePrefs({ drawerHeightPx: dh })}
+                      className={`py-0.5 rounded border font-mono-num text-center transition-colors ${
+                        subtitlePrefs.drawerHeightPx === dh
+                          ? 'bg-zinc-900 border-zinc-900 text-white'
+                          : 'bg-zinc-50 border-zinc-200 text-zinc-600 hover:bg-white hover:text-zinc-900'
+                      }`}
+                    >
+                      {dh}
                     </button>
                   ))}
                 </div>
