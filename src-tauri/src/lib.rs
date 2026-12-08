@@ -3266,6 +3266,315 @@ mod cdp_guard {
 }
 
 #[tauri::command]
+async fn cmd_prepare_clean_window_extension(
+    app: tauri::AppHandle,
+    open_dir: Option<bool>,
+) -> Result<String, String> {
+    let base_dir = resolve_storage_dir(&app)?;
+    let ext_dir = base_dir.join("CleanWindowExtension");
+    fs::create_dir_all(&ext_dir).map_err(|e| format!("创建扩展目录失败: {e}"))?;
+
+    let manifest_json = r##"{
+  "manifest_version": 3,
+  "name": "追番看板纯净窗防跳出助手",
+  "version": "1.0.0",
+  "description": "在使用主浏览器插件和登录态打开纯净播放/阅读窗时，自动将窗内外跳链接与新标签页留在当前纯净窗内打开。",
+  "permissions": ["tabs", "webNavigation"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content_bridge.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    }
+  ]
+}
+"##;
+
+    let background_js = r##"const pendingByTabId = new Map();
+const handledTabIds = new Set();
+
+function isHttpUrl(url) {
+  return typeof url === 'string' && /^https?:\/\//i.test(url);
+}
+
+async function isAppWindowByTabId(tabId) {
+  if (typeof tabId !== 'number' || tabId < 0) return null;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab || typeof tab.windowId !== 'number') return null;
+    const win = await chrome.windows.get(tab.windowId);
+    if (win && win.type === 'app') {
+      return { tab, win };
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function redirectNewTabToSource(newTabId, sourceTabId, sourceWindowId, url) {
+  if (!isHttpUrl(url)) return false;
+  if (handledTabIds.has(newTabId)) return true;
+  handledTabIds.add(newTabId);
+  pendingByTabId.delete(newTabId);
+  setTimeout(() => handledTabIds.delete(newTabId), 10000);
+
+  try {
+    await chrome.tabs.update(sourceTabId, { url });
+  } catch (_) {
+    return false;
+  }
+  try {
+    await chrome.tabs.remove(newTabId);
+  } catch (_) {}
+  try {
+    await chrome.windows.update(sourceWindowId, { focused: true });
+  } catch (_) {}
+  return true;
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg && msg.type === 'CHECK_APP_WINDOW') {
+    const winId = sender && sender.tab ? sender.tab.windowId : undefined;
+    if (typeof winId !== 'number') {
+      sendResponse({ isApp: false });
+      return;
+    }
+    chrome.windows
+      .get(winId)
+      .then((win) => sendResponse({ isApp: Boolean(win && win.type === 'app') }))
+      .catch(() => sendResponse({ isApp: false }));
+    return true;
+  }
+});
+
+chrome.webNavigation.onCreatedNavigationTarget.addListener(async (details) => {
+  if (handledTabIds.has(details.tabId)) return;
+  const ctx = await isAppWindowByTabId(details.sourceTabId);
+  if (!ctx) return;
+  if (isHttpUrl(details.url)) {
+    await redirectNewTabToSource(details.tabId, details.sourceTabId, ctx.win.id, details.url);
+  } else {
+    pendingByTabId.set(details.tabId, {
+      sourceTabId: details.sourceTabId,
+      sourceWindowId: ctx.win.id,
+      ts: Date.now(),
+    });
+  }
+});
+
+chrome.tabs.onCreated.addListener(async (tab) => {
+  if (typeof tab.id !== 'number' || typeof tab.openerTabId !== 'number') return;
+  if (handledTabIds.has(tab.id)) return;
+  const ctx = await isAppWindowByTabId(tab.openerTabId);
+  if (!ctx) return;
+  const targetUrl = tab.pendingUrl || tab.url || '';
+  if (isHttpUrl(targetUrl)) {
+    await redirectNewTabToSource(tab.id, tab.openerTabId, ctx.win.id, targetUrl);
+  } else {
+    pendingByTabId.set(tab.id, {
+      sourceTabId: tab.openerTabId,
+      sourceWindowId: ctx.win.id,
+      ts: Date.now(),
+    });
+  }
+});
+
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  const entry = pendingByTabId.get(tabId);
+  if (!entry) return;
+  if (Date.now() - entry.ts > 6000) {
+    pendingByTabId.delete(tabId);
+    return;
+  }
+  const nextUrl = changeInfo.url || tab.pendingUrl || tab.url || '';
+  if (isHttpUrl(nextUrl)) {
+    await redirectNewTabToSource(tabId, entry.sourceTabId, entry.sourceWindowId, nextUrl);
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  pendingByTabId.delete(tabId);
+});
+"##;
+
+    let content_bridge_js = r##"(function() {
+  try {
+    chrome.runtime.sendMessage({ type: 'CHECK_APP_WINDOW' }, function(res) {
+      if (chrome.runtime.lastError || !res) return;
+      var isApp = Boolean(res.isApp);
+      try {
+        if (document.documentElement) {
+          document.documentElement.setAttribute('data-atp-app-window', isApp ? '1' : '0');
+        }
+      } catch (_) {}
+      try {
+        window.dispatchEvent(new CustomEvent('__atp_app_win_state', { detail: { isApp: isApp } }));
+      } catch (_) {}
+    });
+  } catch (_) {}
+})();
+"##;
+
+    let content_js = r##"(function() {
+  if (window.__atpMainProfileAppGuard) return;
+  window.__atpMainProfileAppGuard = true;
+
+  var verifiedState = null;
+  function isAppWinActive() {
+    if (verifiedState === false) return false;
+    if (verifiedState === true) return true;
+    try {
+      var docFlag = document.documentElement && document.documentElement.getAttribute('data-atp-app-window');
+      if (docFlag === '0') { verifiedState = false; return false; }
+      if (docFlag === '1') { verifiedState = true; return true; }
+      return Boolean(
+        window.toolbar &&
+        window.toolbar.visible === false &&
+        window.locationbar &&
+        window.locationbar.visible === false &&
+        window.menubar &&
+        window.menubar.visible === false
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  window.addEventListener('__atp_app_win_state', function(ev) {
+    if (ev && ev.detail && typeof ev.detail.isApp === 'boolean') {
+      verifiedState = ev.detail.isApp;
+    }
+  });
+
+  function navTop(rawUrl) {
+    if (!rawUrl) return;
+    try {
+      var abs = new URL(String(rawUrl), location.href).href;
+      if (/^https?:\/\//i.test(abs)) {
+        try {
+          (window.top || window).location.assign(abs);
+        } catch (_) {
+          location.assign(abs);
+        }
+      }
+    } catch (_) {}
+  }
+
+  function makeFakeWin() {
+    var fw = {
+      closed: false,
+      focus: function() {},
+      close: function() {},
+      document: { open: function() {}, write: function() {}, writeln: function() {}, close: function() {} }
+    };
+    var locObj = {
+      set href(v) { navTop(v); },
+      get href() { return location.href; },
+      assign: navTop,
+      replace: navTop
+    };
+    try {
+      Object.defineProperty(fw, 'location', {
+        configurable: true,
+        get: function() { return locObj; },
+        set: function(v) { navTop(v); }
+      });
+    } catch (_) {
+      fw.location = locObj;
+    }
+    return fw;
+  }
+
+  try {
+    var origOpen = window.open;
+    window.open = function(url) {
+      if (!isAppWinActive()) {
+        return origOpen.apply(window, arguments);
+      }
+      var s = url ? String(url).trim() : '';
+      if (s && s.toLowerCase() !== 'about:blank') {
+        navTop(s);
+        return window;
+      }
+      return makeFakeWin();
+    };
+  } catch (_) {}
+
+  function resolveBaseTarget() {
+    var b = document.querySelector('base[target]');
+    return b ? (b.getAttribute('target') || '').trim().toLowerCase() : '';
+  }
+
+  document.addEventListener('click', function(e) {
+    if (!isAppWinActive()) return;
+    var rawTarget = (e.composedPath && e.composedPath()[0]) || e.target;
+    if (!rawTarget || !rawTarget.closest) return;
+    var anchor = rawTarget.closest('a');
+    if (!anchor) return;
+    var tgt = (anchor.getAttribute('target') || resolveBaseTarget() || '').trim().toLowerCase();
+    if (tgt && tgt !== '_self' && tgt !== '_top' && tgt !== '_parent') {
+      var rawHref = (anchor.getAttribute('href') || '').trim();
+      if (rawHref && rawHref !== '#' && !/^javascript:/i.test(rawHref)) {
+        e.preventDefault();
+        e.stopPropagation();
+        navTop(anchor.href || rawHref);
+      } else {
+        anchor.setAttribute('target', '_top');
+      }
+    }
+  }, true);
+
+  document.addEventListener('auxclick', function(e) {
+    if (!isAppWinActive() || e.button !== 1) return;
+    var rawTarget = (e.composedPath && e.composedPath()[0]) || e.target;
+    if (!rawTarget || !rawTarget.closest) return;
+    var anchor = rawTarget.closest('a');
+    if (anchor && anchor.href && /^https?:/i.test(anchor.href)) {
+      e.preventDefault();
+      e.stopPropagation();
+      navTop(anchor.href);
+    }
+  }, true);
+
+  document.addEventListener('submit', function(e) {
+    if (!isAppWinActive()) return;
+    var form = e.target;
+    if (form && form.tagName === 'FORM') {
+      var tgt = (form.getAttribute('target') || resolveBaseTarget() || '').trim().toLowerCase();
+      if (tgt && tgt !== '_self' && tgt !== '_top' && tgt !== '_parent') {
+        form.setAttribute('target', '_top');
+      }
+    }
+  }, true);
+})();
+"##;
+
+    fs::write(ext_dir.join("manifest.json"), manifest_json.as_bytes())
+        .map_err(|e| format!("写入 manifest.json 失败: {e}"))?;
+    fs::write(ext_dir.join("background.js"), background_js.as_bytes())
+        .map_err(|e| format!("写入 background.js 失败: {e}"))?;
+    fs::write(ext_dir.join("content_bridge.js"), content_bridge_js.as_bytes())
+        .map_err(|e| format!("写入 content_bridge.js 失败: {e}"))?;
+    fs::write(ext_dir.join("content.js"), content_js.as_bytes())
+        .map_err(|e| format!("写入 content.js 失败: {e}"))?;
+
+    if open_dir.unwrap_or(true) {
+        open_path_with_os(&ext_dir)?;
+    }
+    Ok(ext_dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 async fn cmd_open_in_browser(
     app: tauri::AppHandle,
     url: String,
@@ -3286,7 +3595,7 @@ async fn cmd_open_in_browser(
 
     let exe_lower = exe_trimmed.to_ascii_lowercase();
     let use_app = app_mode.unwrap_or(true);
-    let use_isolated = isolate_clean_profile.unwrap_or(true);
+    let use_isolated = isolate_clean_profile.unwrap_or(false);
     let is_firefox = exe_lower.contains("firefox");
 
     if (exe_trimmed.contains('\\') || exe_trimmed.contains('/')) && !Path::new(exe_trimmed).exists() {
@@ -3328,7 +3637,7 @@ async fn cmd_open_in_browser(
         } else {
             cmd.arg(trimmed);
         }
-    } else if use_app {
+    } else {
         #[cfg(target_os = "windows")]
         if use_isolated {
             let browser_stem = Path::new(exe_trimmed)
@@ -3342,8 +3651,10 @@ async fn cmd_open_in_browser(
                     let profile_key = profile_dir.to_string_lossy().to_string();
                     let (port, maybe_flag) = cdp_guard::acquire_profile_port(&profile_key);
                     cmd.arg(format!("--user-data-dir={profile_key}"));
-                    cmd.arg(format!("--remote-debugging-port={port}"));
-                    cmd.arg(format!("--remote-allow-origins=http://127.0.0.1:{port}"));
+                    if use_app {
+                        cmd.arg(format!("--remote-debugging-port={port}"));
+                        cmd.arg(format!("--remote-allow-origins=http://127.0.0.1:{port}"));
+                    }
                     cmd.arg("--no-first-run");
                     cmd.arg("--no-default-browser-check");
                     cmd.arg("--autoplay-policy=no-user-gesture-required");
@@ -3352,15 +3663,22 @@ async fn cmd_open_in_browser(
                     for a in collect_network_browser_args(&net_cfg, false) {
                         cmd.arg(a);
                     }
-                    if let Some(flag) = maybe_flag {
-                        spawn_cdp_guard = Some((port, flag));
+                    if use_app {
+                        if let Some(flag) = maybe_flag {
+                            spawn_cdp_guard = Some((port, flag));
+                        }
                     }
                 }
             }
         }
-        cmd.arg(format!("--app={trimmed}"));
-    } else {
-        cmd.arg(trimmed);
+        if use_app {
+            if !use_isolated {
+                cmd.arg("--autoplay-policy=no-user-gesture-required");
+            }
+            cmd.arg(format!("--app={trimmed}"));
+        } else {
+            cmd.arg(trimmed);
+        }
     }
 
     cmd.spawn()
@@ -3426,6 +3744,7 @@ pub fn run() {
             cmd_toggle_fullscreen,
             cmd_open_player_window,
             cmd_open_in_browser,
+            cmd_prepare_clean_window_extension,
             cmd_open_local_target,
             cmd_open_external_url,
         ])

@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AppWindow,
+  Copy,
   Download,
   Eraser,
+  ExternalLink,
   FolderOpen,
   Globe,
+  Puzzle,
   RefreshCw,
   RotateCw,
   ShieldAlert,
@@ -13,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { OpenerConfig } from '../types';
 import {
+  buildCleanWindowUserscript,
   buildHelperInstallCmd,
   buildHelperUninstallCmd,
   downloadTextFile,
@@ -20,6 +24,7 @@ import {
   getPlayerWindowMode,
   getTauriInvoke,
   openLocalWithAction,
+  openTauriBrowserWindow,
   setBrowserPlayerConfig,
   setPlayerWindowMode,
   type BrowserPlayerConfig,
@@ -83,6 +88,8 @@ export const LocalOpenSettingsModal: React.FC<LocalOpenSettingsModalProps> = ({
   const [savingNet, setSavingNet] = useState(false);
   const [detecting, setDetecting] = useState(false);
   const [proxyDiag, setProxyDiag] = useState<WindowsProxyDetection | null>(null);
+  const [preparingExt, setPreparingExt] = useState(false);
+  const [extDirPath, setExtDirPath] = useState('');
 
   const runProxyDetect = useCallback(async () => {
     if (!invoke) return;
@@ -142,6 +149,56 @@ export const LocalOpenSettingsModal: React.FC<LocalOpenSettingsModalProps> = ({
   const updateBrowserCfg = (next: BrowserPlayerConfig) => {
     setBrowserCfg(next);
     setBrowserPlayerConfig(next);
+  };
+
+  const resolveExtensionsUrl = (): string => {
+    const exeLower = browserCfg.browserExe.toLowerCase();
+    const idLower = browserCfg.browserId.toLowerCase();
+    const preferred =
+      idLower && idLower !== 'auto' && idLower !== 'custom'
+        ? idLower
+        : exeLower.includes('brave')
+          ? 'brave'
+          : exeLower.includes('msedge') || exeLower.includes('edge')
+            ? 'edge'
+            : exeLower.includes('chrome')
+              ? 'chrome'
+              : detectedBrowsers.find((b) => b.id === 'brave')?.id ||
+                detectedBrowsers.find((b) => b.id === 'edge')?.id ||
+                detectedBrowsers[0]?.id ||
+                'edge';
+    if (preferred === 'brave') return 'brave://extensions';
+    if (preferred === 'chrome') return 'chrome://extensions';
+    return 'edge://extensions';
+  };
+
+  const copyToClipboard = async (text: string, okMsg: string) => {
+    try {
+      if (navigator.clipboard) {
+        await navigator.clipboard.writeText(text);
+        onToast(okMsg);
+        return;
+      }
+    } catch {
+      // ignore clipboard errors
+    }
+    onToast(`复制失败，请手动复制：${text}`);
+  };
+
+  const handlePrepareCleanExt = async () => {
+    if (!invoke) return;
+    setPreparingExt(true);
+    try {
+      const dir = (await invoke('cmd_prepare_clean_window_extension', { openDir: true })) as string;
+      if (typeof dir === 'string' && dir) {
+        setExtDirPath(dir);
+      }
+      onToast(`已生成防跳出扩展并打开目录，拖入 ${resolveExtensionsUrl()} 即可`);
+    } catch (err) {
+      onToast(`生成防跳出扩展失败：${String(err)}`);
+    } finally {
+      setPreparingExt(false);
+    }
   };
 
   const handleSaveNetwork = async (restartAfter: boolean) => {
@@ -334,19 +391,159 @@ export const LocalOpenSettingsModal: React.FC<LocalOpenSettingsModalProps> = ({
                 </label>
 
                 {browserCfg.appMode && (
-                  <label className="flex items-start gap-2 cursor-pointer select-none text-zinc-700 pl-0.5">
-                    <input
-                      type="checkbox"
-                      checked={browserCfg.isolateCleanProfile}
-                      onChange={(e) =>
-                        updateBrowserCfg({ ...browserCfg, isolateCleanProfile: e.target.checked })
-                      }
-                      className="rounded border-zinc-300 mt-0.5"
-                    />
-                    <span>
-                      锁定纯净播放窗（点击网页内「开始播放」等外跳链接时留在当前窗口内播放，不跳出到主浏览器；登录态独立保存）
-                    </span>
-                  </label>
+                  <div className="pt-1.5 border-t border-indigo-100 space-y-2.5">
+                    <div className="font-medium text-zinc-800">纯净窗运行模式与窗内防跳出策略：</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => updateBrowserCfg({ ...browserCfg, isolateCleanProfile: false })}
+                        className={`p-2.5 rounded-lg border text-left transition-all ${
+                          !browserCfg.isolateCleanProfile
+                            ? 'border-indigo-600 bg-indigo-50/80 text-zinc-900 ring-1 ring-indigo-500/20'
+                            : 'border-zinc-200 bg-white text-zinc-600 hover:border-indigo-300'
+                        }`}
+                      >
+                        <div className="font-semibold flex items-center justify-between gap-1">
+                          <span>主浏览器配置（推荐）</span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-medium">
+                            保留插件与登录态
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-zinc-500 mt-1 leading-relaxed">
+                          直接沿用当前浏览器全部插件、代理插件和网站登录态，配合下方轻量防跳出助手即可在本窗切换网页。
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => updateBrowserCfg({ ...browserCfg, isolateCleanProfile: true })}
+                        className={`p-2.5 rounded-lg border text-left transition-all ${
+                          browserCfg.isolateCleanProfile
+                            ? 'border-indigo-600 bg-indigo-50/80 text-zinc-900 ring-1 ring-indigo-500/20'
+                            : 'border-zinc-200 bg-white text-zinc-600 hover:border-indigo-300'
+                        }`}
+                      >
+                        <div className="font-semibold flex items-center justify-between gap-1">
+                          <span>独立隔离配置</span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-600 font-medium">
+                            免装助手自动锁窗
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-zinc-500 mt-1 leading-relaxed">
+                          使用独立档案 CleanBrowserProfile 并自动接管点击跳转，不读取主浏览器插件，需单独登录。
+                        </div>
+                      </button>
+                    </div>
+
+                    {!browserCfg.isolateCleanProfile ? (
+                      <div className="rounded-lg border border-amber-200/90 bg-amber-50/60 p-2.5 space-y-2 text-[11px] text-zinc-700">
+                        <div className="flex items-center gap-1.5 font-semibold text-amber-900">
+                          <Puzzle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                          <span>防跳出助手（一次安装，点击窗内链接只在本窗切换，不影响日常浏览器）</span>
+                        </div>
+                        <p className="text-[10px] text-amber-900/80 leading-relaxed">
+                          浏览器默认会把纯净窗内的新链接扔回主浏览器打开；只需任选下面一种轻量助手安装一次，即可在保留主浏览器全部插件与登录态的同时，让链接/弹窗留在纯净窗内切换。
+                        </p>
+
+                        <div className="space-y-1.5 bg-white/85 border border-amber-200/70 rounded-md p-2">
+                          <div className="font-medium text-zinc-800">
+                            方式 A：浏览器原生扩展（推荐，完美拦截所有新标签与 JS 跳转）
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={preparingExt}
+                              onClick={() => void handlePrepareCleanExt()}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50"
+                            >
+                              <FolderOpen className="w-3 h-3" />
+                              <span>{preparingExt ? '正在生成…' : '一键生成并打开扩展目录'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const extUrl = resolveExtensionsUrl();
+                                void copyToClipboard(extUrl, `已复制 ${extUrl}，请在浏览器地址栏粘贴打开`);
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white border border-zinc-200 text-zinc-700 hover:bg-zinc-50"
+                            >
+                              <Copy className="w-3 h-3" />
+                              <span>复制 {resolveExtensionsUrl()}</span>
+                            </button>
+                          </div>
+                          <div className="text-[10px] text-zinc-500 leading-relaxed">
+                            步骤：① 浏览器地址栏打开{' '}
+                            <code className="font-mono bg-zinc-100 px-1 rounded">{resolveExtensionsUrl()}</code> → ②
+                            开启右上角「开发人员模式 / 开发者模式」 → ③ 把打开的{' '}
+                            <code className="font-mono bg-zinc-100 px-1 rounded">CleanWindowExtension</code>{' '}
+                            文件夹直接拖进扩展页面即可。
+                          </div>
+                          {extDirPath && (
+                            <div className="text-[10px] text-emerald-700 font-mono-num break-all">
+                              已就绪：{extDirPath}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="space-y-1.5 bg-white/85 border border-amber-200/70 rounded-md p-2">
+                          <div className="font-medium text-zinc-800">
+                            方式 B：油猴脚本（如已安装 Tampermonkey / Violentmonkey，可直接导入）
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                downloadTextFile(
+                                  '追番看板纯净窗防跳出.user.js',
+                                  buildCleanWindowUserscript(),
+                                  'application/javascript;charset=utf-8'
+                                );
+                                onToast('已导出油猴脚本 (.user.js)，拖入浏览器或油猴管理面板安装即可');
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-zinc-900 text-white hover:bg-zinc-800"
+                            >
+                              <Download className="w-3 h-3" />
+                              <span>下载防跳出油猴脚本 (.user.js)</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void copyToClipboard(
+                                  buildCleanWindowUserscript(),
+                                  '已复制油猴脚本代码，可在 Tampermonkey 中「添加新脚本」粘贴保存'
+                                )
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white border border-zinc-200 text-zinc-700 hover:bg-zinc-50"
+                            >
+                              <Copy className="w-3 h-3" />
+                              <span>复制脚本代码</span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="rounded-lg border border-zinc-200 bg-zinc-50/90 p-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span className="text-zinc-600">
+                          当前使用独立档案，若需在独立纯净窗中保存账号或插件，可打开带地址栏的独立配置窗操作：
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void openTauriBrowserWindow(
+                              'https://www.bing.com',
+                              onToast,
+                              { ...browserCfg, appMode: false, isolateCleanProfile: true },
+                              '独立配置管理窗'
+                            )
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white border border-zinc-300 text-zinc-800 hover:bg-zinc-100 shrink-0"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          <span>打开独立配置浏览窗（去登录 / 装插件）</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             )}

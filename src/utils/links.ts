@@ -168,7 +168,7 @@ export function getBrowserPlayerConfig(): BrowserPlayerConfig {
       browserName: String(parsed.browserName || '自动优先 Brave / Edge'),
       browserExe: String(parsed.browserExe || ''),
       appMode: parsed.appMode !== false,
-      isolateCleanProfile: parsed.isolateCleanProfile !== false,
+      isolateCleanProfile: Boolean(parsed.isolateCleanProfile),
     };
   } catch {
     return {
@@ -176,7 +176,7 @@ export function getBrowserPlayerConfig(): BrowserPlayerConfig {
       browserName: '自动优先 Brave / Edge',
       browserExe: '',
       appMode: true,
-      isolateCleanProfile: true,
+      isolateCleanProfile: false,
     };
   }
 }
@@ -238,7 +238,14 @@ export async function openTauriBrowserWindow(
       isolateCleanProfile,
     });
     if (browserExe) {
-      onToast?.(`已用 ${browserName}${appMode ? ' (纯净独立窗)' : ''} 打开${actionVerb}`);
+      const modeLabel = appMode
+        ? isolateCleanProfile
+          ? ' (独立隔离纯净窗)'
+          : ' (纯净窗 · 保留插件与登录态)'
+        : isolateCleanProfile
+          ? ' (独立配置标签窗)'
+          : '';
+      onToast?.(`已用 ${browserName}${modeLabel} 打开${actionVerb}`);
     }
     return true;
   } catch (err) {
@@ -426,3 +433,143 @@ export function downloadTextFile(filename: string, text: string, mime = 'applica
   const blob = new Blob([text], { type: mime });
   downloadBlobFile(filename, blob);
 }
+
+export function buildCleanWindowUserscript(): string {
+  return `// ==UserScript==
+// @name         追番看板纯净窗防跳出助手
+// @namespace    anime-tracker-pro
+// @version      1.0.0
+// @description  使用主浏览器（保留全部插件与登录态）以 --app 纯净窗打开网页时，将外跳链接与弹窗留在当前纯净窗内打开，不影响普通浏览器标签页。
+// @match        http://*/*
+// @match        https://*/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  'use strict';
+  if (window.__atpMainProfileAppGuard) return;
+  window.__atpMainProfileAppGuard = true;
+
+  function isAppWinActive() {
+    try {
+      var docFlag = document.documentElement && document.documentElement.getAttribute('data-atp-app-window');
+      if (docFlag === '0') return false;
+      if (docFlag === '1') return true;
+      return Boolean(
+        window.toolbar &&
+        window.toolbar.visible === false &&
+        window.locationbar &&
+        window.locationbar.visible === false &&
+        window.menubar &&
+        window.menubar.visible === false
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function navTop(rawUrl) {
+    if (!rawUrl) return;
+    try {
+      var abs = new URL(String(rawUrl), location.href).href;
+      if (/^https?:\\/\\//i.test(abs)) {
+        try {
+          (window.top || window).location.assign(abs);
+        } catch (_) {
+          location.assign(abs);
+        }
+      }
+    } catch (_) {}
+  }
+
+  function makeFakeWin() {
+    var fw = {
+      closed: false,
+      focus: function () {},
+      close: function () {},
+      document: { open: function () {}, write: function () {}, writeln: function () {}, close: function () {} }
+    };
+    var locObj = {
+      set href(v) { navTop(v); },
+      get href() { return location.href; },
+      assign: navTop,
+      replace: navTop
+    };
+    try {
+      Object.defineProperty(fw, 'location', {
+        configurable: true,
+        get: function () { return locObj; },
+        set: function (v) { navTop(v); }
+      });
+    } catch (_) {
+      fw.location = locObj;
+    }
+    return fw;
+  }
+
+  try {
+    var origOpen = window.open;
+    window.open = function (url) {
+      if (!isAppWinActive()) {
+        return origOpen.apply(window, arguments);
+      }
+      var s = url ? String(url).trim() : '';
+      if (s && s.toLowerCase() !== 'about:blank') {
+        navTop(s);
+        return window;
+      }
+      return makeFakeWin();
+    };
+  } catch (_) {}
+
+  function resolveBaseTarget() {
+    var b = document.querySelector('base[target]');
+    return b ? (b.getAttribute('target') || '').trim().toLowerCase() : '';
+  }
+
+  document.addEventListener('click', function (e) {
+    if (!isAppWinActive()) return;
+    var rawTarget = (e.composedPath && e.composedPath()[0]) || e.target;
+    if (!rawTarget || !rawTarget.closest) return;
+    var anchor = rawTarget.closest('a');
+    if (!anchor) return;
+    var tgt = (anchor.getAttribute('target') || resolveBaseTarget() || '').trim().toLowerCase();
+    if (tgt && tgt !== '_self' && tgt !== '_top' && tgt !== '_parent') {
+      var rawHref = (anchor.getAttribute('href') || '').trim();
+      if (rawHref && rawHref !== '#' && !/^javascript:/i.test(rawHref)) {
+        e.preventDefault();
+        e.stopPropagation();
+        navTop(anchor.href || rawHref);
+      } else {
+        anchor.setAttribute('target', '_top');
+      }
+    }
+  }, true);
+
+  document.addEventListener('auxclick', function (e) {
+    if (!isAppWinActive() || e.button !== 1) return;
+    var rawTarget = (e.composedPath && e.composedPath()[0]) || e.target;
+    if (!rawTarget || !rawTarget.closest) return;
+    var anchor = rawTarget.closest('a');
+    if (anchor && anchor.href && /^https?:/i.test(anchor.href)) {
+      e.preventDefault();
+      e.stopPropagation();
+      navTop(anchor.href);
+    }
+  }, true);
+
+  document.addEventListener('submit', function (e) {
+    if (!isAppWinActive()) return;
+    var form = e.target;
+    if (form && form.tagName === 'FORM') {
+      var tgt = (form.getAttribute('target') || resolveBaseTarget() || '').trim().toLowerCase();
+      if (tgt && tgt !== '_self' && tgt !== '_top' && tgt !== '_parent') {
+        form.setAttribute('target', '_top');
+      }
+    }
+  }, true);
+})();
+`;
+}
+
