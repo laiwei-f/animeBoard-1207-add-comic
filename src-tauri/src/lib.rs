@@ -4527,47 +4527,54 @@ fn try_fetch_kikoeru_work(
     None
 }
 
+fn push_asmr_track_candidate(
+    tracks: &mut Vec<AsmrTrackPreview>,
+    seen_urls: &mut std::collections::HashSet<String>,
+    page_url: &tauri::Url,
+    raw_url: &str,
+    custom_title: &str,
+) {
+    if let Some(resolved) = resolve_candidate_url_with_base(raw_url, page_url) {
+        if !seen_urls.insert(resolved.clone()) {
+            return;
+        }
+        let parsed_cand: Option<tauri::Url> = resolved.parse().ok();
+        let path_part = parsed_cand
+            .as_ref()
+            .map(|u| u.path().to_string())
+            .unwrap_or_else(|| resolved.clone());
+        let file_name = path_part.rsplit('/').next().unwrap_or("");
+        let ext = file_name.rsplit('.').next().unwrap_or("");
+        let (kind, mime) = classify_asmr_ext(ext);
+        if kind != "audio" && kind != "subtitle" && kind != "archive" {
+            return;
+        }
+        let next_idx = tracks.len() + 1;
+        let title = if !custom_title.trim().is_empty() {
+            custom_title.trim().to_string()
+        } else if !file_name.is_empty() {
+            file_name.to_string()
+        } else {
+            format!("音轨 {next_idx}")
+        };
+        tracks.push(AsmrTrackPreview {
+            id: format!("trk-{next_idx}"),
+            title,
+            folder: String::new(),
+            kind: kind.to_string(),
+            stream_url: resolved.clone(),
+            download_url: resolved,
+            total_bytes: None,
+            duration_sec: None,
+            mime: mime.to_string(),
+        });
+    }
+}
+
 fn extract_audio_tracks_from_html(html: &str, page_url: &tauri::Url) -> Vec<AsmrTrackPreview> {
     let mut tracks = Vec::new();
     let mut seen_urls = std::collections::HashSet::new();
     let lower = html.to_ascii_lowercase();
-
-    let mut push_candidate = |raw_url: &str, custom_title: &str| {
-        if let Some(resolved) = resolve_candidate_url_with_base(raw_url, page_url) {
-            if !seen_urls.insert(resolved.clone()) {
-                return;
-            }
-            let parsed_cand: Option<tauri::Url> = resolved.parse().ok();
-            let path_part = parsed_cand
-                .as_ref()
-                .map(|u| u.path().to_string())
-                .unwrap_or_else(|| resolved.clone());
-            let file_name = path_part.rsplit('/').next().unwrap_or("");
-            let ext = file_name.rsplit('.').next().unwrap_or("");
-            let (kind, mime) = classify_asmr_ext(ext);
-            if kind != "audio" && kind != "subtitle" && kind != "archive" {
-                return;
-            }
-            let title = if !custom_title.trim().is_empty() {
-                custom_title.trim().to_string()
-            } else if !file_name.is_empty() {
-                file_name.to_string()
-            } else {
-                format!("音轨 {}", tracks.len() + 1)
-            };
-            tracks.push(AsmrTrackPreview {
-                id: format!("trk-{}", tracks.len() + 1),
-                title,
-                folder: String::new(),
-                kind: kind.to_string(),
-                stream_url: resolved.clone(),
-                download_url: resolved,
-                total_bytes: None,
-                duration_sec: None,
-                mime: mime.to_string(),
-            });
-        }
-    };
 
     for tag_kw in ["<audio", "<source", "<a"] {
         let mut pos = 0;
@@ -4593,7 +4600,13 @@ fn extract_audio_tracks_from_html(html: &str, page_url: &tauri::Url) -> Vec<Asmr
                         .map(String::as_str)
                         .unwrap_or("");
                     if !cand.is_empty() {
-                        push_candidate(cand, title_attr);
+                        push_asmr_track_candidate(
+                            &mut tracks,
+                            &mut seen_urls,
+                            page_url,
+                            cand,
+                            title_attr,
+                        );
                     }
                     pos = start + end_rel + 1;
                     continue;
@@ -4605,6 +4618,9 @@ fn extract_audio_tracks_from_html(html: &str, page_url: &tauri::Url) -> Vec<Asmr
 
     // Fallback: scan quoted media URLs in script/JSON blocks
     for quote in [b'"', b'\''] {
+        if tracks.len() >= 80 {
+            break;
+        }
         let mut i = 0;
         let bytes = html.as_bytes();
         while i < bytes.len() && tracks.len() < 80 {
@@ -4630,7 +4646,13 @@ fn extract_audio_tracks_from_html(html: &str, page_url: &tauri::Url) -> Vec<Asmr
                             || seg_l.contains(".lrc")
                             || seg_l.contains(".vtt"))
                     {
-                        push_candidate(seg, "");
+                        push_asmr_track_candidate(
+                            &mut tracks,
+                            &mut seen_urls,
+                            page_url,
+                            seg,
+                            "",
+                        );
                     }
                     i = end + 1;
                     continue;
