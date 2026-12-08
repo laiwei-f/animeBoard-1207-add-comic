@@ -326,6 +326,22 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 3200);
   }, []);
 
+  const storeSnapshotRef = useRef({
+    animeList,
+    seriesSources,
+    calendarEvents,
+    pureMangaList,
+    pureAsmrList,
+  });
+  storeSnapshotRef.current = {
+    animeList,
+    seriesSources,
+    calendarEvents,
+    pureMangaList,
+    pureAsmrList,
+  };
+  const flushAsmrPlaybackProgressRef = useRef<() => void>(() => undefined);
+
   // Persist helper (debounced to avoid blocking UI on rapid edits, flushed on unload)
   const commitStore = useCallback(
     (
@@ -333,21 +349,29 @@ export default function App() {
       nextSources: SeriesSource[],
       nextEvents: CalendarEvent[],
       recordUndo = true,
-      nextPureManga: PureMangaItem[] = pureMangaList,
-      nextPureAsmr: PureAsmrItem[] = pureAsmrList
+      nextPureManga: PureMangaItem[] = storeSnapshotRef.current.pureMangaList,
+      nextPureAsmr: PureAsmrItem[] = storeSnapshotRef.current.pureAsmrList
     ) => {
+      const snap = storeSnapshotRef.current;
       if (recordUndo) {
         setUndoStack((prev) => [
           ...prev.slice(-14),
           {
-            animeList,
-            seriesSources,
-            calendarEvents,
-            pureMangaList,
-            pureAsmrList,
+            animeList: snap.animeList,
+            seriesSources: snap.seriesSources,
+            calendarEvents: snap.calendarEvents,
+            pureMangaList: snap.pureMangaList,
+            pureAsmrList: snap.pureAsmrList,
           },
         ]);
       }
+      storeSnapshotRef.current = {
+        animeList: nextAnime,
+        seriesSources: nextSources,
+        calendarEvents: nextEvents,
+        pureMangaList: nextPureManga,
+        pureAsmrList: nextPureAsmr,
+      };
       setAnimeList(nextAnime);
       setSeriesSources(nextSources);
       setCalendarEvents(nextEvents);
@@ -361,15 +385,21 @@ export default function App() {
         pureAsmrList: nextPureAsmr,
       });
     },
-    [animeList, seriesSources, calendarEvents, pureMangaList, pureAsmrList]
+    []
   );
 
   // Flush pending debounced writes before page hide or close
   useEffect(() => {
     const handleVisibility = () => {
-      if (document.visibilityState === 'hidden') flushPendingStoreWrite();
+      if (document.visibilityState === 'hidden') {
+        flushAsmrPlaybackProgressRef.current();
+        flushPendingStoreWrite();
+      }
     };
-    const handleUnload = () => flushPendingStoreWrite();
+    const handleUnload = () => {
+      flushAsmrPlaybackProgressRef.current();
+      flushPendingStoreWrite();
+    };
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('beforeunload', handleUnload);
     return () => {
@@ -1512,8 +1542,14 @@ export default function App() {
   // ASMR CRUD & Global Persistent Audio Player State
   const asmrAudioRef = useRef<HTMLAudioElement | null>(null);
   const asmrPlaySeqRef = useRef(0);
+  const asmrActiveRef = useRef<{ workId: string; trackId: string } | null>(null);
+  const asmrPendingResumeRef = useRef<{ seq: number; trackId: string; targetSec: number } | null>(null);
+  const asmrSwappingSrcRef = useRef(false);
+  const asmrLastProgressPersistAtRef = useRef(0);
+
   const [asmrExternalOpenWorkId, setAsmrExternalOpenWorkId] = useState<string | null>(null);
   const [asmrActive, setAsmrActive] = useState<{ workId: string; trackId: string } | null>(null);
+  asmrActiveRef.current = asmrActive;
   const [asmrPlaying, setAsmrPlaying] = useState(false);
   const [asmrLoading, setAsmrLoading] = useState(false);
   const [asmrCurrentTime, setAsmrCurrentTime] = useState(0);
@@ -1526,6 +1562,74 @@ export default function App() {
   const [asmrSleepStopAfterTrack, setAsmrSleepStopAfterTrack] = useState(false);
   const [asmrCues, setAsmrCues] = useState<SubtitleCue[]>([]);
   const [asmrSubtitleTitle, setAsmrSubtitleTitle] = useState('');
+
+  const updatePureAsmrQuietly = useCallback((updater: (prev: PureAsmrItem[]) => PureAsmrItem[]) => {
+    const snap = storeSnapshotRef.current;
+    const nextPureAsmr = updater(snap.pureAsmrList);
+    if (nextPureAsmr === snap.pureAsmrList) return;
+    storeSnapshotRef.current = { ...snap, pureAsmrList: nextPureAsmr };
+    setPureAsmrList(nextPureAsmr);
+    scheduleWriteStore({
+      animeList: snap.animeList,
+      seriesSources: snap.seriesSources,
+      calendarEvents: snap.calendarEvents,
+      pureMangaList: snap.pureMangaList,
+      pureAsmrList: nextPureAsmr,
+    });
+  }, []);
+
+  const persistAsmrTrackPosition = useCallback(
+    (workId: string, trackId: string, positionSec: number) => {
+      const safePos = Math.max(0, Number.isFinite(positionSec) ? Math.round(positionSec * 10) / 10 : 0);
+      updatePureAsmrQuietly((prev) => {
+        let changed = false;
+        const next = prev.map((w) => {
+          if (w.id !== workId) return w;
+          const audioTracks = w.tracks.filter((t) => t.kind === 'audio');
+          const idx = audioTracks.findIndex((t) => t.id === trackId);
+          const nextIdx = idx >= 0 ? idx : w.watchedTrackIdx;
+          const prevTrackPos = w.tracks.find((t) => t.id === trackId)?.lastPositionSec || 0;
+          if (
+            Math.abs((w.lastPositionSec || 0) - safePos) < 0.4 &&
+            Math.abs(prevTrackPos - safePos) < 0.4 &&
+            w.watchedTrackIdx === nextIdx
+          ) {
+            return w;
+          }
+          changed = true;
+          return {
+            ...w,
+            watchedTrackIdx: nextIdx,
+            lastPositionSec: safePos,
+            tracks: w.tracks.map((t) => (t.id === trackId ? { ...t, lastPositionSec: safePos } : t)),
+          };
+        });
+        return changed ? next : prev;
+      });
+    },
+    [updatePureAsmrQuietly]
+  );
+
+  const getCapturableCurrentAsmrSec = useCallback((target: { workId: string; trackId: string }): number | null => {
+    const pending = asmrPendingResumeRef.current;
+    if (pending && pending.trackId === target.trackId) {
+      return pending.targetSec;
+    }
+    const audio = asmrAudioRef.current;
+    if (!audio) return null;
+    const cur = audio.currentTime;
+    if (!Number.isFinite(cur) || cur < 0) return null;
+    return cur;
+  }, []);
+
+  flushAsmrPlaybackProgressRef.current = () => {
+    const active = asmrActiveRef.current;
+    if (!active) return;
+    const sec = getCapturableCurrentAsmrSec(active);
+    if (sec !== null) {
+      persistAsmrTrackPosition(active.workId, active.trackId, sec);
+    }
+  };
 
   const activeAsmrWork = useMemo(
     () => (asmrActive ? pureAsmrList.find((w) => w.id === asmrActive.workId) || null : null),
@@ -1556,13 +1660,24 @@ export default function App() {
   );
 
   const handleCloseAsmrPlayer = useCallback(() => {
+    const prevActive = asmrActiveRef.current;
+    if (prevActive) {
+      const sec = getCapturableCurrentAsmrSec(prevActive);
+      if (sec !== null) {
+        persistAsmrTrackPosition(prevActive.workId, prevActive.trackId, sec);
+      }
+    }
     asmrPlaySeqRef.current += 1;
+    asmrPendingResumeRef.current = null;
+    asmrSwappingSrcRef.current = true;
     const audio = asmrAudioRef.current;
     if (audio) {
       audio.pause();
       audio.removeAttribute('src');
       audio.load();
     }
+    asmrSwappingSrcRef.current = false;
+    asmrActiveRef.current = null;
     setAsmrActive(null);
     setAsmrPlaying(false);
     setAsmrLoading(false);
@@ -1572,31 +1687,34 @@ export default function App() {
     setAsmrSleepStopAfterTrack(false);
     setAsmrCues([]);
     setAsmrSubtitleTitle('');
-  }, []);
+  }, [getCapturableCurrentAsmrSec, persistAsmrTrackPosition]);
 
   const handleAddAsmr = useCallback(
     (item: PureAsmrItem) => {
-      const next = [item, ...pureAsmrList];
-      commitStore(animeList, seriesSources, calendarEvents, true, pureMangaList, next);
+      const snap = storeSnapshotRef.current;
+      const next = [item, ...snap.pureAsmrList];
+      commitStore(snap.animeList, snap.seriesSources, snap.calendarEvents, true, snap.pureMangaList, next);
       showToast(`已添加 ASMR《${item.title}》`);
     },
-    [animeList, seriesSources, calendarEvents, pureMangaList, pureAsmrList, commitStore, showToast]
+    [commitStore, showToast]
   );
 
   const handleUpdateAsmr = useCallback(
     (updated: PureAsmrItem, recordUndo = true) => {
-      const next = pureAsmrList.map((a) => (a.id === updated.id ? updated : a));
-      commitStore(animeList, seriesSources, calendarEvents, recordUndo, pureMangaList, next);
+      const snap = storeSnapshotRef.current;
+      const next = snap.pureAsmrList.map((a) => (a.id === updated.id ? updated : a));
+      commitStore(snap.animeList, snap.seriesSources, snap.calendarEvents, recordUndo, snap.pureMangaList, next);
     },
-    [animeList, seriesSources, calendarEvents, pureMangaList, pureAsmrList, commitStore]
+    [commitStore]
   );
 
   const handleBatchUpdateAsmr = useCallback(
     (updater: (prev: PureAsmrItem[]) => PureAsmrItem[], recordUndo = false) => {
-      const next = updater(pureAsmrList);
-      commitStore(animeList, seriesSources, calendarEvents, recordUndo, pureMangaList, next);
+      const snap = storeSnapshotRef.current;
+      const next = updater(snap.pureAsmrList);
+      commitStore(snap.animeList, snap.seriesSources, snap.calendarEvents, recordUndo, snap.pureMangaList, next);
     },
-    [animeList, seriesSources, calendarEvents, pureMangaList, pureAsmrList, commitStore]
+    [commitStore]
   );
 
   const handleDeleteAsmr = useCallback(
@@ -1638,54 +1756,131 @@ export default function App() {
   );
 
   const startPlayAsmrTrack = useCallback(
-    async (work: PureAsmrItem, track: AsmrTrackItem) => {
+    async (work: PureAsmrItem, track: AsmrTrackItem, options?: { resetPosition?: boolean }) => {
       const seq = ++asmrPlaySeqRef.current;
       const audio = asmrAudioRef.current;
       if (!audio) return;
 
+      // Capture & persist the outgoing card/track position BEFORE swapping audio src
+      const prevActive = asmrActiveRef.current;
+      const prevCaptureSec =
+        prevActive && (prevActive.workId !== work.id || prevActive.trackId !== track.id)
+          ? getCapturableCurrentAsmrSec(prevActive)
+          : null;
+
+      // Always read the latest work/track snapshot in case progress was updated recently
+      const freshWork = storeSnapshotRef.current.pureAsmrList.find((w) => w.id === work.id) || work;
+      const freshTrack = freshWork.tracks.find((t) => t.id === track.id) || track;
+      const audioTracks = freshWork.tracks.filter((t) => t.kind === 'audio');
+      const idx = audioTracks.findIndex((t) => t.id === freshTrack.id);
+
+      let resumeSec = 0;
+      if (!options?.resetPosition) {
+        const workMatchesTrack =
+          idx >= 0 &&
+          ((typeof freshWork.watchedTrackIdx === 'number' && freshWork.watchedTrackIdx === idx) ||
+            (freshWork.watchedTrackIdx === undefined && idx === 0));
+        const candidateSec =
+          (workMatchesTrack && typeof freshWork.lastPositionSec === 'number'
+            ? freshWork.lastPositionSec
+            : undefined) ??
+          (typeof freshTrack.lastPositionSec === 'number' ? freshTrack.lastPositionSec : 0);
+
+        const knownDuration = freshTrack.durationSec || 0;
+        if (
+          Number.isFinite(candidateSec) &&
+          candidateSec >= 0.5 &&
+          (!knownDuration || candidateSec < knownDuration - 1.5)
+        ) {
+          resumeSec = Math.round(candidateSec * 10) / 10;
+        }
+      }
+
+      // Atomically save outgoing track progress AND update incoming work's active track index/status
+      updatePureAsmrQuietly((prev) =>
+        prev.map((w) => {
+          let updated = w;
+          if (prevActive && prevCaptureSec !== null && w.id === prevActive.workId) {
+            const safePrevSec = Math.max(0, Math.round(prevCaptureSec * 10) / 10);
+            const prevAudioIdx = updated.tracks
+              .filter((t) => t.kind === 'audio')
+              .findIndex((t) => t.id === prevActive.trackId);
+            updated = {
+              ...updated,
+              watchedTrackIdx: prevAudioIdx >= 0 ? prevAudioIdx : updated.watchedTrackIdx,
+              lastPositionSec: safePrevSec,
+              tracks: updated.tracks.map((t) =>
+                t.id === prevActive.trackId ? { ...t, lastPositionSec: safePrevSec } : t
+              ),
+            };
+          }
+          if (w.id === freshWork.id) {
+            const nextStatus = updated.status === '想听' ? '收听中' : updated.status;
+            const nextIdx = idx >= 0 ? idx : updated.watchedTrackIdx;
+            updated = {
+              ...updated,
+              watchedTrackIdx: nextIdx,
+              lastPositionSec: resumeSec,
+              status: nextStatus,
+              tracks: options?.resetPosition
+                ? updated.tracks.map((t) => (t.id === freshTrack.id ? { ...t, lastPositionSec: 0 } : t))
+                : updated.tracks,
+              updatedAt: Date.now(),
+            };
+          }
+          return updated;
+        })
+      );
+
+      asmrPendingResumeRef.current =
+        resumeSec >= 0.5 ? { seq, trackId: freshTrack.id, targetSec: resumeSec } : null;
+      asmrLastProgressPersistAtRef.current = Date.now();
+      asmrActiveRef.current = { workId: freshWork.id, trackId: freshTrack.id };
       setAsmrLoading(true);
-      setAsmrActive({ workId: work.id, trackId: track.id });
-      setAsmrCurrentTime(0);
-      setAsmrDuration(track.durationSec || 0);
+      setAsmrActive({ workId: freshWork.id, trackId: freshTrack.id });
+      setAsmrCurrentTime(resumeSec);
+      setAsmrDuration(freshTrack.durationSec || 0);
       setAsmrCues([]);
       setAsmrSubtitleTitle('');
 
       try {
-        const playableUrl = await resolveAsmrPlayableAudioUrl(track, work.url);
+        const playableUrl = await resolveAsmrPlayableAudioUrl(freshTrack, freshWork.url);
         if (seq !== asmrPlaySeqRef.current) return;
         if (!playableUrl) {
+          asmrPendingResumeRef.current = null;
           setAsmrLoading(false);
           setAsmrPlaying(false);
           showToast('该音轨暂无可播放来源，请先下载到本地或编辑补充链接');
           return;
         }
 
+        asmrSwappingSrcRef.current = true;
         audio.src = playableUrl;
         audio.volume = asmrVolume;
         audio.muted = asmrMuted;
         audio.playbackRate = asmrPlaybackRate;
         audio.load();
+        asmrSwappingSrcRef.current = false;
 
-        const audioTracks = work.tracks.filter((t) => t.kind === 'audio');
-        const idx = audioTracks.findIndex((t) => t.id === track.id);
-        if (idx >= 0) {
-          const nextStatus = work.status === '想听' ? '收听中' : work.status;
-          if (work.watchedTrackIdx !== idx || work.status !== nextStatus) {
-            handleBatchUpdateAsmr(
-              (prev) =>
-                prev.map((w) =>
-                  w.id === work.id
-                    ? { ...w, watchedTrackIdx: idx, status: nextStatus, updatedAt: Date.now() }
-                    : w
-                ),
-              false
-            );
-          }
+        if (resumeSec >= 0.5 && audio.readyState >= 1) {
+          const d = audio.duration;
+          const target = Number.isFinite(d) && d > 0 && resumeSec >= d - 1.5 ? 0 : resumeSec;
+          audio.currentTime = target;
+          setAsmrCurrentTime(target);
+          asmrPendingResumeRef.current = null;
         }
 
         try {
           await audio.play();
           if (seq === asmrPlaySeqRef.current) {
+            if (asmrPendingResumeRef.current && asmrPendingResumeRef.current.seq === seq && audio.readyState >= 1) {
+              const d = audio.duration;
+              const rawTarget = asmrPendingResumeRef.current.targetSec;
+              const target = Number.isFinite(d) && d > 0 && rawTarget >= d - 1.5 ? 0 : rawTarget;
+              audio.currentTime = target;
+              setAsmrCurrentTime(target);
+              asmrPendingResumeRef.current = null;
+            }
             setAsmrPlaying(true);
             setAsmrLoading(false);
           }
@@ -1697,10 +1892,10 @@ export default function App() {
           }
         }
 
-        const matchedSub = findMatchingSubtitleTrack(work.tracks, track);
+        const matchedSub = findMatchingSubtitleTrack(freshWork.tracks, freshTrack);
         if (matchedSub) {
           try {
-            const subRaw = await loadAsmrSubtitleText(matchedSub, work.url);
+            const subRaw = await loadAsmrSubtitleText(matchedSub, freshWork.url);
             if (seq === asmrPlaySeqRef.current) {
               const parsed = parseSubtitleCues(subRaw);
               if (parsed.length > 0) {
@@ -1714,13 +1909,22 @@ export default function App() {
         }
       } catch (err) {
         if (seq === asmrPlaySeqRef.current) {
+          asmrSwappingSrcRef.current = false;
+          asmrPendingResumeRef.current = null;
           setAsmrLoading(false);
           setAsmrPlaying(false);
           showToast(`音频加载失败：${String(err)}`);
         }
       }
     },
-    [asmrVolume, asmrMuted, asmrPlaybackRate, handleBatchUpdateAsmr, showToast]
+    [
+      asmrVolume,
+      asmrMuted,
+      asmrPlaybackRate,
+      getCapturableCurrentAsmrSec,
+      updatePureAsmrQuietly,
+      showToast,
+    ]
   );
 
   const handleToggleAsmrPlay = useCallback(() => {
@@ -1740,7 +1944,7 @@ export default function App() {
   const handlePrevAsmrTrack = useCallback(() => {
     if (!activeAsmrWork || activeAsmrTrackIdx <= 0) return;
     const prev = activeAsmrAudioTracks[activeAsmrTrackIdx - 1];
-    if (prev) void startPlayAsmrTrack(activeAsmrWork, prev);
+    if (prev) void startPlayAsmrTrack(activeAsmrWork, prev, { resetPosition: true });
   }, [activeAsmrWork, activeAsmrAudioTracks, activeAsmrTrackIdx, startPlayAsmrTrack]);
 
   const handleNextAsmrTrack = useCallback(() => {
@@ -1748,16 +1952,24 @@ export default function App() {
       return;
     }
     const next = activeAsmrAudioTracks[activeAsmrTrackIdx + 1];
-    if (next) void startPlayAsmrTrack(activeAsmrWork, next);
+    if (next) void startPlayAsmrTrack(activeAsmrWork, next, { resetPosition: true });
   }, [activeAsmrWork, activeAsmrAudioTracks, activeAsmrTrackIdx, startPlayAsmrTrack]);
 
-  const handleSeekAsmr = useCallback((sec: number) => {
-    const audio = asmrAudioRef.current;
-    if (!audio) return;
-    const safeSec = Math.max(0, Number.isFinite(sec) ? sec : 0);
-    audio.currentTime = safeSec;
-    setAsmrCurrentTime(safeSec);
-  }, []);
+  const handleSeekAsmr = useCallback(
+    (sec: number) => {
+      const audio = asmrAudioRef.current;
+      if (!audio) return;
+      const safeSec = Math.max(0, Number.isFinite(sec) ? sec : 0);
+      asmrPendingResumeRef.current = null;
+      audio.currentTime = safeSec;
+      setAsmrCurrentTime(safeSec);
+      const active = asmrActiveRef.current;
+      if (active) {
+        persistAsmrTrackPosition(active.workId, active.trackId, safeSec);
+      }
+    },
+    [persistAsmrTrackPosition]
+  );
 
   const handleChangeAsmrVolume = useCallback((vol: number) => {
     const clamped = Math.min(1, Math.max(0, vol));
@@ -1830,6 +2042,10 @@ export default function App() {
 
   const handleAsmrAudioEnded = useCallback(() => {
     const audio = asmrAudioRef.current;
+    const finished = asmrActiveRef.current;
+    if (finished) {
+      persistAsmrTrackPosition(finished.workId, finished.trackId, 0);
+    }
     if (asmrSleepStopAfterTrack) {
       setAsmrSleepStopAfterTrack(false);
       setAsmrPlaying(false);
@@ -1848,7 +2064,7 @@ export default function App() {
     if (activeAsmrWork && activeAsmrTrackIdx >= 0 && activeAsmrTrackIdx < activeAsmrAudioTracks.length - 1) {
       const next = activeAsmrAudioTracks[activeAsmrTrackIdx + 1];
       if (next) {
-        void startPlayAsmrTrack(activeAsmrWork, next);
+        void startPlayAsmrTrack(activeAsmrWork, next, { resetPosition: true });
         return;
       }
     }
@@ -1859,6 +2075,7 @@ export default function App() {
     activeAsmrWork,
     activeAsmrTrackIdx,
     activeAsmrAudioTracks,
+    persistAsmrTrackPosition,
     startPlayAsmrTrack,
     showToast,
   ]);
@@ -2824,17 +3041,62 @@ export default function App() {
           ref={asmrAudioRef}
           preload="metadata"
           onLoadedMetadata={(e) => {
-            const d = e.currentTarget.duration;
+            const audioEl = e.currentTarget;
+            const d = audioEl.duration;
             if (Number.isFinite(d) && d > 0) setAsmrDuration(d);
+            const pending = asmrPendingResumeRef.current;
+            if (pending && pending.seq === asmrPlaySeqRef.current) {
+              const target =
+                Number.isFinite(d) && d > 0 && pending.targetSec >= d - 1.5 ? 0 : pending.targetSec;
+              audioEl.currentTime = target;
+              setAsmrCurrentTime(target);
+              asmrPendingResumeRef.current = null;
+            }
             setAsmrLoading(false);
           }}
-          onTimeUpdate={(e) => setAsmrCurrentTime(e.currentTarget.currentTime || 0)}
+          onTimeUpdate={(e) => {
+            const audioEl = e.currentTarget;
+            const pending = asmrPendingResumeRef.current;
+            if (pending && pending.seq === asmrPlaySeqRef.current) {
+              return;
+            }
+            const cur = audioEl.currentTime || 0;
+            setAsmrCurrentTime(cur);
+            const active = asmrActiveRef.current;
+            const now = Date.now();
+            if (active && cur >= 0.5 && now - asmrLastProgressPersistAtRef.current >= 3000) {
+              asmrLastProgressPersistAtRef.current = now;
+              persistAsmrTrackPosition(active.workId, active.trackId, cur);
+            }
+          }}
           onWaiting={() => setAsmrLoading(true)}
-          onCanPlay={() => setAsmrLoading(false)}
+          onCanPlay={(e) => {
+            const audioEl = e.currentTarget;
+            const pending = asmrPendingResumeRef.current;
+            if (pending && pending.seq === asmrPlaySeqRef.current) {
+              const d = audioEl.duration;
+              const target =
+                Number.isFinite(d) && d > 0 && pending.targetSec >= d - 1.5 ? 0 : pending.targetSec;
+              audioEl.currentTime = target;
+              setAsmrCurrentTime(target);
+              asmrPendingResumeRef.current = null;
+            }
+            setAsmrLoading(false);
+          }}
           onPlay={() => setAsmrPlaying(true)}
-          onPause={() => setAsmrPlaying(false)}
+          onPause={(e) => {
+            setAsmrPlaying(false);
+            if (asmrSwappingSrcRef.current) return;
+            const pending = asmrPendingResumeRef.current;
+            if (pending && pending.seq === asmrPlaySeqRef.current) return;
+            const active = asmrActiveRef.current;
+            if (active && !e.currentTarget.ended) {
+              persistAsmrTrackPosition(active.workId, active.trackId, e.currentTarget.currentTime || 0);
+            }
+          }}
           onEnded={handleAsmrAudioEnded}
           onError={() => {
+            asmrPendingResumeRef.current = null;
             setAsmrLoading(false);
             setAsmrPlaying(false);
           }}

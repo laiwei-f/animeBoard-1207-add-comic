@@ -340,6 +340,7 @@ export interface AsmrTrackItem {
   downloadedBytes?: number;
   totalBytes?: number;
   durationSec?: number;
+  lastPositionSec?: number;
   mime?: string;
   subtitleText?: string;
 }

@@ -278,7 +278,23 @@ const AsmrWorkCard: React.FC<AsmrWorkCardProps> = ({
   const subTracks = item.tracks.filter((t) => t.kind === 'subtitle');
   const downloadedAudioCount = audioTracks.filter((t) => Boolean(t.localPath)).length;
   const totalLocalBytes = item.tracks.reduce((acc, t) => acc + (t.downloadedBytes || 0), 0);
-  const firstAudioTrack = audioTracks[item.watchedTrackIdx || 0] || audioTracks[0];
+  const watchedIdx =
+    typeof item.watchedTrackIdx === 'number' &&
+    item.watchedTrackIdx >= 0 &&
+    item.watchedTrackIdx < audioTracks.length
+      ? item.watchedTrackIdx
+      : 0;
+  const firstAudioTrack = audioTracks[watchedIdx] || audioTracks[0];
+  const savedPosSec =
+    typeof item.lastPositionSec === 'number' && item.lastPositionSec >= 1
+      ? item.lastPositionSec
+      : typeof firstAudioTrack?.lastPositionSec === 'number' && firstAudioTrack.lastPositionSec >= 1
+      ? firstAudioTrack.lastPositionSec
+      : 0;
+  const hasResumeProgress = watchedIdx > 0 || savedPosSec >= 1;
+  const resumeTooltip = hasResumeProgress
+    ? `续播 #${watchedIdx + 1}${savedPosSec >= 1 ? ` · ${formatDurationSec(savedPosSec)}` : ''}`
+    : '立即播放';
   const hasCvs = Boolean(item.voiceActors && item.voiceActors.length > 0);
   const hasTags = Boolean(item.tags && item.tags.length > 0);
   const isFavorited = isAsmrFavorited(item);
@@ -370,7 +386,7 @@ const AsmrWorkCard: React.FC<AsmrWorkCardProps> = ({
                 ? 'bg-violet-600 text-white opacity-100'
                 : 'bg-zinc-900/85 hover:bg-violet-600 text-white opacity-0 group-hover:opacity-100'
             }`}
-            title={isWorkPlaying ? '暂停播放' : '立即播放'}
+            title={isWorkPlaying ? '暂停播放' : resumeTooltip}
           >
             {isWorkPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
           </button>
@@ -462,9 +478,10 @@ const AsmrWorkCard: React.FC<AsmrWorkCardProps> = ({
         {/* Tracks & Actions Footer */}
         <div className="pt-1.5 border-t border-zinc-100 space-y-1.5">
           <div className="flex items-center justify-between text-[11px] text-zinc-500 font-mono-num">
-            <span>
+            <span className="truncate">
               {audioTracks.length} 音轨
               {subTracks.length > 0 ? ` · ${subTracks.length} 字幕` : ''}
+              {!isCompactCard && savedPosSec >= 1 ? ` · ${formatDurationSec(savedPosSec)}` : ''}
             </span>
             <span className="truncate max-w-[110px]">
               {totalLocalBytes > 0
@@ -478,6 +495,7 @@ const AsmrWorkCard: React.FC<AsmrWorkCardProps> = ({
               <button
                 type="button"
                 onClick={() => onPlayOrToggle(item, firstAudioTrack)}
+                title={isWorkPlaying ? '暂停播放' : resumeTooltip}
                 className={`inline-flex items-center gap-1 ${
                   isCompactCard ? 'px-2 py-1' : 'px-2.5 py-1'
                 } rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
@@ -494,7 +512,7 @@ const AsmrWorkCard: React.FC<AsmrWorkCardProps> = ({
                 ) : (
                   <>
                     <Play className="w-3 h-3" />
-                    <span>{item.watchedTrackIdx ? `续播 #${item.watchedTrackIdx + 1}` : '试听'}</span>
+                    <span>{hasResumeProgress ? `续播 #${watchedIdx + 1}` : '试听'}</span>
                   </>
                 )}
               </button>
@@ -2588,6 +2606,14 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                                         <span>{formatDurationSec(trk.durationSec)}</span>
                                       </>
                                     ) : null}
+                                    {isAudio && typeof trk.lastPositionSec === 'number' && trk.lastPositionSec >= 1 && (
+                                      <>
+                                        <span>·</span>
+                                        <span className="text-violet-600 font-medium">
+                                          已播 {formatDurationSec(trk.lastPositionSec)}
+                                        </span>
+                                      </>
+                                    )}
                                     {sizeLabel && (
                                       <>
                                         <span>·</span>
@@ -2630,7 +2656,11 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                                     ) : (
                                       <>
                                         <Play className="w-3 h-3" />
-                                        <span>播放</span>
+                                        <span>
+                                          {typeof trk.lastPositionSec === 'number' && trk.lastPositionSec >= 1
+                                            ? '续播'
+                                            : '播放'}
+                                        </span>
                                       </>
                                     )}
                                   </button>
