@@ -643,6 +643,29 @@ export function flushPendingStoreWrite(): void {
   }
 }
 
+export async function flushAndPersistStoreToDisk(snapshot?: TrackerStore): Promise<void> {
+  if (snapshot) {
+    writeStoreNow(snapshot);
+  } else {
+    flushPendingStoreWrite();
+  }
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  try {
+    let json = '';
+    if (snapshot) {
+      json = JSON.stringify({ ...snapshot, savedAt: Date.now() });
+    } else {
+      json = localStorage.getItem(STORAGE_KEY) || '';
+    }
+    if (json) {
+      await invoke('cmd_save_data', { json });
+    }
+  } catch {
+    // ignore disk flush error
+  }
+}
+
 export async function wipeAllDataStorage(): Promise<void> {
   const emptyPayload = JSON.stringify({
     animeList: [],

@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronRight,
   Download,
+  Eraser,
   FolderOpen,
   FolderSync,
   Laptop,
@@ -65,6 +66,7 @@ interface SidebarProps {
   onSelectPureManga: () => void;
   onOpenSourceManager: () => void;
   onOpenLocalSettings: () => void;
+  onOpenCacheClean: () => void;
   onExport: () => void;
   onExportZip: () => void;
   onImportFile: (file: File) => void;
@@ -101,6 +103,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectPureManga,
   onOpenSourceManager,
   onOpenLocalSettings,
+  onOpenCacheClean,
   onExport,
   onExportZip,
   onImportFile,
@@ -678,6 +681,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
             >
               <FolderSync className="w-3.5 h-3.5 shrink-0 text-blue-600" />
               <span className="truncate">更改目录</span>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenCacheClean}
+              className="col-span-2 flex items-center justify-center gap-1.5 px-2 py-1.5 mt-0.5 rounded-md text-xs text-teal-700 bg-teal-50/75 hover:bg-teal-100/80 border border-teal-200/75 font-medium transition-colors"
+              title="查看 WebView2Data 缓存占用并一键清理释放空间（不删除番剧与封面）"
+            >
+              <Eraser className="w-3.5 h-3.5 shrink-0 text-teal-600" />
+              <span className="truncate">一键清理缓存</span>
             </button>
           </div>
 

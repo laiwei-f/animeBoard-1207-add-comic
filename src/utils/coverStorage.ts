@@ -481,6 +481,19 @@ export async function fetchRemoteImageObjectUrl(
   }
 }
 
+export function clearRuntimeCoverPreviewCache(): number {
+  const count = remotePreviewObjectUrlCache.size;
+  for (const url of remotePreviewObjectUrlCache.values()) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore
+    }
+  }
+  remotePreviewObjectUrlCache.clear();
+  return count;
+}
+
 export async function cacheRemoteCoverLocally(
   coverId: string,
   remoteUrl: string,

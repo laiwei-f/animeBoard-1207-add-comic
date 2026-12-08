@@ -15,6 +15,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 const DATA_FILE_NAME: &str = "anime_tracker_data.json";
 const NETWORK_CFG_NAME: &str = "network_config.json";
 const STORAGE_CFG_NAME: &str = "storage_dir.txt";
+const PENDING_CACHE_CLEAN_FILE: &str = ".pending_webview_clean";
 const PORTABLE_FOLDER_NAME: &str = "AnimeTrackerData";
 #[allow(dead_code)]
 const APP_IDENTIFIER: &str = "com.animetracker.pro";
@@ -431,12 +432,12 @@ fn read_network_config_from_path(path: &Path) -> Option<NetworkConfig> {
     serde_json::from_str::<NetworkConfig>(&raw).ok()
 }
 
-fn resolve_startup_instance_base_dir() -> Option<PathBuf> {
+fn resolve_startup_instance_base_with_mode() -> Option<(PathBuf, bool)> {
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {
             let portable_dir = exe_dir.join(PORTABLE_FOLDER_NAME);
             if is_dir_writable(&portable_dir) {
-                return Some(portable_dir);
+                return Some((portable_dir, true));
             }
         }
     }
@@ -447,10 +448,295 @@ fn resolve_startup_instance_base_dir() -> Option<PathBuf> {
             .join(APP_IDENTIFIER)
             .join("versions")
             .join(format!("v{}", env!("CARGO_PKG_VERSION")));
-        return Some(ver_dir);
+        return Some((ver_dir, false));
     }
 
     None
+}
+
+fn resolve_startup_instance_base_dir() -> Option<PathBuf> {
+    resolve_startup_instance_base_with_mode().map(|(p, _)| p)
+}
+
+fn resolve_startup_storage_dir() -> Option<PathBuf> {
+    let (base, is_portable) = resolve_startup_instance_base_with_mode()?;
+    if let Ok(custom_dir) = fs::read_to_string(base.join(STORAGE_CFG_NAME)) {
+        let custom = custom_dir.trim();
+        if !custom.is_empty() {
+            return Some(PathBuf::from(custom));
+        }
+    }
+    if is_portable {
+        Some(base)
+    } else {
+        Some(base.join("data"))
+    }
+}
+
+fn dir_size_bytes(root: &Path) -> u64 {
+    if !root.exists() {
+        return 0;
+    }
+    if let Ok(meta) = fs::symlink_metadata(root) {
+        if meta.file_type().is_symlink() {
+            return 0;
+        }
+        if meta.is_file() {
+            return meta.len();
+        }
+    }
+    let mut total: u64 = 0;
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    total
+}
+
+fn remove_dir_best_effort_inner(dir: &Path, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        let _ = fs::remove_file(dir);
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(em) = fs::symlink_metadata(&p) {
+                if em.file_type().is_symlink() || !em.is_dir() {
+                    let _ = fs::remove_file(&p);
+                } else {
+                    remove_dir_best_effort_inner(&p, depth + 1);
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir(dir);
+}
+
+fn remove_dir_best_effort(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    if fs::remove_dir_all(path).is_err() {
+        remove_dir_best_effort_inner(path, 0);
+    }
+}
+
+fn collect_chromium_cache_targets(data_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut dirs_to_clean: Vec<PathBuf> = Vec::new();
+    let mut files_to_clean: Vec<PathBuf> = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+    let mut push_dir = |p: PathBuf| {
+        if p.exists() && seen.insert(p.clone()) {
+            dirs_to_clean.push(p);
+        }
+    };
+
+    let mut base_roots: Vec<PathBuf> = Vec::new();
+    if data_root.exists() {
+        base_roots.push(data_root.to_path_buf());
+    }
+    let eb_root = data_root.join("EBWebView");
+    if eb_root.exists() {
+        base_roots.push(eb_root);
+    }
+
+    let root_cache_rel_dirs: &[&[&str]] = &[
+        &["ShaderCache"],
+        &["GrShaderCache"],
+        &["GraphiteDawnCache"],
+        &["DawnGraphiteCache"],
+        &["DawnWebGPUCache"],
+        &["Crashpad", "reports"],
+        &["Crashpad", "pending"],
+    ];
+
+    let profile_cache_rel_dirs: &[&[&str]] = &[
+        &["Cache"],
+        &["Code Cache"],
+        &["GPUCache"],
+        &["DawnGraphiteCache"],
+        &["DawnWebGPUCache"],
+        &["GrShaderCache"],
+        &["ShaderCache"],
+        &["GraphiteDawnCache"],
+        &["Media Cache"],
+        &["Service Worker", "CacheStorage"],
+        &["Service Worker", "ScriptCache"],
+    ];
+
+    for base in base_roots {
+        for rel in root_cache_rel_dirs {
+            let mut p = base.clone();
+            for seg in *rel {
+                p.push(*seg);
+            }
+            push_dir(p);
+        }
+
+        if let Ok(entries) = fs::read_dir(&base) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if p.is_file() && name.starts_with("BrowserMetrics") && name.ends_with(".pma") {
+                    files_to_clean.push(p);
+                }
+            }
+        }
+
+        let mut profile_roots: Vec<PathBuf> = vec![base.clone()];
+        if let Ok(entries) = fs::read_dir(&base) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name == "Default"
+                        || name == "Guest Profile"
+                        || name == "System Profile"
+                        || name.starts_with("Profile ")
+                    {
+                        profile_roots.push(p);
+                    }
+                }
+            }
+        }
+
+        for prof in profile_roots {
+            for rel in profile_cache_rel_dirs {
+                let mut p = prof.clone();
+                for seg in *rel {
+                    p.push(*seg);
+                }
+                push_dir(p);
+            }
+        }
+    }
+
+    (dirs_to_clean, files_to_clean)
+}
+
+fn measure_chromium_user_data_cache_bytes(data_root: &Path) -> u64 {
+    let (dirs, files) = collect_chromium_cache_targets(data_root);
+    let mut total: u64 = 0;
+    for d in dirs {
+        total = total.saturating_add(dir_size_bytes(&d));
+    }
+    for f in files {
+        if let Ok(meta) = fs::symlink_metadata(&f) {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn clean_chromium_user_data_caches(data_root: &Path) {
+    let (dirs, files) = collect_chromium_cache_targets(data_root);
+    for d in dirs {
+        remove_dir_best_effort(&d);
+    }
+    for f in files {
+        let _ = fs::remove_file(&f);
+    }
+}
+
+fn clean_clean_browser_profiles(storage_dir: &Path) {
+    let root = storage_dir.join("CleanBrowserProfile");
+    if !root.exists() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                clean_chromium_user_data_caches(&p);
+            }
+        }
+    }
+}
+
+fn measure_clean_browser_profiles_cache_bytes(storage_dir: &Path) -> u64 {
+    let root = storage_dir.join("CleanBrowserProfile");
+    if !root.exists() {
+        return 0;
+    }
+    let mut total: u64 = 0;
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total = total.saturating_add(measure_chromium_user_data_cache_bytes(&p));
+            }
+        }
+    }
+    total
+}
+
+fn execute_webview_clean_on_disk(storage_dir: &Path, mode: &str) -> bool {
+    let webview_dir = storage_dir.join("WebView2Data");
+    if mode == "full_reset" {
+        remove_dir_best_effort(&webview_dir);
+        clean_clean_browser_profiles(storage_dir);
+        !webview_dir.exists()
+    } else {
+        clean_chromium_user_data_caches(&webview_dir);
+        clean_clean_browser_profiles(storage_dir);
+        measure_chromium_user_data_cache_bytes(&webview_dir) == 0
+    }
+}
+
+fn apply_startup_pending_webview_clean() {
+    let Some(storage_dir) = resolve_startup_storage_dir() else {
+        return;
+    };
+    let marker = storage_dir.join(PENDING_CACHE_CLEAN_FILE);
+    if !marker.exists() {
+        return;
+    }
+    let mode = fs::read_to_string(&marker)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let _ = fs::remove_file(&marker);
+
+    let effective_mode = if mode == "full_reset" {
+        "full_reset"
+    } else {
+        "cache_only"
+    };
+
+    for attempt in 0..8 {
+        if execute_webview_clean_on_disk(&storage_dir, effective_mode) {
+            break;
+        }
+        if attempt < 7 {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
 }
 
 fn find_startup_network_config() -> NetworkConfig {
@@ -1494,6 +1780,117 @@ async fn cmd_change_storage_dir(app: tauri::AppHandle, new_dir: String) -> Resul
     let cfg_path = storage_cfg_path(&app)?;
     fs::write(&cfg_path, trimmed.as_bytes()).map_err(|e| format!("保存存储路径配置失败: {e}"))?;
     Ok(target_dir.to_string_lossy().to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheStatsResult {
+    pub storage_dir: String,
+    pub webview_bytes: u64,
+    pub webview_cache_bytes: u64,
+    pub browser_profile_bytes: u64,
+    pub browser_cache_bytes: u64,
+    pub covers_bytes: u64,
+    pub cleanable_cache_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheClearResult {
+    pub mode: String,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub freed_bytes: u64,
+    pub pending_restart: bool,
+}
+
+#[tauri::command]
+async fn cmd_get_cache_stats(app: tauri::AppHandle) -> Result<CacheStatsResult, String> {
+    let dir = resolve_storage_dir(&app)?;
+    let webview_dir = dir.join("WebView2Data");
+    let browser_dir = dir.join("CleanBrowserProfile");
+    let covers_dir = dir.join("manga_covers");
+
+    let webview_bytes = dir_size_bytes(&webview_dir);
+    let webview_cache_bytes = measure_chromium_user_data_cache_bytes(&webview_dir);
+    let browser_profile_bytes = dir_size_bytes(&browser_dir);
+    let browser_cache_bytes = measure_clean_browser_profiles_cache_bytes(&dir);
+    let covers_bytes = dir_size_bytes(&covers_dir);
+    let cleanable_cache_bytes = webview_cache_bytes.saturating_add(browser_cache_bytes);
+
+    Ok(CacheStatsResult {
+        storage_dir: dir.to_string_lossy().to_string(),
+        webview_bytes,
+        webview_cache_bytes,
+        browser_profile_bytes,
+        browser_cache_bytes,
+        covers_bytes,
+        cleanable_cache_bytes,
+    })
+}
+
+#[tauri::command]
+async fn cmd_clear_webview_cache(
+    app: tauri::AppHandle,
+    mode: Option<String>,
+    restart_now: Option<bool>,
+) -> Result<CacheClearResult, String> {
+    let dir = resolve_storage_dir(&app)?;
+    let clean_mode = if mode.as_deref() == Some("full_reset") {
+        "full_reset"
+    } else {
+        "cache_only"
+    };
+    let will_restart = restart_now.unwrap_or(false);
+
+    let webview_dir = dir.join("WebView2Data");
+    let before_bytes = if clean_mode == "full_reset" {
+        dir_size_bytes(&webview_dir).saturating_add(measure_clean_browser_profiles_cache_bytes(&dir))
+    } else {
+        measure_chromium_user_data_cache_bytes(&webview_dir)
+            .saturating_add(measure_clean_browser_profiles_cache_bytes(&dir))
+    };
+
+    let marker = dir.join(PENDING_CACHE_CLEAN_FILE);
+
+    if clean_mode == "full_reset" {
+        clean_clean_browser_profiles(&dir);
+        fs::write(&marker, b"full_reset")
+            .map_err(|e| format!("写入缓存重置标记失败: {e}"))?;
+        let after_bytes =
+            dir_size_bytes(&webview_dir).saturating_add(measure_clean_browser_profiles_cache_bytes(&dir));
+        let freed_bytes = before_bytes.saturating_sub(after_bytes);
+        return Ok(CacheClearResult {
+            mode: clean_mode.to_string(),
+            before_bytes,
+            after_bytes,
+            freed_bytes,
+            pending_restart: true,
+        });
+    }
+
+    clean_chromium_user_data_caches(&webview_dir);
+    clean_clean_browser_profiles(&dir);
+
+    let after_bytes = measure_chromium_user_data_cache_bytes(&webview_dir)
+        .saturating_add(measure_clean_browser_profiles_cache_bytes(&dir));
+    let freed_bytes = before_bytes.saturating_sub(after_bytes);
+    let needs_restart = will_restart || after_bytes > 0;
+
+    if needs_restart {
+        fs::write(&marker, b"cache_only")
+            .map_err(|e| format!("写入待清理标记失败: {e}"))?;
+    } else if marker.exists() {
+        let _ = fs::remove_file(&marker);
+    }
+
+    Ok(CacheClearResult {
+        mode: clean_mode.to_string(),
+        before_bytes,
+        after_bytes,
+        freed_bytes,
+        pending_restart: needs_restart,
+    })
 }
 
 #[tauri::command]
@@ -2850,6 +3247,7 @@ async fn cmd_open_in_browser(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    apply_startup_pending_webview_clean();
     apply_startup_network_args();
 
     tauri::Builder::default()
@@ -2879,6 +3277,8 @@ pub fn run() {
             cmd_get_storage_dir,
             cmd_open_storage_dir,
             cmd_change_storage_dir,
+            cmd_get_cache_stats,
+            cmd_clear_webview_cache,
             cmd_get_network_config,
             cmd_save_network_config,
             cmd_detect_windows_proxy,

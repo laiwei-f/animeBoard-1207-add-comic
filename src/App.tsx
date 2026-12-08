@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { AnimeFormModal, type AnimeFormInitialPreset } from './components/AnimeFormModal';
 import { BookshelfView } from './components/BookshelfView';
+import { CacheCleanModal } from './components/CacheCleanModal';
 import { CalendarModal } from './components/CalendarModal';
 import { GridCardView } from './components/GridCardView';
 import { InspectorPanel, type InspectorTab } from './components/InspectorPanel';
@@ -90,6 +91,7 @@ import {
   toggleSourceVolumeRead,
 } from './utils/series';
 import {
+  flushAndPersistStoreToDisk,
   flushPendingStoreWrite,
   getDefaultAnimeList,
   getDefaultCalendarEvents,
@@ -283,6 +285,7 @@ export default function App() {
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [isAppFullscreen, setIsAppFullscreen] = useState(false);
   const [localSettingsOpen, setLocalSettingsOpen] = useState(false);
+  const [cacheCleanOpen, setCacheCleanOpen] = useState(false);
   const [wipeOpen, setWipeOpen] = useState(false);
 
   // In-App Confirmations & Import Prompt
@@ -1458,6 +1461,7 @@ export default function App() {
               setSourceEditorState({ open: true, seriesScope: null, editSourceId: null })
             }
             onOpenLocalSettings={() => setLocalSettingsOpen(true)}
+            onOpenCacheClean={() => setCacheCleanOpen(true)}
             onExport={() => void handleExport()}
             onExportZip={() => void handleExportZip()}
             onImportFile={(file) => void handleImportFile(file)}
@@ -1539,6 +1543,10 @@ export default function App() {
               onOpenLocalSettings={() => {
                 setMobileSidebarOpen(false);
                 setLocalSettingsOpen(true);
+              }}
+              onOpenCacheClean={() => {
+                setMobileSidebarOpen(false);
+                setCacheCleanOpen(true);
               }}
               onExport={() => void handleExport()}
               onExportZip={() => void handleExportZip()}
@@ -2531,6 +2539,21 @@ export default function App() {
           setOpenerCfg(next);
           localStorage.setItem(OPENER_KEY, JSON.stringify(next));
         }}
+        onOpenCacheClean={() => setCacheCleanOpen(true)}
+        onToast={showToast}
+      />
+
+      <CacheCleanModal
+        open={cacheCleanOpen}
+        onClose={() => setCacheCleanOpen(false)}
+        onFlushBeforeRestart={() =>
+          flushAndPersistStoreToDisk({
+            animeList,
+            seriesSources,
+            calendarEvents,
+            pureMangaList,
+          })
+        }
         onToast={showToast}
       />
 

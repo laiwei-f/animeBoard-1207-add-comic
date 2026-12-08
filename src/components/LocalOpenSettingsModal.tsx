@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   AppWindow,
   Download,
+  Eraser,
   FolderOpen,
   Globe,
   RefreshCw,
@@ -54,6 +55,7 @@ interface LocalOpenSettingsModalProps {
   onChangeMode: (mode: string) => void;
   openerCfg: OpenerConfig;
   onChangeOpenerCfg: (next: OpenerConfig) => void;
+  onOpenCacheClean?: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -64,6 +66,7 @@ export const LocalOpenSettingsModal: React.FC<LocalOpenSettingsModalProps> = ({
   onChangeMode,
   openerCfg,
   onChangeOpenerCfg,
+  onOpenCacheClean,
   onToast,
 }) => {
   const invoke = getTauriInvoke();
@@ -685,6 +688,31 @@ export const LocalOpenSettingsModal: React.FC<LocalOpenSettingsModalProps> = ({
               </button>
             </div>
           </div>
+
+          {onOpenCacheClean && (
+            <div className="border border-teal-200/90 rounded-xl p-4 bg-teal-50/40 flex items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="font-semibold text-zinc-900 flex items-center gap-1.5">
+                  <Eraser className="w-4 h-4 text-teal-600" />
+                  <span>WebView2 与浏览器缓存清理</span>
+                </div>
+                <p className="text-[11px] text-zinc-500">
+                  查看 WebView2Data 占用并一键释放网页缓存与着色器缓存（不删书库与封面）
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenCacheClean();
+                }}
+                className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 bg-teal-600 text-white font-medium rounded-lg hover:bg-teal-700"
+              >
+                <Eraser className="w-3.5 h-3.5" />
+                <span>打开清理工具</span>
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="px-6 py-3 border-t border-zinc-200 flex justify-end bg-zinc-50/70 rounded-b-2xl">
