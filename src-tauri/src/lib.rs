@@ -686,6 +686,7 @@ fn mime_for_cover_ext(ext: &str) -> &'static str {
         "webp" => "image/webp",
         "gif" => "image/gif",
         "avif" => "image/avif",
+        "bmp" => "image/bmp",
         _ => "image/jpeg",
     }
 }
@@ -769,11 +770,657 @@ fn detect_image_ext_from_bytes(bytes: &[u8]) -> Option<&'static str> {
     }
     if bytes.len() >= 12
         && &bytes[4..8] == b"ftyp"
-        && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis")
+        && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis" || &bytes[8..12] == b"mif1")
     {
         return Some("avif");
     }
+    if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        return Some("bmp");
+    }
     None
+}
+
+static TMP_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn next_temp_file_path(dir: &Path, prefix: &str) -> PathBuf {
+    let seq = TMP_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dir.join(format!(".tmp_{prefix}_{}_{}.bin", std::process::id(), seq))
+}
+
+fn resolve_effective_network_for_curl(base_dir: Option<&Path>) -> (Option<String>, bool) {
+    let net_cfg = base_dir
+        .and_then(|d| read_network_config_from_path(&d.join(NETWORK_CFG_NAME)))
+        .unwrap_or_else(find_startup_network_config);
+
+    let effective_proxy = sanitize_proxy_arg(&net_cfg.proxy_server).or_else(|| {
+        let (enabled, sys_server, _) = read_windows_registry_proxy();
+        if enabled {
+            normalize_windows_proxy_url(&sys_server)
+        } else {
+            None
+        }
+    });
+
+    (effective_proxy, net_cfg.ignore_cert_errors)
+}
+
+fn build_curl_base_command(
+    proxy: Option<&str>,
+    ignore_cert_errors: bool,
+    max_filesize: &str,
+) -> Command {
+    let curl_bin = if cfg!(target_os = "windows") {
+        "curl.exe"
+    } else {
+        "curl"
+    };
+    let mut cmd = Command::new(curl_bin);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.arg("--ssl-no-revoke");
+    }
+    if ignore_cert_errors {
+        cmd.arg("-k");
+    }
+    cmd.args([
+        "--max-time",
+        "15",
+        "--max-filesize",
+        max_filesize,
+        "-A",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+    ]);
+    if let Some(p) = proxy {
+        cmd.args(["--proxy", p]);
+    }
+    cmd
+}
+
+fn fetch_remote_image_bytes(
+    image_url: &str,
+    page_url: &str,
+    tmp_dir: &Path,
+    base_dir: Option<&Path>,
+    prefix: &str,
+) -> Result<(&'static str, Vec<u8>), String> {
+    let img_trimmed = image_url.trim();
+    let img_parsed: tauri::Url = img_trimmed
+        .parse()
+        .map_err(|_| "图片网址格式不正确".to_string())?;
+    let scheme = img_parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("仅支持 http/https 图片地址".to_string());
+    }
+
+    let (proxy, ignore_cert) = resolve_effective_network_for_curl(base_dir);
+    let img_origin = img_parsed.origin().ascii_serialization();
+    let page_trimmed = page_url.trim();
+    let page_lower = page_trimmed.to_ascii_lowercase();
+    let valid_page = page_lower.starts_with("http://") || page_lower.starts_with("https://");
+
+    let mut referer_attempts: Vec<Option<String>> = Vec::new();
+    if valid_page {
+        referer_attempts.push(Some(page_trimmed.to_string()));
+    }
+    if !img_origin.is_empty()
+        && img_origin != "null"
+        && (!valid_page || !page_trimmed.starts_with(&img_origin))
+    {
+        referer_attempts.push(Some(format!("{img_origin}/")));
+    }
+    referer_attempts.push(None);
+
+    let mut last_err = String::from("远程封面下载返回异常状态");
+
+    for ref_opt in referer_attempts {
+        let tmp_path = next_temp_file_path(tmp_dir, prefix);
+        let _guard = TempFileGuard(tmp_path.clone());
+
+        let mut cmd = build_curl_base_command(proxy.as_deref(), ignore_cert, "8388608");
+        cmd.args([
+            "-fsSL",
+            "-H",
+            "Accept: image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        ]);
+        if let Some(ref referer) = ref_opt {
+            cmd.args(["-e", referer.as_str()]);
+        }
+        cmd.arg("-o").arg(&tmp_path).arg(img_trimmed);
+
+        match cmd.output() {
+            Ok(out) if out.status.success() => match fs::read(&tmp_path) {
+                Ok(bytes) if !bytes.is_empty() && bytes.len() <= 8 * 1024 * 1024 => {
+                    if let Some(ext) = detect_image_ext_from_bytes(&bytes) {
+                        return Ok((ext, bytes));
+                    }
+                    last_err = "目标链接返回的不是受支持的图片格式".to_string();
+                }
+                Ok(_) => {
+                    last_err = "下载的封面体积无效".to_string();
+                }
+                Err(e) => {
+                    last_err = format!("读取临时封面文件失败: {e}");
+                }
+            },
+            Ok(_) => {
+                last_err = "远程封面下载返回异常状态".to_string();
+            }
+            Err(e) => {
+                last_err = format!("下载远程封面失败: {e}");
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
+#[tauri::command]
+async fn cmd_fetch_remote_image(
+    app: tauri::AppHandle,
+    image_url: String,
+    page_url: String,
+) -> Result<MangaCoverPayload, String> {
+    let base_dir = resolve_storage_dir(&app).ok();
+    let tmp_dir = base_dir
+        .clone()
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = fs::create_dir_all(&tmp_dir);
+    let (ext, bytes) = fetch_remote_image_bytes(
+        &image_url,
+        &page_url,
+        &tmp_dir,
+        base_dir.as_deref(),
+        "preview_img",
+    )?;
+    Ok(MangaCoverPayload {
+        mime: mime_for_cover_ext(ext).to_string(),
+        data: bytes,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MangaPreviewResult {
+    pub ok: bool,
+    pub url: String,
+    pub title: String,
+    pub author: String,
+    pub image_url: String,
+    pub description: String,
+    pub site_name: String,
+    pub error: String,
+}
+
+fn decode_html_entities_simple(input: &str) -> String {
+    let mut s = input
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'");
+
+    // Numeric HTML entities &#123; and &#x1a;
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(pos) = rest.find("&#") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        if let Some(semi) = after.find(';') {
+            if semi > 0 && semi <= 10 {
+                let code_str = &after[..semi];
+                let parsed_code = if let Some(hex) =
+                    code_str.strip_prefix('x').or_else(|| code_str.strip_prefix('X'))
+                {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    code_str.parse::<u32>().ok()
+                };
+                if let Some(ch) = parsed_code.and_then(char::from_u32) {
+                    out.push(ch);
+                    rest = &after[semi + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push_str("&#");
+        rest = after;
+    }
+    out.push_str(rest);
+    s = out;
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_tag_attrs_simple(tag: &str) -> std::collections::HashMap<String, String> {
+    let mut attrs = std::collections::HashMap::new();
+    let bytes = tag.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    // Skip "<tagname"
+    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+        i += 1;
+    }
+
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/' || bytes[i] == b'>') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let name_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let name = tag[name_start..i].to_ascii_lowercase();
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let val = if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let v_start = i;
+                while i < len && bytes[i] != q {
+                    i += 1;
+                }
+                let slice = &tag[v_start..i];
+                if i < len {
+                    i += 1;
+                }
+                slice
+            } else {
+                let v_start = i;
+                while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                &tag[v_start..i]
+            };
+            if !name.is_empty() {
+                attrs.insert(name, decode_html_entities_simple(val));
+            }
+        } else if !name.is_empty() {
+            attrs.insert(name, String::new());
+        }
+    }
+
+    attrs
+}
+
+fn resolve_candidate_url_with_base(raw: &str, base: &tauri::Url) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data:") || lower.starts_with("javascript:") || lower.starts_with("blob:") {
+        return None;
+    }
+    let joined = base.join(trimmed).ok()?;
+    let sch = joined.scheme().to_ascii_lowercase();
+    if sch == "http" || sch == "https" {
+        Some(joined.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_html_preview_metadata(html: &str, page_url: &tauri::Url) -> (String, String, String, String, String) {
+    let lower = html.to_ascii_lowercase();
+    let mut meta_map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<meta") {
+        let start = pos + rel;
+        let after_kw = start + 5;
+        if after_kw < lower.len() {
+            let next_b = lower.as_bytes()[after_kw];
+            if next_b.is_ascii_whitespace() || next_b == b'>' {
+                if let Some(end_rel) = lower[start..].find('>') {
+                    let tag = &html[start..=start + end_rel];
+                    let attrs = parse_tag_attrs_simple(tag);
+                    let key = attrs
+                        .get("property")
+                        .or_else(|| attrs.get("name"))
+                        .or_else(|| attrs.get("itemprop"))
+                        .cloned()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let content = attrs.get("content").cloned().unwrap_or_default();
+                    if !key.is_empty() && !content.is_empty() {
+                        meta_map.entry(key).or_default().push(content);
+                    }
+                    pos = start + end_rel + 1;
+                    continue;
+                }
+            }
+        }
+        pos = after_kw;
+    }
+
+    let first_meta = |keys: &[&str]| -> String {
+        for k in keys {
+            if let Some(vals) = meta_map.get(*k) {
+                if let Some(v) = vals.first() {
+                    let t = v.trim();
+                    if !t.is_empty() {
+                        return t.to_string();
+                    }
+                }
+            }
+        }
+        String::new()
+    };
+
+    let mut title = first_meta(&["og:title", "twitter:title", "dc:title"]);
+    if title.is_empty() {
+        if let Some(t_start) = lower.find("<title") {
+            if let Some(gt) = lower[t_start..].find('>') {
+                let inner_start = t_start + gt + 1;
+                if let Some(t_end) = lower[inner_start..].find("</title>") {
+                    title = decode_html_entities_simple(&html[inner_start..inner_start + t_end]);
+                }
+            }
+        }
+    }
+
+    let site_name = {
+        let m = first_meta(&["og:site_name", "application-name"]);
+        if !m.is_empty() {
+            m
+        } else {
+            page_url
+                .host_str()
+                .unwrap_or("")
+                .trim_start_matches("www.")
+                .to_string()
+        }
+    };
+    let description = first_meta(&["og:description", "twitter:description", "description"]);
+    let author = first_meta(&[
+        "author",
+        "og:book:author",
+        "book:author",
+        "article:author",
+        "dc:creator",
+    ]);
+
+    let mut image_url = String::new();
+    for k in [
+        "og:image:secure_url",
+        "og:image:url",
+        "og:image",
+        "twitter:image:src",
+        "twitter:image",
+        "image",
+    ] {
+        if let Some(vals) = meta_map.get(k) {
+            for v in vals {
+                if let Some(resolved) = resolve_candidate_url_with_base(v, page_url) {
+                    image_url = resolved;
+                    break;
+                }
+            }
+        }
+        if !image_url.is_empty() {
+            break;
+        }
+    }
+
+    if image_url.is_empty() {
+        let mut ipos = 0;
+        let mut best_score: i32 = 0;
+        let mut scanned = 0;
+        while let Some(rel) = lower[ipos..].find("<img") {
+            if scanned >= 100 {
+                break;
+            }
+            let start = ipos + rel;
+            let after_kw = start + 4;
+            if after_kw < lower.len()
+                && (lower.as_bytes()[after_kw].is_ascii_whitespace()
+                    || lower.as_bytes()[after_kw] == b'>')
+            {
+                if let Some(end_rel) = lower[start..].find('>') {
+                    scanned += 1;
+                    let tag = &html[start..=start + end_rel];
+                    let attrs = parse_tag_attrs_simple(tag);
+                    let raw_src = attrs
+                        .get("data-src")
+                        .or_else(|| attrs.get("data-original"))
+                        .or_else(|| attrs.get("data-lazy-src"))
+                        .or_else(|| attrs.get("data-cover"))
+                        .or_else(|| attrs.get("src"))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    if let Some(resolved) = resolve_candidate_url_with_base(raw_src, page_url) {
+                        let sig = format!(
+                            "{} {} {} {}",
+                            resolved,
+                            attrs.get("class").map(String::as_str).unwrap_or(""),
+                            attrs.get("id").map(String::as_str).unwrap_or(""),
+                            attrs.get("alt").map(String::as_str).unwrap_or("")
+                        )
+                        .to_ascii_lowercase();
+                        let skip = sig.contains("logo")
+                            || sig.contains("avatar")
+                            || sig.contains("icon")
+                            || sig.contains("favicon")
+                            || sig.contains("spinner")
+                            || sig.contains("loading")
+                            || sig.contains("placeholder")
+                            || sig.contains("1x1")
+                            || sig.contains(".svg");
+                        if !skip {
+                            let mut score = 1;
+                            if sig.contains("cover")
+                                || sig.contains("poster")
+                                || sig.contains("thumb")
+                                || sig.contains("book")
+                                || sig.contains("manga")
+                                || sig.contains("comic")
+                                || sig.contains("jacket")
+                                || sig.contains("front")
+                            {
+                                score += 5;
+                            }
+                            let w = attrs
+                                .get("width")
+                                .and_then(|x| x.parse::<i32>().ok())
+                                .unwrap_or(0);
+                            let h = attrs
+                                .get("height")
+                                .and_then(|x| x.parse::<i32>().ok())
+                                .unwrap_or(0);
+                            if w >= 120 || h >= 160 {
+                                score += 3;
+                            }
+                            if (w > 0 && w < 48) || (h > 0 && h < 48) {
+                                score -= 5;
+                            }
+                            if score > best_score {
+                                best_score = score;
+                                image_url = resolved;
+                            }
+                        }
+                    }
+                    ipos = start + end_rel + 1;
+                    continue;
+                }
+            }
+            ipos = after_kw;
+        }
+    }
+
+    (title, author, image_url, description, site_name)
+}
+
+#[tauri::command]
+async fn cmd_fetch_manga_preview(
+    app: tauri::AppHandle,
+    url: String,
+) -> Result<MangaPreviewResult, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("请输入网页链接".to_string());
+    }
+    let normalized = if trimmed.to_ascii_lowercase().starts_with("http://")
+        || trimmed.to_ascii_lowercase().starts_with("https://")
+    {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let parsed_input: tauri::Url = normalized
+        .parse()
+        .map_err(|_| "网址格式不正确".to_string())?;
+    let sch = parsed_input.scheme().to_ascii_lowercase();
+    if sch != "http" && sch != "https" {
+        return Err("仅支持 http 或 https 网页链接".to_string());
+    }
+
+    let base_dir = resolve_storage_dir(&app).ok();
+    let tmp_dir = base_dir.clone().unwrap_or_else(std::env::temp_dir);
+    let _ = fs::create_dir_all(&tmp_dir);
+    let tmp_path = next_temp_file_path(&tmp_dir, "preview_html");
+    let _guard = TempFileGuard(tmp_path.clone());
+
+    let (proxy, ignore_cert) = resolve_effective_network_for_curl(base_dir.as_deref());
+    let mut cmd = build_curl_base_command(proxy.as_deref(), ignore_cert, "2097152");
+    cmd.args([
+        "-sSL",
+        "-H",
+        "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "-H",
+        "Accept-Language: zh-CN,zh;q=0.9,en;q=0.8,ja;q=0.7",
+        "-w",
+        "__ATP_META__%{http_code}\t%{content_type}\t%{url_effective}",
+        "-o",
+    ])
+    .arg(&tmp_path)
+    .arg(parsed_input.as_str());
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("请求目标网页失败: {e}"))?;
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let meta_line = stdout_str
+        .rsplit("__ATP_META__")
+        .next()
+        .unwrap_or("");
+    let meta_parts: Vec<&str> = meta_line.split('\t').collect();
+    let http_code: u16 = meta_parts
+        .first()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let content_type = meta_parts
+        .get(1)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let final_url_str = meta_parts
+        .get(2)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(parsed_input.as_str())
+        .to_string();
+
+    if !output.status.success() || http_code == 0 {
+        return Ok(MangaPreviewResult {
+            ok: false,
+            url: final_url_str,
+            title: String::new(),
+            author: String::new(),
+            image_url: String::new(),
+            description: String::new(),
+            site_name: String::new(),
+            error: "连接目标网页失败，请检查网络、代理设置或手动填写封面链接".to_string(),
+        });
+    }
+
+    if http_code >= 400 {
+        return Ok(MangaPreviewResult {
+            ok: false,
+            url: final_url_str,
+            title: String::new(),
+            author: String::new(),
+            image_url: String::new(),
+            description: String::new(),
+            site_name: String::new(),
+            error: format!(
+                "目标网页返回状态码 {http_code}，可能存在访问限制，可手动填写漫画名称与封面链接"
+            ),
+        });
+    }
+
+    let bytes = fs::read(&tmp_path).map_err(|e| format!("读取网页响应失败: {e}"))?;
+    let final_parsed: tauri::Url = final_url_str
+        .parse()
+        .unwrap_or(parsed_input);
+    let host_label = final_parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_start_matches("www.")
+        .to_string();
+
+    if content_type.starts_with("image/") || detect_image_ext_from_bytes(&bytes).is_some() {
+        let fname = final_parsed
+            .path_segments()
+            .and_then(|mut s| s.next_back())
+            .unwrap_or("");
+        let title_from_file = fname
+            .rsplit_once('.')
+            .map(|(stem, _)| stem)
+            .unwrap_or(fname);
+        let title = if title_from_file.is_empty() {
+            host_label.clone()
+        } else {
+            title_from_file.to_string()
+        };
+        return Ok(MangaPreviewResult {
+            ok: true,
+            url: final_url_str.clone(),
+            title,
+            author: String::new(),
+            image_url: final_url_str,
+            description: String::new(),
+            site_name: host_label,
+            error: String::new(),
+        });
+    }
+
+    let html = String::from_utf8_lossy(&bytes);
+    let (title, author, image_url, description, site_name) =
+        extract_html_preview_metadata(&html, &final_parsed);
+
+    Ok(MangaPreviewResult {
+        ok: true,
+        url: final_url_str,
+        title,
+        author,
+        image_url,
+        description,
+        site_name,
+        error: String::new(),
+    })
 }
 
 #[tauri::command]
@@ -785,76 +1432,20 @@ async fn cmd_cache_remote_manga_cover(
     save_raw_to_disk: Option<bool>,
 ) -> Result<MangaCoverPayload, String> {
     let safe_id = sanitize_cover_id(&cover_id)?;
-    let img_trimmed = image_url.trim();
-    let img_lower = img_trimmed.to_ascii_lowercase();
-    if !img_lower.starts_with("http://") && !img_lower.starts_with("https://") {
-        return Err("仅支持 http/https 图片地址".to_string());
-    }
-
     let base_dir = resolve_storage_dir(&app)?;
     let covers_dir = base_dir.join("manga_covers");
     fs::create_dir_all(&covers_dir).map_err(|e| format!("创建封面目录失败: {e}"))?;
 
-    let tmp_path = covers_dir.join(format!(".tmp_{safe_id}_{}.bin", std::process::id()));
-    let curl_bin = if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
-    };
-    let mut cmd = Command::new(curl_bin);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    cmd.args([
-        "-fsSL",
-        "--max-time",
-        "15",
-        "--max-filesize",
-        "8388608",
-        "-A",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
-    ]);
-
-    let page_trimmed = page_url.trim();
-    let page_lower = page_trimmed.to_ascii_lowercase();
-    if page_lower.starts_with("http://") || page_lower.starts_with("https://") {
-        cmd.args(["-e", page_trimmed]);
-    }
-
-    let net_cfg = read_network_config_from_path(&base_dir.join(NETWORK_CFG_NAME))
-        .unwrap_or_else(find_startup_network_config);
-    if let Some(proxy) = sanitize_proxy_arg(&net_cfg.proxy_server) {
-        cmd.args(["--proxy", &proxy]);
-    }
-
-    cmd.arg("-o").arg(&tmp_path).arg(img_trimmed);
-
-    let output = cmd.output().map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("下载远程封面失败: {e}")
-    })?;
-
-    if !output.status.success() {
-        let _ = fs::remove_file(&tmp_path);
-        return Err("远程封面下载返回异常状态".to_string());
-    }
-
-    let bytes = fs::read(&tmp_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("读取临时封面文件失败: {e}")
-    })?;
-    let _ = fs::remove_file(&tmp_path);
-
-    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
-        return Err("下载的封面体积无效".to_string());
-    }
-
-    let Some(ext) = detect_image_ext_from_bytes(&bytes) else {
-        return Err("目标链接返回的不是受支持的图片格式".to_string());
-    };
+    let (ext, bytes) = fetch_remote_image_bytes(
+        &image_url,
+        &page_url,
+        &covers_dir,
+        Some(&base_dir),
+        &safe_id,
+    )?;
 
     if save_raw_to_disk.unwrap_or(true) {
-        for cand in ["webp", "jpg", "jpeg", "png", "gif", "avif"] {
+        for cand in ["webp", "jpg", "jpeg", "png", "gif", "avif", "bmp"] {
             let p = covers_dir.join(format!("{safe_id}.{cand}"));
             if p.exists() {
                 let _ = fs::remove_file(&p);
@@ -2283,6 +2874,8 @@ pub fn run() {
             cmd_load_manga_cover,
             cmd_delete_manga_cover,
             cmd_cache_remote_manga_cover,
+            cmd_fetch_remote_image,
+            cmd_fetch_manga_preview,
             cmd_get_storage_dir,
             cmd_open_storage_dir,
             cmd_change_storage_dir,

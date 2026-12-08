@@ -29,6 +29,7 @@ import type { LinkItem, OpenerConfig, PureMangaItem, PureMangaStatus } from '../
 import {
   cacheRemoteCoverLocally,
   deleteLocalCover,
+  fetchRemoteImageObjectUrl,
   getAllLocalCoverIds,
   getCachedLocalCoverUrl,
   invalidateLocalCoverCache,
@@ -100,8 +101,34 @@ function loadSavedCardHeight(): number {
   }
 }
 
-function isSafeImageSrc(src?: string): boolean {
+function normalizeCoverUrlInput(src?: string): string {
   const s = String(src || '').trim();
+  if (!s) return '';
+  if (
+    /^data:image\//i.test(s) ||
+    /^https?:\/\//i.test(s) ||
+    s.startsWith('/api/image-proxy?') ||
+    s.startsWith('/api/manga-covers/') ||
+    s.startsWith('/assets/')
+  ) {
+    return s;
+  }
+  if (s.startsWith('//')) {
+    return `https:${s}`;
+  }
+  if (
+    !/^[a-zA-Z]:[\\/]/.test(s) &&
+    !s.startsWith('/') &&
+    !s.includes(' ') &&
+    /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?:[/:?#]|$)/.test(s)
+  ) {
+    return `https://${s}`;
+  }
+  return s;
+}
+
+function isSafeImageSrc(src?: string): boolean {
+  const s = normalizeCoverUrlInput(src);
   if (!s) return false;
   if (/^https?:\/\//i.test(s)) return true;
   if (s.startsWith('/api/image-proxy?') || s.startsWith('/api/manga-covers/') || s.startsWith('/assets/')) return true;
@@ -250,12 +277,19 @@ const CoverImage: React.FC<CoverImageProps> = ({
   fit = 'contain',
   onAspectRatio,
 }) => {
+  const isTauriEnv = Boolean(getTauriInvoke());
   const initialCached = localCoverId ? getCachedLocalCoverUrl(localCoverId) : '';
   const [localSrc, setLocalSrc] = useState<string>(initialCached);
   const [localChecked, setLocalChecked] = useState<boolean>(!localCoverId || Boolean(initialCached));
+  const [tauriProxySrc, setTauriProxySrc] = useState<string>('');
+  const [tauriProxyFetching, setTauriProxyFetching] = useState<boolean>(false);
   const [stage, setStage] = useState<'local' | 'direct' | 'proxy' | 'failed'>(
     initialCached ? 'local' : 'direct'
   );
+
+  const normalizedCover = normalizeCoverUrlInput(coverUrl);
+  const safeDirect = isSafeImageSrc(normalizedCover) ? normalizedCover : '';
+  const isRemoteHttp = /^https?:\/\//i.test(safeDirect);
 
   useEffect(() => {
     let active = true;
@@ -293,16 +327,35 @@ const CoverImage: React.FC<CoverImageProps> = ({
   }, [localCoverId, cacheVersion]);
 
   useEffect(() => {
+    setTauriProxySrc('');
+    setTauriProxyFetching(false);
     if (!localSrc && localChecked) {
       setStage('direct');
     }
-  }, [coverUrl, pageUrl, localSrc, localChecked, cacheVersion]);
+  }, [safeDirect, pageUrl, localSrc, localChecked, cacheVersion]);
 
-  const safeDirect = isSafeImageSrc(coverUrl) ? coverUrl : '';
-  const proxyUrl = useMemo(() => {
-    if (!safeDirect || !/^https?:\/\//i.test(safeDirect)) return '';
+  useEffect(() => {
+    if (stage !== 'proxy' || !isTauriEnv || !isRemoteHttp) return;
+    let active = true;
+    setTauriProxyFetching(true);
+    void fetchRemoteImageObjectUrl(safeDirect, pageUrl).then((objUrl) => {
+      if (!active) return;
+      setTauriProxyFetching(false);
+      if (objUrl) {
+        setTauriProxySrc(objUrl);
+      } else {
+        setStage('failed');
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [stage, isTauriEnv, isRemoteHttp, safeDirect, pageUrl]);
+
+  const webProxyUrl = useMemo(() => {
+    if (isTauriEnv || !isRemoteHttp) return '';
     return buildImageProxyUrl(safeDirect, pageUrl);
-  }, [safeDirect, pageUrl]);
+  }, [isTauriEnv, isRemoteHttp, safeDirect, pageUrl]);
 
   const activeSrc =
     stage === 'local'
@@ -310,10 +363,12 @@ const CoverImage: React.FC<CoverImageProps> = ({
       : stage === 'direct'
       ? safeDirect
       : stage === 'proxy'
-      ? proxyUrl
+      ? isTauriEnv
+        ? tauriProxySrc
+        : webProxyUrl
       : '';
 
-  if (localCoverId && !localChecked) {
+  if ((localCoverId && !localChecked) || (stage === 'proxy' && isTauriEnv && tauriProxyFetching)) {
     return (
       <div className={`w-full h-full bg-zinc-100 animate-pulse flex items-center justify-center ${className}`}>
         <BookImage className="w-6 h-6 text-zinc-300" />
@@ -350,7 +405,7 @@ const CoverImage: React.FC<CoverImageProps> = ({
       onError={() => {
         if (stage === 'local') {
           setStage(safeDirect ? 'direct' : 'failed');
-        } else if (stage === 'direct' && proxyUrl) {
+        } else if (stage === 'direct' && isRemoteHttp) {
           setStage('proxy');
         } else {
           setStage('failed');
@@ -953,6 +1008,20 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
     setHasPreviewPanel(false);
   };
 
+  const requestMangaPreview = async (targetUrl: string): Promise<PreviewApiResponse> => {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      const res = (await invoke('cmd_fetch_manga_preview', { url: targetUrl })) as PreviewApiResponse;
+      return res;
+    }
+    const res = await fetch('/api/manga-preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: targetUrl }),
+    });
+    return (await res.json()) as PreviewApiResponse;
+  };
+
   const fetchPreviewFromUrl = async (rawTarget: string, silentIfInvalid = false, keepExistingMeta = false) => {
     const trimmed = rawTarget.trim();
     if (!trimmed) {
@@ -978,21 +1047,16 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
     setHasPreviewPanel(true);
 
     try {
-      const res = await fetch('/api/manga-preview', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: normalized }),
-      });
-      const data = (await res.json()) as PreviewApiResponse;
+      const data = await requestMangaPreview(normalized);
       if (seq !== fetchSeqRef.current) return;
 
-      if (!res.ok || !data.ok) {
-        const errMsg = data.error || '未能自动解析该网页，可手动补充漫画名称与封面链接';
+      if (!data || !data.ok) {
+        const errMsg = data?.error || '未能自动解析该网页，可手动补充漫画名称与封面链接';
         setFetchError(errMsg);
         if (!keepExistingMeta) {
-          setResolvedUrl(data.url || normalized);
+          setResolvedUrl(data?.url || normalized);
           try {
-            const u = new URL(data.url || normalized);
+            const u = new URL(data?.url || normalized);
             if (!siteNameInput) setSiteNameInput(u.hostname.replace(/^www\./i, ''));
           } catch {
             // ignore
@@ -1102,7 +1166,8 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
 
     const dedupExtras = cleanedExtras.filter((lk) => lk.url !== finalUrl);
     const finalTitle = titleInput.trim() || fallbackHost || '未命名漫画';
-    const rawCover = isSafeImageSrc(coverInput) ? coverInput.trim() : '';
+    const normalizedCover = normalizeCoverUrlInput(coverInput);
+    const rawCover = isSafeImageSrc(normalizedCover) ? normalizedCover : '';
     const isDataCover = isDataImageUrl(rawCover);
     const now = Date.now();
     const id = `pm-${now}-${Math.random().toString(36).slice(2, 7)}`;
@@ -1121,6 +1186,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
       }
     } else if (/^https?:\/\//i.test(rawCover)) {
       localCoverId = id;
+      autoCachedIdsRef.current.add(id);
     }
 
     const newItem: PureMangaItem = {
@@ -1164,13 +1230,8 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
     if (!target) return;
     setEditFetching(true);
     try {
-      const res = await fetch('/api/manga-preview', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: target }),
-      });
-      const data = (await res.json()) as PreviewApiResponse;
-      if (res.ok && data.ok) {
+      const data = await requestMangaPreview(target);
+      if (data && data.ok) {
         setEditingItem((prev) =>
           prev
             ? {
@@ -1186,7 +1247,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
         );
         onToast('已重新读取网页预览信息');
       } else {
-        onToast(data.error || '重新读取失败，请手动修改');
+        onToast(data?.error || '重新读取失败，请手动修改');
       }
     } catch {
       onToast('重新读取失败，请检查网络连接');
@@ -1205,16 +1266,12 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
     invalidateLocalCoverCache(coverId);
 
     try {
-      let remoteUrl = /^https?:\/\//i.test(item.coverUrl || '') ? item.coverUrl : '';
-      if (!remoteUrl && !cachedCoverIds.has(coverId) && item.url && !isTauriEnv) {
+      const normalizedExisting = normalizeCoverUrlInput(item.coverUrl);
+      let remoteUrl = /^https?:\/\//i.test(normalizedExisting) ? normalizedExisting : '';
+      if (!remoteUrl && !cachedCoverIds.has(coverId) && item.url) {
         try {
-          const res = await fetch('/api/manga-preview', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: normalizeInputHttpUrl(item.url) }),
-          });
-          const data = (await res.json()) as PreviewApiResponse;
-          if (res.ok && data.ok && data.imageUrl) {
+          const data = await requestMangaPreview(normalizeInputHttpUrl(item.url));
+          if (data && data.ok && data.imageUrl) {
             remoteUrl = data.imageUrl;
             onUpdateItem({
               ...item,
@@ -2427,7 +2484,8 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                 );
                 const total = Math.max(1, Number(editingItem.total) || 1);
                 const watched = Math.min(total, Math.max(0, Number(editingItem.watched) || 0));
-                const rawCover = isSafeImageSrc(editingItem.coverUrl) ? editingItem.coverUrl.trim() : '';
+                const normalizedCover = normalizeCoverUrlInput(editingItem.coverUrl);
+                const rawCover = isSafeImageSrc(normalizedCover) ? normalizedCover : '';
                 const isDataCover = isDataImageUrl(rawCover);
                 const coverId = editingItem.localCoverId || editingItem.id;
                 let nextLocalCoverId = editingItem.localCoverId;
@@ -2441,6 +2499,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                   }
                 } else if (/^https?:\/\//i.test(rawCover)) {
                   nextLocalCoverId = coverId;
+                  autoCachedIdsRef.current.add(editingItem.id);
                 } else if (!rawCover && !editingItem.localCoverId) {
                   await deleteLocalCover(coverId);
                   nextLocalCoverId = undefined;
@@ -2467,9 +2526,9 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                 onToast(`已更新《${savedTitle}》`);
 
                 if (!isDataCover && /^https?:\/\//i.test(rawCover)) {
-                  void cacheRemoteCoverLocally(coverId, rawCover, primaryUrl).then((ok) => {
+                  void cacheRemoteCoverLocally(coverId, rawCover, primaryUrl, true).then((ok) => {
+                    setCoverVersions((prev) => ({ ...prev, [coverId]: (prev[coverId] || 0) + 1 }));
                     if (ok) {
-                      setCoverVersions((prev) => ({ ...prev, [coverId]: (prev[coverId] || 0) + 1 }));
                       void refreshCachedCoverIds();
                     }
                   });
@@ -2483,7 +2542,8 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                   <div className="h-48 w-full rounded-xl overflow-hidden border border-zinc-200 bg-zinc-50 flex items-center justify-center">
                     <CoverImage
                       localCoverId={
-                        isDataImageUrl(editingItem.coverUrl) || /^https?:\/\//i.test(editingItem.coverUrl)
+                        isDataImageUrl(editingItem.coverUrl) ||
+                        /^https?:\/\//i.test(normalizeCoverUrlInput(editingItem.coverUrl))
                           ? undefined
                           : editingItem.localCoverId || editingItem.id
                       }

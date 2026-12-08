@@ -13,6 +13,9 @@ interface StoredCoverRecord {
 
 const objectUrlCache = new Map<string, string>();
 const inFlightLoads = new Map<string, Promise<string | null>>();
+const inFlightCacheDownloads = new Map<string, Promise<boolean>>();
+const remotePreviewObjectUrlCache = new Map<string, string>();
+const inFlightRemoteFetches = new Map<string, Promise<string | null>>();
 const upgradedToWebpIds = new Set<string>();
 
 const COVER_OPT_VERSION = 2;
@@ -121,6 +124,14 @@ export async function clearAllLocalCovers(): Promise<void> {
     }
   }
   objectUrlCache.clear();
+  for (const url of remotePreviewObjectUrlCache.values()) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore
+    }
+  }
+  remotePreviewObjectUrlCache.clear();
   upgradedToWebpIds.clear();
   if (typeof window === 'undefined' || !window.indexedDB) return;
   await new Promise<void>((resolve) => {
@@ -412,6 +423,64 @@ export async function saveLocalCoverFromDataUrl(coverId: string, dataUrl: string
   return saveLocalCoverBlob(coverId, blob);
 }
 
+export async function fetchRemoteImageObjectUrl(
+  imageUrl: string,
+  pageUrl = ''
+): Promise<string | null> {
+  const trimmed = String(imageUrl || '').trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+
+  const cacheKey = `${trimmed}\n${String(pageUrl || '').trim()}`;
+  const cached = remotePreviewObjectUrlCache.get(cacheKey);
+  if (cached) return cached;
+
+  const pending = inFlightRemoteFetches.get(cacheKey);
+  if (pending) return pending;
+
+  const job = (async (): Promise<string | null> => {
+    try {
+      const payload = (await invoke('cmd_fetch_remote_image', {
+        imageUrl: trimmed,
+        pageUrl: String(pageUrl || '').trim(),
+      })) as { mime: string; data: number[] } | null;
+      if (payload && Array.isArray(payload.data) && payload.data.length > 0) {
+        const blob = new Blob([new Uint8Array(payload.data)], {
+          type: payload.mime || 'image/jpeg',
+        });
+        const objUrl = URL.createObjectURL(blob);
+        if (remotePreviewObjectUrlCache.size >= 60) {
+          const oldestKey = remotePreviewObjectUrlCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            const oldUrl = remotePreviewObjectUrlCache.get(oldestKey);
+            remotePreviewObjectUrlCache.delete(oldestKey);
+            if (oldUrl) {
+              try {
+                URL.revokeObjectURL(oldUrl);
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+        remotePreviewObjectUrlCache.set(cacheKey, objUrl);
+        return objUrl;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  })();
+
+  inFlightRemoteFetches.set(cacheKey, job);
+  try {
+    return await job;
+  } finally {
+    inFlightRemoteFetches.delete(cacheKey);
+  }
+}
+
 export async function cacheRemoteCoverLocally(
   coverId: string,
   remoteUrl: string,
@@ -419,75 +488,89 @@ export async function cacheRemoteCoverLocally(
   forceRefresh = false
 ): Promise<boolean> {
   if (!/^https?:\/\//i.test(remoteUrl)) return false;
-  if (forceRefresh) {
+  if (!forceRefresh) {
+    const existingJob = inFlightCacheDownloads.get(coverId);
+    if (existingJob) return existingJob;
+  } else {
     invalidateLocalCoverCache(coverId);
     upgradedToWebpIds.delete(coverId);
   }
 
-  const invoke = getTauriInvoke();
-  if (invoke) {
-    try {
-      const payload = (await invoke('cmd_cache_remote_manga_cover', {
-        coverId,
-        imageUrl: remoteUrl,
-        pageUrl,
-        saveRawToDisk: false,
-      })) as { mime: string; data: number[] } | null;
-      if (payload && Array.isArray(payload.data) && payload.data.length > 0) {
-        const rawBlob = new Blob([new Uint8Array(payload.data)], {
-          type: payload.mime || 'image/jpeg',
-        });
-        return await saveLocalCoverBlob(coverId, rawBlob);
-      }
-    } catch {
-      // fall through to browser fetch fallback
-    }
-  } else {
-    try {
-      const refPart = /^https?:\/\//i.test(pageUrl) ? `&ref=${encodeURIComponent(pageUrl)}` : '';
-      const proxyRes = await fetch(
-        `/api/image-proxy?url=${encodeURIComponent(remoteUrl)}${refPart}`
-      );
-      if (proxyRes.ok) {
-        const rawBlob = await proxyRes.blob();
-        if (rawBlob.size > 0 && rawBlob.type.startsWith('image/') && !rawBlob.type.includes('svg')) {
+  const job = (async (): Promise<boolean> => {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      try {
+        const payload = (await invoke('cmd_cache_remote_manga_cover', {
+          coverId,
+          imageUrl: remoteUrl,
+          pageUrl,
+          saveRawToDisk: false,
+        })) as { mime: string; data: number[] } | null;
+        if (payload && Array.isArray(payload.data) && payload.data.length > 0) {
+          const rawBlob = new Blob([new Uint8Array(payload.data)], {
+            type: payload.mime || 'image/jpeg',
+          });
           return await saveLocalCoverBlob(coverId, rawBlob);
         }
+      } catch {
+        // fall through to browser fetch fallback
       }
-    } catch {
-      // fall through to server save / direct fetch
-    }
-
-    try {
-      const saveRes = await fetch('/api/manga-covers/save', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ coverId, imageUrl: remoteUrl, pageUrl }),
-      });
-      if (saveRes.ok) {
-        const imgRes = await fetch(`/api/manga-covers/${encodeURIComponent(coverId)}?t=${Date.now()}`);
-        if (imgRes.ok) {
-          const rawBlob = await imgRes.blob();
-          if (rawBlob.size > 0 && rawBlob.type.startsWith('image/')) {
+    } else {
+      try {
+        const refPart = /^https?:\/\//i.test(pageUrl) ? `&ref=${encodeURIComponent(pageUrl)}` : '';
+        const proxyRes = await fetch(
+          `/api/image-proxy?url=${encodeURIComponent(remoteUrl)}${refPart}`
+        );
+        if (proxyRes.ok) {
+          const rawBlob = await proxyRes.blob();
+          if (rawBlob.size > 0 && rawBlob.type.startsWith('image/') && !rawBlob.type.includes('svg')) {
             return await saveLocalCoverBlob(coverId, rawBlob);
           }
         }
+      } catch {
+        // fall through to server save / direct fetch
       }
-    } catch {
-      // fall through to direct fetch attempt
-    }
-  }
 
-  try {
-    const res = await fetch(remoteUrl, { mode: 'cors' });
-    if (!res.ok) return false;
-    const blob = await res.blob();
-    if (!blob.type.startsWith('image/') || blob.type.includes('svg') || blob.size === 0) {
+      try {
+        const saveRes = await fetch('/api/manga-covers/save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ coverId, imageUrl: remoteUrl, pageUrl }),
+        });
+        if (saveRes.ok) {
+          const imgRes = await fetch(`/api/manga-covers/${encodeURIComponent(coverId)}?t=${Date.now()}`);
+          if (imgRes.ok) {
+            const rawBlob = await imgRes.blob();
+            if (rawBlob.size > 0 && rawBlob.type.startsWith('image/')) {
+              return await saveLocalCoverBlob(coverId, rawBlob);
+            }
+          }
+        }
+      } catch {
+        // fall through to direct fetch attempt
+      }
+    }
+
+    try {
+      const res = await fetch(remoteUrl, { mode: 'cors' });
+      if (!res.ok) return false;
+      const blob = await res.blob();
+      if (!blob.type.startsWith('image/') || blob.type.includes('svg') || blob.size === 0) {
+        return false;
+      }
+      return await saveLocalCoverBlob(coverId, blob);
+    } catch {
       return false;
     }
-    return await saveLocalCoverBlob(coverId, blob);
-  } catch {
-    return false;
+  })();
+
+  inFlightCacheDownloads.set(coverId, job);
+  try {
+    return await job;
+  } finally {
+    if (inFlightCacheDownloads.get(coverId) === job) {
+      inFlightCacheDownloads.delete(coverId);
+    }
   }
 }
 
