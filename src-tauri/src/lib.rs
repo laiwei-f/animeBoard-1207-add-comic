@@ -1292,6 +1292,13 @@ fn fetch_remote_image_bytes(
             "-H",
             "Accept: image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
         ]);
+        if img_parsed
+            .host_str()
+            .map(|h| h.to_ascii_lowercase().ends_with("mangadex.org"))
+            .unwrap_or(false)
+        {
+            cmd.args(["-A", "AnimeBoard/1.0"]);
+        }
         if let Some(ref referer) = ref_opt {
             cmd.args(["-e", referer.as_str()]);
         }
@@ -3789,6 +3796,49 @@ pub struct AsmrSiteBrowseResult {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MangaSiteWorkPreview {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub cover_url: String,
+    pub description: Option<String>,
+    pub site_name: Option<String>,
+    pub tags: Vec<String>,
+    pub status_label: Option<String>,
+    pub total_count: Option<u32>,
+    pub unit: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MangaSiteNavLink {
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MangaSiteBrowseResult {
+    pub ok: bool,
+    pub site_url: String,
+    pub current_url: String,
+    pub site_name: String,
+    pub engine: String,
+    pub supports_search: bool,
+    pub page: u32,
+    pub total_pages: Option<u32>,
+    pub total_count: Option<u64>,
+    pub has_next_page: bool,
+    pub next_page_url: Option<String>,
+    pub prev_page_url: Option<String>,
+    pub works: Vec<MangaSiteWorkPreview>,
+    pub nav_links: Vec<MangaSiteNavLink>,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AsmrDownloadResult {
     pub local_path: String,
     pub bytes: u64,
@@ -4228,6 +4278,30 @@ fn curl_fetch_raw(
     base_dir: Option<&Path>,
     prefix: &str,
 ) -> Result<(u16, String, String, Vec<u8>), String> {
+    curl_fetch_raw_with_ua(
+        url,
+        referer,
+        accept,
+        max_filesize,
+        timeout_secs,
+        tmp_dir,
+        base_dir,
+        prefix,
+        None,
+    )
+}
+
+fn curl_fetch_raw_with_ua(
+    url: &str,
+    referer: Option<&str>,
+    accept: &str,
+    max_filesize: &str,
+    timeout_secs: &str,
+    tmp_dir: &Path,
+    base_dir: Option<&Path>,
+    prefix: &str,
+    user_agent: Option<&str>,
+) -> Result<(u16, String, String, Vec<u8>), String> {
     let tmp_path = next_temp_file_path(tmp_dir, prefix);
     let _guard = TempFileGuard(tmp_path.clone());
     let (proxy, ignore_cert) = resolve_effective_network_for_curl(base_dir);
@@ -4243,6 +4317,11 @@ fn curl_fetch_raw(
         "-H",
         "Accept-Language: zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7",
     ]);
+    if let Some(ua) = user_agent {
+        if !ua.trim().is_empty() {
+            cmd.args(["-A", ua.trim()]);
+        }
+    }
     if let Some(ref_url) = referer {
         if !ref_url.trim().is_empty() {
             cmd.args(["-e", ref_url.trim()]);
@@ -5886,6 +5965,765 @@ async fn cmd_browse_asmr_site(
     })
 }
 
+fn pick_mangadex_lang_text(val: Option<&serde_json::Value>) -> String {
+    let Some(obj) = val.and_then(|v| v.as_object()) else {
+        return String::new();
+    };
+    for key in ["zh", "zh-hk", "zh-cn", "ja-ro", "en", "ja"] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    for v in obj.values() {
+        if let Some(s) = v.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn map_mangadex_item_rust(item: &serde_json::Value) -> Option<MangaSiteWorkPreview> {
+    let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if id.is_empty() {
+        return None;
+    }
+    let attrs = item.get("attributes")?;
+    let mut cover_file = String::new();
+    let mut authors: Vec<String> = Vec::new();
+    if let Some(rels) = item.get("relationships").and_then(|v| v.as_array()) {
+        for rel in rels {
+            let rtype = rel.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let r_attrs = rel.get("attributes");
+            if rtype == "cover_art" {
+                if let Some(fn_str) = r_attrs.and_then(|a| a.get("fileName")).and_then(|v| v.as_str()) {
+                    cover_file = fn_str.trim().to_string();
+                }
+            } else if rtype == "author" || rtype == "artist" {
+                if let Some(nm) = r_attrs.and_then(|a| a.get("name")).and_then(|v| v.as_str()) {
+                    let t = nm.trim();
+                    if !t.is_empty() && !authors.iter().any(|x| x == t) {
+                        authors.push(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut zh_alt = String::new();
+    if let Some(alts) = attrs.get("altTitles").and_then(|v| v.as_array()) {
+        for alt in alts {
+            let cand = pick_mangadex_lang_text(Some(alt));
+            if cand.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+                zh_alt = cand;
+                break;
+            }
+        }
+    }
+    let main_title = pick_mangadex_lang_text(attrs.get("title"));
+    let title = if !zh_alt.is_empty() {
+        zh_alt
+    } else if !main_title.is_empty() {
+        main_title
+    } else {
+        id.to_string()
+    };
+
+    let desc = pick_mangadex_lang_text(attrs.get("description"));
+    let mut tags = Vec::new();
+    if let Some(tag_arr) = attrs.get("tags").and_then(|v| v.as_array()) {
+        for tg in tag_arr {
+            let nm = pick_mangadex_lang_text(tg.get("attributes").and_then(|a| a.get("name")));
+            if !nm.is_empty() && !tags.iter().any(|x| x == &nm) {
+                tags.push(nm);
+                if tags.len() >= 6 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let st_raw = attrs
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let status_label = match st_raw.as_str() {
+        "completed" => Some("已完结".to_string()),
+        "ongoing" => Some("连载中".to_string()),
+        _ => None,
+    };
+    let last_ch = attrs
+        .get("lastChapter")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|&n| n > 0.0)
+        .map(|n| n.round() as u32);
+    let cover_url = if cover_file.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "https://uploads.mangadex.org/covers/{}/{}.512.jpg",
+            percent_encode_uri_component(id),
+            percent_encode_uri_component(&cover_file)
+        )
+    };
+    let author_str = if authors.is_empty() {
+        None
+    } else {
+        Some(authors.into_iter().take(2).collect::<Vec<_>>().join(", "))
+    };
+
+    Some(MangaSiteWorkPreview {
+        id: id.to_string(),
+        url: format!("https://mangadex.org/title/{}", percent_encode_uri_component(id)),
+        title,
+        author: author_str,
+        cover_url,
+        description: if desc.is_empty() { None } else { Some(desc) },
+        site_name: Some("MangaDex".to_string()),
+        tags,
+        status_label,
+        total_count: last_ch,
+        unit: Some("话".to_string()),
+    })
+}
+
+fn try_browse_mangadex_rust(
+    page: u32,
+    keyword: &str,
+    order: &str,
+    single_id: Option<&str>,
+    tmp_dir: &Path,
+    base_dir: Option<&Path>,
+) -> Option<MangaSiteBrowseResult> {
+    if let Some(sid) = single_id {
+        let single_url = format!(
+            "https://api.mangadex.org/manga/{}?includes[]=cover_art&includes[]=author&includes[]=artist",
+            percent_encode_uri_component(sid)
+        );
+        if let Ok((code, _ct, _fu, bytes)) = curl_fetch_raw_with_ua(
+            &single_url,
+            None,
+            "application/json",
+            "4194304",
+            "20",
+            tmp_dir,
+            base_dir,
+            "manga_site_browse",
+            Some("AnimeBoard/1.0"),
+        ) {
+            if code < 400 {
+                if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if let Some(mapped) = parsed.get("data").and_then(map_mangadex_item_rust) {
+                        return Some(MangaSiteBrowseResult {
+                            ok: true,
+                            site_url: "https://mangadex.org".to_string(),
+                            current_url: mapped.url.clone(),
+                            site_name: "MangaDex".to_string(),
+                            engine: "mangadex".to_string(),
+                            supports_search: true,
+                            page: 1,
+                            total_pages: Some(1),
+                            total_count: Some(1),
+                            has_next_page: false,
+                            next_page_url: None,
+                            prev_page_url: None,
+                            works: vec![mapped],
+                            nav_links: Vec::new(),
+                            error: String::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let safe_page = page.clamp(1, 400);
+    let limit = 24u32;
+    let offset = (safe_page - 1) * limit;
+    let kw = keyword.trim();
+    let safe_order = match order {
+        "latestUploadedChapter" | "followedCount" | "rating" | "createdAt" | "relevance" => order,
+        _ => "latestUploadedChapter",
+    };
+    let order_param = if !kw.is_empty() && safe_order == "latestUploadedChapter" {
+        "order[relevance]=desc".to_string()
+    } else {
+        format!("order[{safe_order}]=desc")
+    };
+
+    let mut endpoint = format!(
+        "https://api.mangadex.org/manga?limit={limit}&offset={offset}&includes[]=cover_art&includes[]=author&includes[]=artist&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&{order_param}"
+    );
+    if !kw.is_empty() {
+        endpoint.push_str("&title=");
+        endpoint.push_str(&percent_encode_uri_component(kw));
+    }
+
+    let Ok((code, _ct, _fu, bytes)) = curl_fetch_raw_with_ua(
+        &endpoint,
+        None,
+        "application/json",
+        "6291456",
+        "20",
+        tmp_dir,
+        base_dir,
+        "manga_site_browse",
+        Some("AnimeBoard/1.0"),
+    ) else {
+        return None;
+    };
+    if code >= 400 || bytes.is_empty() {
+        return None;
+    }
+    let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return None;
+    };
+    let arr = parsed.get("data").and_then(|v| v.as_array())?;
+    let mut works = Vec::new();
+    for item in arr {
+        if let Some(mapped) = map_mangadex_item_rust(item) {
+            works.push(mapped);
+        }
+    }
+
+    let total_count = parsed.get("total").and_then(|v| v.as_u64());
+    let total_pages = total_count.map(|tc| ((tc + 23) / 24).clamp(1, 400) as u32);
+    let has_next = total_pages
+        .map(|tp| safe_page < tp)
+        .unwrap_or_else(|| works.len() >= 24);
+    let current_url = if kw.is_empty() {
+        format!("https://mangadex.org/titles?page={safe_page}")
+    } else {
+        format!(
+            "https://mangadex.org/titles?q={}&page={safe_page}",
+            percent_encode_uri_component(kw)
+        )
+    };
+
+    Some(MangaSiteBrowseResult {
+        ok: true,
+        site_url: "https://mangadex.org".to_string(),
+        current_url,
+        site_name: "MangaDex".to_string(),
+        engine: "mangadex".to_string(),
+        supports_search: true,
+        page: safe_page,
+        total_pages,
+        total_count,
+        has_next_page: has_next,
+        next_page_url: None,
+        prev_page_url: None,
+        works,
+        nav_links: Vec::new(),
+        error: String::new(),
+    })
+}
+
+fn push_html_manga_work_block(
+    works: &mut Vec<MangaSiteWorkPreview>,
+    seen_urls: &mut std::collections::HashSet<String>,
+    block: &str,
+    page_url: &tauri::Url,
+    page_url_str: &str,
+    site_name: &str,
+) {
+    if works.len() >= 60 {
+        return;
+    }
+    let lower = block.to_ascii_lowercase();
+    let mut best_href = String::new();
+    let mut best_title_attr = String::new();
+    let mut best_inner = String::new();
+
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<a") {
+        let start = pos + rel;
+        let after_kw = start + 2;
+        if after_kw < lower.len()
+            && (lower.as_bytes()[after_kw].is_ascii_whitespace()
+                || lower.as_bytes()[after_kw] == b'>')
+        {
+            if let Some(gt_rel) = lower[start..].find('>') {
+                let tag_end = start + gt_rel;
+                let open_tag = &block[start..=tag_end];
+                let close_rel = lower[tag_end + 1..].find("</a>");
+                let inner = if let Some(cr) = close_rel {
+                    &block[tag_end + 1..tag_end + 1 + cr]
+                } else {
+                    ""
+                };
+                let attrs = parse_tag_attrs_simple(open_tag);
+                if let Some(resolved) = attrs
+                    .get("href")
+                    .and_then(|h| resolve_candidate_url_with_base(h, page_url))
+                {
+                    if !is_skippable_site_href_rust(&resolved, page_url_str) {
+                        let resolved_l = resolved.to_ascii_lowercase();
+                        let has_img = inner.to_ascii_lowercase().contains("<img");
+                        let looks_work = [
+                            "/g/", "/manga/", "/comic/", "/book/", "/title/", "/series/",
+                            "/album/", "/photos", "/gallery/", "/work/", "/detail/", "/read/",
+                        ]
+                        .iter()
+                        .any(|p| resolved_l.contains(p));
+                        let inner_text = strip_html_tags_to_text(inner);
+                        if best_href.is_empty()
+                            || looks_work
+                            || has_img
+                            || inner_text.chars().count() > 4
+                        {
+                            best_href = resolved;
+                            best_title_attr = attrs.get("title").cloned().unwrap_or_default();
+                            best_inner = inner.to_string();
+                            if looks_work && has_img {
+                                break;
+                            }
+                        }
+                    }
+                }
+                pos = tag_end + 1;
+                continue;
+            }
+        }
+        pos = after_kw;
+    }
+
+    if best_href.is_empty() || seen_urls.contains(&best_href) {
+        return;
+    }
+    let cover_url = pick_img_from_html_block(block, page_url);
+    if cover_url.is_empty() {
+        return;
+    }
+
+    let mut title = String::new();
+    for h_open in ["<h1", "<h2", "<h3", "<h4", "<h5"] {
+        if let Some(hs) = lower.find(h_open) {
+            if let Some(gt) = lower[hs..].find('>') {
+                let inner_start = hs + gt + 1;
+                let h_close = format!("</{}", &h_open[1..]);
+                if let Some(he) = lower[inner_start..].find(&h_close) {
+                    let cand = strip_html_tags_to_text(&block[inner_start..inner_start + he]);
+                    if cand.chars().count() >= 2 && cand.chars().count() <= 220 {
+                        title = cand;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if title.is_empty() && best_title_attr.trim().chars().count() >= 2 {
+        title = best_title_attr.trim().to_string();
+    }
+    if title.is_empty() {
+        let inner_clean = strip_html_tags_to_text(&best_inner);
+        if inner_clean.chars().count() >= 2 {
+            title = inner_clean;
+        }
+    }
+    if title.is_empty() {
+        if let Some(img_start) = lower.find("<img") {
+            if let Some(gt) = lower[img_start..].find('>') {
+                let img_attrs = parse_tag_attrs_simple(&block[img_start..=img_start + gt]);
+                let alt = img_attrs
+                    .get("alt")
+                    .or_else(|| img_attrs.get("title"))
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                if alt.chars().count() >= 2 {
+                    title = alt.to_string();
+                }
+            }
+        }
+    }
+    if title.trim().chars().count() < 2 {
+        return;
+    }
+
+    seen_urls.insert(best_href.clone());
+    let trimmed_title: String = title.trim().chars().take(180).collect();
+
+    works.push(MangaSiteWorkPreview {
+        id: format!("mweb-{}", works.len() + 1),
+        url: best_href,
+        title: trimmed_title,
+        author: None,
+        cover_url,
+        description: None,
+        site_name: Some(site_name.to_string()),
+        tags: Vec::new(),
+        status_label: None,
+        total_count: None,
+        unit: None,
+    });
+}
+
+fn detect_html_get_search_form_rust(html: &str, page_url: &tauri::Url) -> Option<(String, String)> {
+    let lower = html.to_ascii_lowercase();
+    for form_blk in extract_tag_blocks_rust(html, &lower, "<form", "</form>", 16) {
+        let f_lower = form_blk.to_ascii_lowercase();
+        let Some(gt_rel) = f_lower.find('>') else {
+            continue;
+        };
+        let f_attrs = parse_tag_attrs_simple(&form_blk[..=gt_rel]);
+        let method = f_attrs
+            .get("method")
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "get".to_string());
+        if method != "get" {
+            continue;
+        }
+        let mut pos = 0;
+        while let Some(rel) = f_lower[pos..].find("<input") {
+            let s = pos + rel;
+            let Some(end_rel) = f_lower[s..].find('>') else {
+                break;
+            };
+            let i_attrs = parse_tag_attrs_simple(&form_blk[s..=s + end_rel]);
+            let i_name = i_attrs.get("name").map(|v| v.trim()).unwrap_or("");
+            let i_type = i_attrs
+                .get("type")
+                .map(|v| v.to_ascii_lowercase())
+                .unwrap_or_else(|| "text".to_string());
+            if !i_name.is_empty()
+                && (i_type == "search" || i_type == "text")
+                && matches!(
+                    i_name.to_ascii_lowercase().as_str(),
+                    "q" | "s" | "k" | "kw" | "wd" | "key" | "keyword" | "search" | "query" | "title" | "name" | "f_search"
+                )
+            {
+                let action_raw = f_attrs.get("action").map(String::as_str).unwrap_or("");
+                let action_url = if action_raw.trim().is_empty() {
+                    page_url.to_string()
+                } else {
+                    resolve_candidate_url_with_base(action_raw, page_url)
+                        .unwrap_or_else(|| page_url.to_string())
+                };
+                return Some((action_url, i_name.to_string()));
+            }
+            pos = s + end_rel + 1;
+        }
+    }
+    None
+}
+
+fn extract_html_manga_works_rust(
+    html: &str,
+    page_url: &tauri::Url,
+    site_name: &str,
+) -> (Vec<MangaSiteWorkPreview>, Vec<MangaSiteNavLink>, String, String, Option<(String, String)>) {
+    let lower = html.to_ascii_lowercase();
+    let page_url_str = page_url.as_str();
+    let mut works = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
+
+    for blk in extract_tag_blocks_rust(html, &lower, "<article", "</article>", 160) {
+        push_html_manga_work_block(&mut works, &mut seen_urls, blk, page_url, page_url_str, site_name);
+    }
+    for blk in extract_tag_blocks_rust(html, &lower, "<li", "</li>", 200) {
+        push_html_manga_work_block(&mut works, &mut seen_urls, blk, page_url, page_url_str, site_name);
+    }
+    for blk in extract_tag_blocks_rust(html, &lower, "<tr", "</tr>", 160) {
+        push_html_manga_work_block(&mut works, &mut seen_urls, blk, page_url, page_url_str, site_name);
+    }
+    if works.len() < 3 {
+        for blk in extract_tag_blocks_rust(html, &lower, "<a", "</a>", 360) {
+            push_html_manga_work_block(&mut works, &mut seen_urls, blk, page_url, page_url_str, site_name);
+        }
+    }
+
+    let mut next_page_url = String::new();
+    let mut prev_page_url = String::new();
+    let mut nav_links = Vec::new();
+    let mut seen_nav = std::collections::HashSet::new();
+    let page_host = page_url.host_str().unwrap_or("");
+
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<a") {
+        let start = pos + rel;
+        let after_kw = start + 2;
+        if after_kw < lower.len()
+            && (lower.as_bytes()[after_kw].is_ascii_whitespace()
+                || lower.as_bytes()[after_kw] == b'>')
+        {
+            if let Some(gt_rel) = lower[start..].find('>') {
+                let tag_end = start + gt_rel;
+                let open_tag = &html[start..=tag_end];
+                let close_rel = lower[tag_end + 1..].find("</a>");
+                let inner = if let Some(cr) = close_rel {
+                    &html[tag_end + 1..tag_end + 1 + cr]
+                } else {
+                    ""
+                };
+                let attrs = parse_tag_attrs_simple(open_tag);
+                if let Some(resolved) = attrs
+                    .get("href")
+                    .and_then(|h| resolve_candidate_url_with_base(h, page_url))
+                {
+                    if !is_skippable_site_href_rust(&resolved, page_url_str) {
+                        let text = strip_html_tags_to_text(inner);
+                        let rel_attr = attrs.get("rel").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                        let text_l = text.to_ascii_lowercase();
+                        if next_page_url.is_empty()
+                            && (rel_attr == "next"
+                                || matches!(text.as_str(), "下一页" | "下一頁" | "›" | "»" | ">")
+                                || text_l == "next")
+                        {
+                            next_page_url = resolved;
+                        } else if prev_page_url.is_empty()
+                            && (rel_attr == "prev"
+                                || matches!(text.as_str(), "上一页" | "上一頁" | "‹" | "«" | "<")
+                                || text_l == "prev"
+                                || text_l == "previous")
+                        {
+                            prev_page_url = resolved;
+                        } else if nav_links.len() < 16
+                            && !seen_urls.contains(&resolved)
+                            && !seen_nav.contains(&resolved)
+                            && (2..=22).contains(&text.chars().count())
+                        {
+                            if let Ok(u) = resolved.parse::<tauri::Url>() {
+                                if u.host_str() == Some(page_host) && u.path() != "/" {
+                                    seen_nav.insert(resolved.clone());
+                                    nav_links.push(MangaSiteNavLink {
+                                        label: text,
+                                        url: resolved,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                pos = tag_end + 1;
+                continue;
+            }
+        }
+        pos = after_kw;
+    }
+
+    let search_form = detect_html_get_search_form_rust(html, page_url);
+    (works, nav_links, next_page_url, prev_page_url, search_form)
+}
+
+#[tauri::command]
+async fn cmd_browse_manga_site(
+    app: tauri::AppHandle,
+    url: String,
+    page: Option<u32>,
+    keyword: Option<String>,
+    order: Option<String>,
+) -> Result<MangaSiteBrowseResult, String> {
+    let raw_input = url.trim();
+    if raw_input.is_empty() {
+        return Err("请输入要浏览的漫画网站地址".to_string());
+    }
+    let page_num = page.unwrap_or(1).clamp(1, 500);
+    let kw = keyword.unwrap_or_default().trim().to_string();
+    let ord = order.unwrap_or_else(|| "latestUploadedChapter".to_string());
+
+    let normalized = if raw_input.to_ascii_lowercase().starts_with("http://")
+        || raw_input.to_ascii_lowercase().starts_with("https://")
+    {
+        raw_input.to_string()
+    } else {
+        format!("https://{raw_input}")
+    };
+    let parsed_target: tauri::Url = normalized
+        .parse()
+        .map_err(|_| "网址格式不正确".to_string())?;
+    let host_raw = parsed_target.host_str().unwrap_or("").to_string();
+    let host_clean = host_raw.trim_start_matches("www.").to_ascii_lowercase();
+    let site_origin = format!(
+        "{}://{}{}",
+        parsed_target.scheme(),
+        host_raw,
+        parsed_target
+            .port()
+            .map(|p| format!(":{p}"))
+            .unwrap_or_default()
+    );
+    let default_site_name = if host_clean.is_empty() {
+        host_raw.clone()
+    } else {
+        host_clean.clone()
+    };
+
+    let base_dir = resolve_storage_dir(&app).ok();
+    let tmp_dir = base_dir.clone().unwrap_or_else(std::env::temp_dir);
+    let _ = fs::create_dir_all(&tmp_dir);
+
+    if host_clean == "mangadex.org" || host_clean == "api.mangadex.org" {
+        let path_str = parsed_target.path();
+        let single_id = path_str
+            .strip_prefix("/title/")
+            .and_then(|rest| rest.split('/').next())
+            .filter(|seg| seg.len() >= 20);
+        if let Some(res) =
+            try_browse_mangadex_rust(page_num, &kw, &ord, single_id, &tmp_dir, base_dir.as_deref())
+        {
+            return Ok(res);
+        }
+    }
+
+    let is_ehentai = host_clean == "e-hentai.org" || host_clean.ends_with(".e-hentai.org");
+    let is_nhentai = host_clean == "nhentai.net"
+        || host_clean == "nhentai.to"
+        || host_clean == "nhentai.xxx";
+    let is_wnacg = host_clean.starts_with("wnacg.");
+
+    let mut used_remote_search = false;
+    let fetch_url = if !kw.is_empty() && is_ehentai {
+        used_remote_search = true;
+        format!(
+            "https://e-hentai.org/?f_search={}&page={}",
+            percent_encode_uri_component(&kw),
+            page_num.saturating_sub(1)
+        )
+    } else if !kw.is_empty() && is_nhentai {
+        used_remote_search = true;
+        format!(
+            "{site_origin}/search/?q={}&page={page_num}",
+            percent_encode_uri_component(&kw)
+        )
+    } else if !kw.is_empty() && is_wnacg {
+        used_remote_search = true;
+        format!(
+            "{site_origin}/search/?q={}&p={page_num}",
+            percent_encode_uri_component(&kw)
+        )
+    } else {
+        parsed_target.to_string()
+    };
+
+    let (mut http_code, _ct, mut final_url_str, mut bytes) = curl_fetch_raw(
+        &fetch_url,
+        None,
+        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "4194304",
+        "20",
+        &tmp_dir,
+        base_dir.as_deref(),
+        "manga_site_html",
+    )?;
+
+    if http_code >= 400 {
+        return Ok(MangaSiteBrowseResult {
+            ok: false,
+            site_url: site_origin,
+            current_url: final_url_str,
+            site_name: default_site_name,
+            engine: "html".to_string(),
+            supports_search: is_ehentai || is_nhentai || is_wnacg,
+            page: page_num,
+            total_pages: None,
+            total_count: None,
+            has_next_page: false,
+            next_page_url: None,
+            prev_page_url: None,
+            works: Vec::new(),
+            nav_links: Vec::new(),
+            error: format!("目标漫画站返回状态码 {http_code}，可能存在访问限制或需配置代理"),
+        });
+    }
+
+    let mut text_body = String::from_utf8_lossy(&bytes).to_string();
+    let mut final_parsed: tauri::Url = final_url_str.parse().unwrap_or_else(|_| parsed_target.clone());
+    let (_t, _a, _c, _d, mut html_site_name) = extract_html_preview_metadata(&text_body, &final_parsed);
+    let mut site_title = if html_site_name.is_empty() {
+        default_site_name.clone()
+    } else {
+        html_site_name
+    };
+    let (mut works, mut nav_links, mut next_page_url, mut prev_page_url, search_form) =
+        extract_html_manga_works_rust(&text_body, &final_parsed, &site_title);
+
+    if !kw.is_empty() && !used_remote_search {
+        if let Some((action_url, param_name)) = search_form.clone() {
+            if let Ok(mut search_u) = action_url.parse::<tauri::Url>() {
+                search_u.query_pairs_mut().append_pair(&param_name, &kw);
+                if let Ok((s_code, _sct, s_final, s_bytes)) = curl_fetch_raw(
+                    search_u.as_str(),
+                    Some(&final_url_str),
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "4194304",
+                    "20",
+                    &tmp_dir,
+                    base_dir.as_deref(),
+                    "manga_site_search",
+                ) {
+                    if s_code < 400 && !s_bytes.is_empty() {
+                        used_remote_search = true;
+                        http_code = s_code;
+                        final_url_str = s_final;
+                        bytes = s_bytes;
+                        text_body = String::from_utf8_lossy(&bytes).to_string();
+                        final_parsed = final_url_str.parse().unwrap_or(parsed_target);
+                        let (_t2, _a2, _c2, _d2, hsn2) =
+                            extract_html_preview_metadata(&text_body, &final_parsed);
+                        html_site_name = hsn2;
+                        site_title = if html_site_name.is_empty() {
+                            default_site_name
+                        } else {
+                            html_site_name
+                        };
+                        let res_tuple = extract_html_manga_works_rust(&text_body, &final_parsed, &site_title);
+                        works = res_tuple.0;
+                        nav_links = res_tuple.1;
+                        next_page_url = res_tuple.2;
+                        prev_page_url = res_tuple.3;
+                    }
+                }
+            }
+        }
+    }
+    let _ = http_code;
+
+    if !kw.is_empty() && !used_remote_search {
+        let kw_lower = kw.to_ascii_lowercase();
+        works.retain(|w| {
+            w.title.to_ascii_lowercase().contains(&kw_lower)
+                || w.author
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains(&kw_lower)
+        });
+    }
+
+    Ok(MangaSiteBrowseResult {
+        ok: true,
+        site_url: site_origin,
+        current_url: final_url_str,
+        site_name: site_title,
+        engine: "html".to_string(),
+        supports_search: is_ehentai || is_nhentai || is_wnacg || search_form.is_some(),
+        page: page_num,
+        total_pages: None,
+        total_count: None,
+        has_next_page: !next_page_url.is_empty(),
+        next_page_url: if next_page_url.is_empty() {
+            None
+        } else {
+            Some(next_page_url)
+        },
+        prev_page_url: if prev_page_url.is_empty() {
+            None
+        } else {
+            Some(prev_page_url)
+        },
+        works,
+        nav_links,
+        error: String::new(),
+    })
+}
+
 #[tauri::command]
 async fn cmd_download_asmr_track(
     app: tauri::AppHandle,
@@ -6209,6 +7047,7 @@ pub fn run() {
             cmd_cache_remote_manga_cover,
             cmd_fetch_remote_image,
             cmd_fetch_manga_preview,
+            cmd_browse_manga_site,
             cmd_get_asmr_download_dir,
             cmd_change_asmr_download_dir,
             cmd_open_asmr_dir,

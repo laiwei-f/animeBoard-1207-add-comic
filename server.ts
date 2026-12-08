@@ -531,10 +531,13 @@ async function startServer() {
         }
       }
 
+      const imgUa = imgUrl.hostname.toLowerCase().endsWith('mangadex.org')
+        ? 'AnimeBoard/1.0'
+        : BROWSER_UA;
       const { response, bytes } = await safeFetchWithRedirects(
         imgUrl.toString(),
         {
-          'User-Agent': BROWSER_UA,
+          'User-Agent': imgUa,
           Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
           Referer: refererHeader,
         },
@@ -656,10 +659,13 @@ async function startServer() {
             refererHeader = safeImgUrl.origin;
           }
         }
+        const imgUa = safeImgUrl.hostname.toLowerCase().endsWith('mangadex.org')
+          ? 'AnimeBoard/1.0'
+          : BROWSER_UA;
         const { response, bytes } = await safeFetchWithRedirects(
           safeImgUrl.toString(),
           {
-            'User-Agent': BROWSER_UA,
+            'User-Agent': imgUa,
             Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
             Referer: refererHeader,
           },
@@ -1712,6 +1718,640 @@ async function startServer() {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '浏览目标 ASMR 网站失败';
+      res.status(400).json({ ok: false, error: msg });
+    }
+  });
+
+  interface WebMangaSiteWorkPreview {
+    id: string;
+    url: string;
+    title: string;
+    author?: string;
+    coverUrl: string;
+    description?: string;
+    siteName?: string;
+    tags?: string[];
+    statusLabel?: string;
+    totalCount?: number;
+    unit?: string;
+  }
+
+  interface WebMangaSiteNavLink {
+    label: string;
+    url: string;
+  }
+
+  const pickMangaTitleFromText = (rawObj: Record<string, unknown> | undefined): string => {
+    if (!rawObj || typeof rawObj !== 'object') return '';
+    for (const key of ['zh', 'zh-hk', 'zh-cn', 'ja-ro', 'en', 'ja']) {
+      const v = rawObj[key];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    for (const v of Object.values(rawObj)) {
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return '';
+  };
+
+  const tryBrowseMangaDexWeb = async (
+    opts: { page: number; keyword: string; order: string; singleId?: string }
+  ) => {
+    const safePage = Math.max(1, Math.min(400, Math.floor(opts.page || 1)));
+    const limit = 24;
+    const offset = (safePage - 1) * limit;
+    const kw = opts.keyword.trim();
+
+    if (opts.singleId) {
+      const singleUrl = `https://api.mangadex.org/manga/${encodeURIComponent(
+        opts.singleId
+      )}?includes[]=cover_art&includes[]=author&includes[]=artist`;
+      const r = await safeFetchWithRedirects(
+        singleUrl,
+        { 'User-Agent': 'AnimeBoard/1.0', Accept: 'application/json' },
+        4 * 1024 * 1024
+      );
+      if (r.response.ok) {
+        const parsed = JSON.parse(new TextDecoder('utf-8').decode(r.bytes)) as Record<string, unknown>;
+        const item = parsed.data as Record<string, unknown> | undefined;
+        if (item && typeof item === 'object') {
+          const id = String(item.id || opts.singleId);
+          const attrs = (item.attributes || {}) as Record<string, unknown>;
+          const rels = Array.isArray(item.relationships) ? (item.relationships as Array<Record<string, unknown>>) : [];
+          let coverFile = '';
+          const authors: string[] = [];
+          for (const rel of rels) {
+            const rAttrs = (rel.attributes || {}) as Record<string, unknown>;
+            if (rel.type === 'cover_art' && typeof rAttrs.fileName === 'string') {
+              coverFile = rAttrs.fileName;
+            } else if ((rel.type === 'author' || rel.type === 'artist') && typeof rAttrs.name === 'string') {
+              const nm = rAttrs.name.trim();
+              if (nm && !authors.includes(nm)) authors.push(nm);
+            }
+          }
+          const title =
+            pickMangaTitleFromText(attrs.title as Record<string, unknown>) ||
+            (Array.isArray(attrs.altTitles)
+              ? attrs.altTitles.map((a) => pickMangaTitleFromText(a as Record<string, unknown>)).find(Boolean) || ''
+              : '') ||
+            id;
+          const desc = pickMangaTitleFromText(attrs.description as Record<string, unknown>);
+          const tags = Array.isArray(attrs.tags)
+            ? attrs.tags
+                .map((tg) => {
+                  const tAttrs = (tg as Record<string, unknown>)?.attributes as Record<string, unknown> | undefined;
+                  return pickMangaTitleFromText(tAttrs?.name as Record<string, unknown>);
+                })
+                .filter(Boolean)
+                .slice(0, 6)
+            : [];
+          const stRaw = String(attrs.status || '').toLowerCase();
+          const statusLabel = stRaw === 'completed' ? '已完结' : stRaw === 'ongoing' ? '连载中' : undefined;
+          const lastChNum = Number(attrs.lastChapter || '');
+          const coverUrl = coverFile
+            ? `https://uploads.mangadex.org/covers/${encodeURIComponent(id)}/${encodeURIComponent(coverFile)}.512.jpg`
+            : '';
+          return {
+            ok: true,
+            siteUrl: 'https://mangadex.org',
+            currentUrl: `https://mangadex.org/title/${encodeURIComponent(id)}`,
+            siteName: 'MangaDex',
+            engine: 'mangadex' as const,
+            supportsSearch: true,
+            page: 1,
+            totalPages: 1,
+            totalCount: 1,
+            hasNextPage: false,
+            works: [
+              {
+                id,
+                url: `https://mangadex.org/title/${encodeURIComponent(id)}`,
+                title,
+                author: authors.slice(0, 2).join(', ') || undefined,
+                coverUrl,
+                description: desc || undefined,
+                siteName: 'MangaDex',
+                tags,
+                statusLabel,
+                totalCount: Number.isFinite(lastChNum) && lastChNum > 0 ? Math.round(lastChNum) : undefined,
+                unit: '话',
+              },
+            ],
+            navLinks: [],
+          };
+        }
+      }
+    }
+
+    const allowedOrders = new Set(['latestUploadedChapter', 'followedCount', 'rating', 'createdAt', 'relevance']);
+    const safeOrder = allowedOrders.has(opts.order) ? opts.order : 'latestUploadedChapter';
+    const orderParam =
+      kw && safeOrder === 'latestUploadedChapter'
+        ? 'order[relevance]=desc'
+        : `order[${safeOrder}]=desc`;
+
+    const queryParts = [
+      `limit=${limit}`,
+      `offset=${offset}`,
+      'includes[]=cover_art',
+      'includes[]=author',
+      'includes[]=artist',
+      'contentRating[]=safe',
+      'contentRating[]=suggestive',
+      'contentRating[]=erotica',
+      orderParam,
+    ];
+    if (kw) queryParts.push(`title=${encodeURIComponent(kw)}`);
+
+    const endpoint = `https://api.mangadex.org/manga?${queryParts.join('&')}`;
+    const r = await safeFetchWithRedirects(
+      endpoint,
+      { 'User-Agent': 'AnimeBoard/1.0', Accept: 'application/json' },
+      6 * 1024 * 1024
+    );
+    if (!r.response.ok) return null;
+    const parsed = JSON.parse(new TextDecoder('utf-8').decode(r.bytes)) as Record<string, unknown>;
+    if (!parsed || !Array.isArray(parsed.data)) return null;
+
+    const works: WebMangaSiteWorkPreview[] = [];
+    for (const rawItem of parsed.data) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const item = rawItem as Record<string, unknown>;
+      const id = String(item.id || '').trim();
+      if (!id) continue;
+      const attrs = (item.attributes || {}) as Record<string, unknown>;
+      const rels = Array.isArray(item.relationships) ? (item.relationships as Array<Record<string, unknown>>) : [];
+      let coverFile = '';
+      const authors: string[] = [];
+      for (const rel of rels) {
+        const rAttrs = (rel.attributes || {}) as Record<string, unknown>;
+        if (rel.type === 'cover_art' && typeof rAttrs.fileName === 'string') {
+          coverFile = rAttrs.fileName;
+        } else if ((rel.type === 'author' || rel.type === 'artist') && typeof rAttrs.name === 'string') {
+          const nm = rAttrs.name.trim();
+          if (nm && !authors.includes(nm)) authors.push(nm);
+        }
+      }
+      const altTitles = Array.isArray(attrs.altTitles)
+        ? (attrs.altTitles as Array<Record<string, unknown>>)
+        : [];
+      const zhAlt = altTitles
+        .map((a) => pickMangaTitleFromText(a))
+        .find((t) => /[\u4e00-\u9fff]/.test(t));
+      const mainTitle = pickMangaTitleFromText(attrs.title as Record<string, unknown>);
+      const title = zhAlt || mainTitle || id;
+      const desc = pickMangaTitleFromText(attrs.description as Record<string, unknown>);
+      const tags = Array.isArray(attrs.tags)
+        ? attrs.tags
+            .map((tg) => {
+              const tAttrs = (tg as Record<string, unknown>)?.attributes as Record<string, unknown> | undefined;
+              return pickMangaTitleFromText(tAttrs?.name as Record<string, unknown>);
+            })
+            .filter(Boolean)
+            .slice(0, 6)
+        : [];
+      const stRaw = String(attrs.status || '').toLowerCase();
+      const statusLabel = stRaw === 'completed' ? '已完结' : stRaw === 'ongoing' ? '连载中' : undefined;
+      const lastChNum = Number(attrs.lastChapter || '');
+      const coverUrl = coverFile
+        ? `https://uploads.mangadex.org/covers/${encodeURIComponent(id)}/${encodeURIComponent(coverFile)}.512.jpg`
+        : '';
+
+      works.push({
+        id,
+        url: `https://mangadex.org/title/${encodeURIComponent(id)}`,
+        title,
+        author: authors.slice(0, 2).join(', ') || undefined,
+        coverUrl,
+        description: desc || undefined,
+        siteName: 'MangaDex',
+        tags,
+        statusLabel,
+        totalCount: Number.isFinite(lastChNum) && lastChNum > 0 ? Math.round(lastChNum) : undefined,
+        unit: '话',
+      });
+    }
+
+    const totalCount = typeof parsed.total === 'number' ? parsed.total : undefined;
+    const totalPages = totalCount ? Math.max(1, Math.min(400, Math.ceil(totalCount / limit))) : undefined;
+    const hasNextPage = totalPages ? safePage < totalPages : works.length >= limit;
+
+    return {
+      ok: true,
+      siteUrl: 'https://mangadex.org',
+      currentUrl: kw
+        ? `https://mangadex.org/titles?q=${encodeURIComponent(kw)}&page=${safePage}`
+        : `https://mangadex.org/titles?page=${safePage}`,
+      siteName: 'MangaDex',
+      engine: 'mangadex' as const,
+      supportsSearch: true,
+      page: safePage,
+      totalPages,
+      totalCount,
+      hasNextPage,
+      works,
+      navLinks: [],
+    };
+  };
+
+  const extractHtmlMangaWorksWeb = (
+    html: string,
+    pageUrl: string,
+    siteName: string
+  ): {
+    works: WebMangaSiteWorkPreview[];
+    navLinks: WebMangaSiteNavLink[];
+    nextPageUrl: string;
+    prevPageUrl: string;
+    searchFormAction?: { actionUrl: string; paramName: string };
+  } => {
+    const works: WebMangaSiteWorkPreview[] = [];
+    const seenWorkUrls = new Set<string>();
+    const parsedPage = new URL(pageUrl);
+
+    const isSkippableHref = (href: string): boolean => {
+      if (!href) return true;
+      const lower = href.toLowerCase();
+      if (
+        lower === pageUrl.toLowerCase() ||
+        /\.(?:css|js|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|eot)(\?|$)/i.test(lower) ||
+        /\/(?:login|register|signup|signin|logout|account|cart|checkout|privacy|terms|about|contact|rss|feed|faq)\b/i.test(
+          lower
+        )
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const pickImgFromBlock = (block: string): string => {
+      const imgs = block.match(/<img\b[^>]*>/gi) || [];
+      for (const tag of imgs) {
+        const attrs = parseTagAttributes(tag);
+        const srcsetRaw = attrs['data-srcset'] || attrs.srcset || '';
+        const srcsetFirst = srcsetRaw ? srcsetRaw.split(',')[0]?.trim().split(/\s+/)[0] || '' : '';
+        const rawSrc =
+          attrs['data-src'] ||
+          attrs['data-original'] ||
+          attrs['data-lazy-src'] ||
+          attrs['data-cover'] ||
+          attrs['data-thumb'] ||
+          attrs['data-echo'] ||
+          attrs.src ||
+          srcsetFirst ||
+          '';
+        if (/^data:image\/svg/i.test(rawSrc) || /^data:image\/gif;base64,R0lGOD/i.test(rawSrc)) {
+          continue;
+        }
+        const resolved = resolveCandidateUrl(rawSrc, pageUrl);
+        if (!resolved) continue;
+        const sig = `${resolved} ${attrs.class || ''} ${attrs.alt || ''}`.toLowerCase();
+        if (/avatar|logo|icon|favicon|spinner|loading|placeholder|1x1|pixel|emoji|blank|\.svg(\?|$)/i.test(sig)) {
+          continue;
+        }
+        return resolved;
+      }
+      const bgMatch = block.match(/background-image\s*:\s*url\(\s*['"]?([^'")\s]+)['"]?\s*\)/i);
+      if (bgMatch?.[1]) {
+        const resolved = resolveCandidateUrl(bgMatch[1], pageUrl);
+        if (resolved && !/logo|icon|avatar|spinner|\.svg(\?|$)/i.test(resolved.toLowerCase())) {
+          return resolved;
+        }
+      }
+      return '';
+    };
+
+    const pickTitleFromBlock = (block: string, anchorTag: string, anchorInner: string): string => {
+      const titleClassMatch = block.match(
+        /<(?:div|span|p|a|h[1-5])[^>]*class="[^"]*(?:title|glink|name|caption|subject|heading)[^"]*"[^>]*>([\s\S]*?)<\/(?:div|span|p|a|h[1-5])>/i
+      );
+      if (titleClassMatch) {
+        const t = cleanText(titleClassMatch[1].replace(/<[^>]+>/g, ' '));
+        if (t.length >= 2 && t.length <= 220) return t;
+      }
+      const hMatch = block.match(/<h[1-5]\b[^>]*>([\s\S]*?)<\/h[1-5]>/i);
+      if (hMatch) {
+        const t = cleanText(hMatch[1].replace(/<[^>]+>/g, ' '));
+        if (t.length >= 2 && t.length <= 220) return t;
+      }
+      const attrs = parseTagAttributes(anchorTag);
+      if (attrs.title && cleanText(attrs.title).length >= 2) {
+        return cleanText(attrs.title);
+      }
+      const imgMatch = block.match(/<img\b[^>]*>/i);
+      if (imgMatch) {
+        const imgAttrs = parseTagAttributes(imgMatch[0]);
+        const alt = cleanText(imgAttrs.alt || imgAttrs.title || '');
+        if (alt.length >= 2 && !/^(image|cover|thumb|img|poster)$/i.test(alt)) return alt;
+      }
+      return cleanText(anchorInner.replace(/<[^>]+>/g, ' '));
+    };
+
+    const tryPushBlock = (block: string) => {
+      if (works.length >= 60) return;
+      const anchorRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+      let am: RegExpExecArray | null;
+      let bestHref = '';
+      let bestTag = '';
+      let bestInner = '';
+      while ((am = anchorRe.exec(block)) !== null) {
+        const fullTag = `<a${am[1]}>`;
+        const attrs = parseTagAttributes(fullTag);
+        const resolved = resolveCandidateUrl(attrs.href || '', pageUrl);
+        if (!resolved || isSkippableHref(resolved)) continue;
+        const innerText = cleanText(am[2].replace(/<[^>]+>/g, ' '));
+        const hasImg = /<img\b/i.test(am[2]);
+        const looksLikeWorkUrl =
+          /\/(?:g|manga|comic|book|title|series|album|photos|gallery|work|detail|read|view|id)[/-]/i.test(resolved);
+        if (!bestHref || looksLikeWorkUrl || hasImg || (innerText.length > 4 && !/^(更多|详情|阅读|read)$/i.test(innerText))) {
+          bestHref = resolved;
+          bestTag = fullTag;
+          bestInner = am[2];
+          if (looksLikeWorkUrl && hasImg) break;
+        }
+      }
+      if (!bestHref || seenWorkUrls.has(bestHref)) return;
+
+      const coverUrl = pickImgFromBlock(block);
+      if (!coverUrl) return;
+
+      const title = pickTitleFromBlock(block, bestTag, bestInner);
+      if (!title || title.length < 2) return;
+
+      seenWorkUrls.add(bestHref);
+
+      let author: string | undefined;
+      const authorMatch = block.match(
+        /<(?:span|a|div|p)[^>]*class="[^"]*(?:author|artist|creator|circle|maker|uploader)[^"]*"[^>]*>([\s\S]*?)<\/(?:span|a|div|p)>/i
+      );
+      if (authorMatch) {
+        const aText = cleanText(authorMatch[1].replace(/<[^>]+>/g, ' '));
+        if (aText && aText.length <= 60 && aText !== title) author = aText;
+      }
+
+      const tags: string[] = [];
+      const tagMatches = block.matchAll(
+        /<(?:span|a|div)[^>]*class="[^"]*(?:tag|genre|gt|badge|cat)[^"]*"[^>]*>([\s\S]*?)<\/(?:span|a|div)>/gi
+      );
+      for (const tm of tagMatches) {
+        const tg = cleanText(tm[1].replace(/<[^>]+>/g, ' '));
+        if (tg && tg.length <= 24 && !tags.includes(tg) && tg !== title) {
+          tags.push(tg);
+          if (tags.length >= 4) break;
+        }
+      }
+
+      let totalCount: number | undefined;
+      let unit: string | undefined;
+      const plainBlock = cleanText(block.replace(/<[^>]+>/g, ' '));
+      const countMatch = plainBlock.match(/(\d{1,5})\s*(话|話|章|卷|页|頁|P|pages)\b/i);
+      if (countMatch) {
+        const n = Number(countMatch[1]);
+        if (Number.isFinite(n) && n > 0) {
+          totalCount = n;
+          const uRaw = countMatch[2].toLowerCase();
+          unit = uRaw === 'p' || uRaw === 'pages' || uRaw === '页' || uRaw === '頁' ? '页' : uRaw === '卷' ? '卷' : '话';
+        }
+      }
+
+      works.push({
+        id: `mweb-${works.length + 1}`,
+        url: bestHref,
+        title: title.slice(0, 180),
+        author,
+        coverUrl,
+        siteName,
+        tags,
+        totalCount,
+        unit,
+      });
+    };
+
+    const blockContainers = [
+      ...(html.match(/<article\b[^>]*>[\s\S]*?<\/article>/gi) || []),
+      ...(html.match(/<li\b[^>]*>[\s\S]*?<\/li>/gi) || []),
+      ...(html.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi) || []),
+      ...(html.match(
+        /<div\b[^>]*class="[^"]*(?:manga|comic|book|gallery|thumb|item|card|post|entry|gl1t|gl3t|cover|unit|search_result)[^"]*"[^>]*>[\s\S]*?<\/div>/gi
+      ) || []),
+    ];
+    for (const blk of blockContainers.slice(0, 380)) {
+      tryPushBlock(blk);
+    }
+
+    if (works.length < 3) {
+      const anchorBlocks = html.match(/<a\b[^>]*>[\s\S]*?<\/a>/gi) || [];
+      for (const ab of anchorBlocks.slice(0, 420)) {
+        tryPushBlock(ab);
+      }
+    }
+
+    // Detect GET search form inside HTML so generic comic sites support keyword search
+    let searchFormAction: { actionUrl: string; paramName: string } | undefined;
+    const formMatches = html.match(/<form\b[^>]*>[\s\S]*?<\/form>/gi) || [];
+    for (const fm of formMatches) {
+      const fmTagMatch = fm.match(/^<form\b([^>]*)>/i);
+      const fmAttrs = fmTagMatch ? parseTagAttributes(`<form${fmTagMatch[1]}>`) : {};
+      const method = (fmAttrs.method || 'get').toLowerCase();
+      if (method !== 'get') continue;
+      const inputMatches = fm.match(/<input\b[^>]*>/gi) || [];
+      for (const inp of inputMatches) {
+        const iAttrs = parseTagAttributes(inp);
+        const iName = (iAttrs.name || '').trim();
+        const iType = (iAttrs.type || 'text').toLowerCase();
+        if (
+          iName &&
+          (iType === 'search' || iType === 'text' || !iAttrs.type) &&
+          /^(?:q|s|k|kw|wd|key|keyword|search|query|title|name|f_search)$/i.test(iName)
+        ) {
+          const actionResolved = resolveCandidateUrl(fmAttrs.action || pageUrl, pageUrl) || pageUrl;
+          searchFormAction = { actionUrl: actionResolved, paramName: iName };
+          break;
+        }
+      }
+      if (searchFormAction) break;
+    }
+
+    // Extract pagination & category nav links
+    let nextPageUrl = '';
+    let prevPageUrl = '';
+    const navLinks: WebMangaSiteNavLink[] = [];
+    const seenNav = new Set<string>();
+    const allAnchors = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+    let nm: RegExpExecArray | null;
+    while ((nm = allAnchors.exec(html)) !== null) {
+      const tag = `<a${nm[1]}>`;
+      const attrs = parseTagAttributes(tag);
+      const resolved = resolveCandidateUrl(attrs.href || '', pageUrl);
+      if (!resolved || isSkippableHref(resolved)) continue;
+      const text = cleanText(nm[2].replace(/<[^>]+>/g, ' '));
+      const rel = (attrs.rel || '').toLowerCase();
+
+      if (!nextPageUrl && (rel === 'next' || /^(?:下一页|下一頁|next|›|»|>)$/i.test(text))) {
+        nextPageUrl = resolved;
+        continue;
+      }
+      if (!prevPageUrl && (rel === 'prev' || /^(?:上一页|上一頁|prev|previous|‹|«|<)$/i.test(text))) {
+        prevPageUrl = resolved;
+        continue;
+      }
+
+      if (navLinks.length < 16 && text.length >= 2 && text.length <= 22 && !seenWorkUrls.has(resolved)) {
+        try {
+          const u = new URL(resolved);
+          if (u.hostname === parsedPage.hostname && !seenNav.has(resolved)) {
+            const pathLower = u.pathname.toLowerCase();
+            if (
+              pathLower !== '/' &&
+              (/(?:cat|category|tag|genre|sort|rank|top|new|hot|manga|comic|doujin|list|page|browse|latest|popular)/i.test(
+                resolved
+              ) ||
+                text.length <= 10)
+            ) {
+              seenNav.add(resolved);
+              navLinks.push({ label: text, url: resolved });
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    return { works, navLinks, nextPageUrl, prevPageUrl, searchFormAction };
+  };
+
+  app.post('/api/manga-site-browse', async (req, res) => {
+    try {
+      const rawUrlInput = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      if (!rawUrlInput) {
+        res.status(400).json({ ok: false, error: '请输入要浏览的漫画网站地址' });
+        return;
+      }
+      const page = typeof req.body?.page === 'number' ? req.body.page : Number(req.body?.page || 1) || 1;
+      const keyword = typeof req.body?.keyword === 'string' ? req.body.keyword.trim() : '';
+      const order = typeof req.body?.order === 'string' ? req.body.order.trim() : 'latestUploadedChapter';
+
+      const normalizedInput = /^https?:\/\//i.test(rawUrlInput) ? rawUrlInput : `https://${rawUrlInput}`;
+      const targetUrl = (await assertSafePublicHttpUrl(normalizedInput)).toString();
+      const parsedTarget = new URL(targetUrl);
+      const hostClean = parsedTarget.hostname.replace(/^www\./i, '').toLowerCase();
+      const siteOrigin = `${parsedTarget.protocol}//${parsedTarget.host}`;
+      const defaultSiteName = hostClean || parsedTarget.hostname;
+
+      if (hostClean === 'mangadex.org' || hostClean === 'api.mangadex.org') {
+        const titleUuidMatch = parsedTarget.pathname.match(/\/title\/([0-9a-f-]{20,})/i);
+        const mdRes = await tryBrowseMangaDexWeb({
+          page,
+          keyword,
+          order,
+          singleId: titleUuidMatch?.[1],
+        });
+        if (mdRes) {
+          res.json(mdRes);
+          return;
+        }
+      }
+
+      let fetchUrl = targetUrl;
+      const isEhentai = /(?:^|\.)e-hentai\.org$/i.test(hostClean);
+      const isNhentai = /(?:^|\.)nhentai\.(?:net|to|xxx)$/i.test(hostClean);
+      const isWnacg = /(?:^|\.)wnacg\.[a-z]+$/i.test(hostClean);
+      let usedRemoteSearch = false;
+
+      if (keyword) {
+        if (isEhentai) {
+          fetchUrl = `https://e-hentai.org/?f_search=${encodeURIComponent(keyword)}&page=${Math.max(0, page - 1)}`;
+          usedRemoteSearch = true;
+        } else if (isNhentai) {
+          fetchUrl = `${siteOrigin}/search/?q=${encodeURIComponent(keyword)}&page=${Math.max(1, page)}`;
+          usedRemoteSearch = true;
+        } else if (isWnacg) {
+          fetchUrl = `${siteOrigin}/search/?q=${encodeURIComponent(keyword)}&p=${Math.max(1, page)}`;
+          usedRemoteSearch = true;
+        }
+      }
+
+      const fetchHtmlPage = async (urlToLoad: string) =>
+        safeFetchWithRedirects(
+          urlToLoad,
+          {
+            'User-Agent': BROWSER_UA,
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7',
+          },
+          MAX_HTML_BYTES
+        );
+
+      let { finalUrl, response, bytes } = await fetchHtmlPage(fetchUrl);
+
+      if (!response.ok) {
+        res.status(502).json({
+          ok: false,
+          siteUrl: siteOrigin,
+          currentUrl: finalUrl,
+          siteName: defaultSiteName,
+          engine: 'html',
+          supportsSearch: isEhentai || isNhentai || isWnacg,
+          page,
+          hasNextPage: false,
+          works: [],
+          navLinks: [],
+          error: `目标漫画站返回状态码 ${response.status}，可能存在访问限制或需配置代理`,
+        });
+        return;
+      }
+
+      let contentType = (response.headers.get('content-type') || '').toLowerCase();
+      let textBody = decodeHtmlBytes(bytes, contentType);
+      let meta = extractMetadataFromHtml(textBody, finalUrl);
+      let siteTitle = meta.siteName || defaultSiteName;
+      let extracted = extractHtmlMangaWorksWeb(textBody, finalUrl, siteTitle);
+
+      // If user entered a search keyword on a generic site with a GET search form, execute that search
+      if (keyword && !usedRemoteSearch && extracted.searchFormAction) {
+        try {
+          const searchTarget = new URL(extracted.searchFormAction.actionUrl);
+          searchTarget.searchParams.set(extracted.searchFormAction.paramName, keyword);
+          const safeSearchUrl = (await assertSafePublicHttpUrl(searchTarget.toString())).toString();
+          const sr = await fetchHtmlPage(safeSearchUrl);
+          if (sr.response.ok) {
+            finalUrl = sr.finalUrl;
+            contentType = (sr.response.headers.get('content-type') || '').toLowerCase();
+            textBody = decodeHtmlBytes(sr.bytes, contentType);
+            meta = extractMetadataFromHtml(textBody, finalUrl);
+            siteTitle = meta.siteName || defaultSiteName;
+            extracted = extractHtmlMangaWorksWeb(textBody, finalUrl, siteTitle);
+            usedRemoteSearch = true;
+          }
+        } catch {
+          // fallback to local filter below
+        }
+      }
+
+      let filteredWorks = extracted.works;
+      if (keyword && !usedRemoteSearch) {
+        const kwLower = keyword.toLowerCase();
+        filteredWorks = extracted.works.filter((w) =>
+          [w.title, w.author || '', ...(w.tags || [])].join(' ').toLowerCase().includes(kwLower)
+        );
+      }
+
+      res.json({
+        ok: true,
+        siteUrl: siteOrigin,
+        currentUrl: finalUrl,
+        siteName: siteTitle,
+        engine: 'html',
+        supportsSearch: Boolean(isEhentai || isNhentai || isWnacg || extracted.searchFormAction),
+        page,
+        hasNextPage: Boolean(extracted.nextPageUrl),
+        nextPageUrl: extracted.nextPageUrl || undefined,
+        prevPageUrl: extracted.prevPageUrl || undefined,
+        works: filteredWorks,
+        navLinks: extracted.navLinks,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '浏览目标漫画网站失败';
       res.status(400).json({ ok: false, error: msg });
     }
   });

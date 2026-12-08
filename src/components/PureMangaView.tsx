@@ -1,9 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   BookImage,
+  BookmarkPlus,
   Check,
   ChevronDown,
   ClipboardPaste,
+  Compass,
   ExternalLink,
   FolderOpen,
   Globe,
@@ -70,8 +73,93 @@ interface PreviewApiResponse {
   error?: string;
 }
 
+interface MangaSiteBookmark {
+  id: string;
+  name: string;
+  url: string;
+  createdAt: number;
+}
+
+interface MangaSiteWorkPreview {
+  id: string;
+  url: string;
+  title: string;
+  author?: string;
+  coverUrl: string;
+  description?: string;
+  siteName?: string;
+  tags?: string[];
+  statusLabel?: string;
+  totalCount?: number;
+  unit?: string;
+}
+
+interface MangaSiteNavLink {
+  label: string;
+  url: string;
+}
+
+interface MangaSiteBrowseResponse {
+  ok: boolean;
+  siteUrl: string;
+  currentUrl: string;
+  siteName: string;
+  engine: 'mangadex' | 'html';
+  supportsSearch: boolean;
+  page: number;
+  totalPages?: number;
+  totalCount?: number;
+  hasNextPage: boolean;
+  nextPageUrl?: string;
+  prevPageUrl?: string;
+  works: MangaSiteWorkPreview[];
+  navLinks: MangaSiteNavLink[];
+  error?: string;
+}
+
 const STATUS_OPTIONS: PureMangaStatus[] = ['想看', '追更中', '养肥中', '已看完', '搁置'];
 const UNIT_OPTIONS = ['话', '卷', '本', '页'];
+
+const MANGA_SITES_STORAGE_KEY = 'anime_tracker_manga_sites_v1';
+const DEFAULT_MANGA_SITES: MangaSiteBookmark[] = [
+  { id: 'msite-mangadex', name: 'MangaDex', url: 'https://mangadex.org', createdAt: 1 },
+  { id: 'msite-ehentai', name: 'E-Hentai', url: 'https://e-hentai.org', createdAt: 2 },
+];
+
+const QUICK_MANGA_SITE_PRESETS: Array<{ name: string; url: string }> = [
+  { name: 'MangaDex', url: 'https://mangadex.org' },
+  { name: 'E-Hentai', url: 'https://e-hentai.org' },
+  { name: 'nhentai', url: 'https://nhentai.net' },
+  { name: '绅士漫画 (Wnacg)', url: 'https://www.wnacg.com' },
+];
+
+function loadSavedMangaSites(): MangaSiteBookmark[] {
+  try {
+    const raw = localStorage.getItem(MANGA_SITES_STORAGE_KEY);
+    if (!raw) return DEFAULT_MANGA_SITES;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return DEFAULT_MANGA_SITES;
+    return parsed
+      .filter((s) => s && typeof s.url === 'string' && s.url.trim())
+      .map((s, idx) => ({
+        id: String(s.id || `msite-${idx}-${Date.now()}`),
+        name: String(s.name || s.url).trim(),
+        url: String(s.url).trim(),
+        createdAt: typeof s.createdAt === 'number' ? s.createdAt : idx + 1,
+      }));
+  } catch {
+    return DEFAULT_MANGA_SITES;
+  }
+}
+
+function normalizeMangaSiteCompareKey(rawUrl: string): string {
+  return String(rawUrl || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/^www\./i, '')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+}
 
 const MANGA_CARD_HEIGHT_KEY = 'anime_tracker_manga_card_height_v1';
 const DEFAULT_MANGA_CARD_HEIGHT = 420;
@@ -855,6 +943,27 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
   const [editFetching, setEditFetching] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<PureMangaItem | null>(null);
 
+  // Saved manga websites & in-app site browser modal
+  const [savedSites, setSavedSites] = useState<MangaSiteBookmark[]>(loadSavedMangaSites);
+  const [addSiteModalOpen, setAddSiteModalOpen] = useState(false);
+  const [siteNameDraft, setSiteNameDraft] = useState('');
+  const [siteUrlDraft, setSiteUrlDraft] = useState('');
+
+  const [siteBrowserOpen, setSiteBrowserOpen] = useState(false);
+  const [activeSiteId, setActiveSiteId] = useState<string | null>(null);
+  const [siteAddressInput, setSiteAddressInput] = useState('');
+  const [siteKeywordInput, setSiteKeywordInput] = useState('');
+  const [siteAppliedKeyword, setSiteAppliedKeyword] = useState('');
+  const [siteOrder, setSiteOrder] = useState('latestUploadedChapter');
+  const [siteLoading, setSiteLoading] = useState(false);
+  const [siteError, setSiteError] = useState<string | null>(null);
+  const [siteData, setSiteData] = useState<MangaSiteBrowseResponse | null>(null);
+  const [siteHistory, setSiteHistory] = useState<
+    Array<{ url: string; page: number; keyword: string; order: string }>
+  >([]);
+  const [collectingWorkKeys, setCollectingWorkKeys] = useState<Set<string>>(() => new Set());
+  const siteBrowseSeqRef = useRef(0);
+
   const isTauriEnv = Boolean(getTauriInvoke());
 
   const refreshCachedCoverIds = async () => {
@@ -954,6 +1063,14 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
       // ignore storage quota errors
     }
   }, [cardHeight]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(MANGA_SITES_STORAGE_KEY, JSON.stringify(savedSites));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [savedSites]);
 
   useEffect(() => {
     if (!heightMenuOpen && !openLinksCardId && !tagMenuOpen && !authorMenuOpen) return;
@@ -1501,6 +1618,273 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
     setQuickLinkUrl('');
   };
 
+  const findExistingMangaInLibrary = (w: MangaSiteWorkPreview): PureMangaItem | undefined => {
+    const urlKey = normalizeMangaSiteCompareKey(w.url);
+    const titleNorm = w.title.trim().toLowerCase();
+    return items.find((it) => {
+      if (urlKey && it.url && normalizeMangaSiteCompareKey(it.url) === urlKey) return true;
+      if (
+        urlKey &&
+        (it.links || []).some((lk) => lk.url && normalizeMangaSiteCompareKey(lk.url) === urlKey)
+      ) {
+        return true;
+      }
+      if (titleNorm && it.title.trim().toLowerCase() === titleNorm) return true;
+      return false;
+    });
+  };
+
+  const fetchMangaSiteBrowse = async (opts: {
+    url: string;
+    page?: number;
+    keyword?: string;
+    order?: string;
+    pushHistory?: boolean;
+  }) => {
+    const trimmedUrl = normalizeInputHttpUrl(opts.url);
+    if (!trimmedUrl) {
+      onToast('请输入有效的漫画网站地址');
+      return;
+    }
+
+    if (opts.pushHistory && siteData?.currentUrl) {
+      setSiteHistory((prev) => [
+        ...prev.slice(-14),
+        {
+          url: siteData.currentUrl,
+          page: siteData.page || 1,
+          keyword: siteAppliedKeyword,
+          order: siteOrder,
+        },
+      ]);
+    }
+
+    const pageNum = opts.page ?? 1;
+    const kw = (opts.keyword ?? siteAppliedKeyword).trim();
+    const ord = opts.order ?? siteOrder;
+
+    const seq = ++siteBrowseSeqRef.current;
+    setSiteLoading(true);
+    setSiteError(null);
+    setSiteAddressInput(trimmedUrl);
+
+    try {
+      const invoke = getTauriInvoke();
+      let resData: MangaSiteBrowseResponse;
+      if (invoke) {
+        resData = (await invoke('cmd_browse_manga_site', {
+          url: trimmedUrl,
+          page: pageNum,
+          keyword: kw || null,
+          order: ord,
+        })) as MangaSiteBrowseResponse;
+      } else {
+        const res = await fetch('/api/manga-site-browse', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: trimmedUrl,
+            page: pageNum,
+            keyword: kw,
+            order: ord,
+          }),
+        });
+        resData = (await res.json()) as MangaSiteBrowseResponse;
+      }
+
+      if (seq !== siteBrowseSeqRef.current) return;
+      setSiteData(resData);
+      if (resData.currentUrl) setSiteAddressInput(resData.currentUrl);
+      if (!resData.ok) {
+        setSiteError(resData.error || '未能解析该漫画站点内容，可点击右上角在外部浏览器打开');
+      }
+    } catch (err) {
+      if (seq !== siteBrowseSeqRef.current) return;
+      setSiteError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (seq === siteBrowseSeqRef.current) {
+        setSiteLoading(false);
+      }
+    }
+  };
+
+  const handleOpenSavedSite = (site: MangaSiteBookmark) => {
+    setActiveSiteId(site.id);
+    setSiteBrowserOpen(true);
+    setSiteHistory([]);
+    setSiteKeywordInput('');
+    setSiteAppliedKeyword('');
+    setSiteOrder('latestUploadedChapter');
+    setSiteData(null);
+    void fetchMangaSiteBrowse({
+      url: site.url,
+      page: 1,
+      keyword: '',
+      order: 'latestUploadedChapter',
+      pushHistory: false,
+    });
+  };
+
+  const handleAddSiteBookmark = () => {
+    const normUrl = normalizeInputHttpUrl(siteUrlDraft);
+    if (!normUrl || !safeHref(normUrl)) {
+      onToast('请输入有效的 http 或 https 网站网址');
+      return;
+    }
+    const cleanName = siteNameDraft.trim() || getHostLabel(normUrl);
+    const key = normalizeMangaSiteCompareKey(normUrl);
+    const existing = savedSites.find((s) => normalizeMangaSiteCompareKey(s.url) === key);
+    if (existing) {
+      setAddSiteModalOpen(false);
+      setSiteNameDraft('');
+      setSiteUrlDraft('');
+      handleOpenSavedSite(existing);
+      onToast(`网站「${existing.name}」已在列表中，已为你打开`);
+      return;
+    }
+
+    const newSite: MangaSiteBookmark = {
+      id: `msite-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      name: cleanName,
+      url: normUrl,
+      createdAt: Date.now(),
+    };
+    setSavedSites((prev) => [...prev, newSite]);
+    setAddSiteModalOpen(false);
+    setSiteNameDraft('');
+    setSiteUrlDraft('');
+    onToast(`已添加网站「${cleanName}」，点击即可站内浏览`);
+    handleOpenSavedSite(newSite);
+  };
+
+  const handleDeleteSavedSite = (siteId: string) => {
+    setSavedSites((prev) => prev.filter((s) => s.id !== siteId));
+    if (activeSiteId === siteId) setActiveSiteId(null);
+  };
+
+  const handleQuickCollectMangaWork = async (work: MangaSiteWorkPreview) => {
+    const existing = findExistingMangaInLibrary(work);
+    if (existing) {
+      onToast(`《${existing.title}》已在纯漫画库中`);
+      return;
+    }
+    const workKey = work.url || work.id;
+    if (collectingWorkKeys.has(workKey)) return;
+
+    setCollectingWorkKeys((prev) => new Set(prev).add(workKey));
+    try {
+      let preview: PreviewApiResponse | null = null;
+      if (work.url) {
+        try {
+          preview = await requestMangaPreview(work.url);
+        } catch {
+          preview = null;
+        }
+      }
+
+      const okPreview = preview && preview.ok ? preview : null;
+      const finalUrl = normalizeInputHttpUrl(okPreview?.url || work.url);
+      if (!finalUrl || !safeHref(finalUrl)) {
+        onToast('该作品链接无效，无法收录');
+        return;
+      }
+
+      const finalTitle = (work.title || okPreview?.title || getHostLabel(finalUrl) || '未命名漫画').trim();
+      const finalAuthor = (work.author || okPreview?.author || '').trim() || undefined;
+      const finalCoverRaw = normalizeCoverUrlInput(work.coverUrl || okPreview?.imageUrl || '');
+      const rawCover = isSafeImageSrc(finalCoverRaw) ? finalCoverRaw : '';
+      const finalDesc = (work.description || okPreview?.description || '').trim();
+      const finalSiteName = (work.siteName || okPreview?.siteName || siteData?.siteName || getHostLabel(finalUrl)).trim();
+
+      const now = Date.now();
+      const id = `pm-${now}-${Math.random().toString(36).slice(2, 7)}`;
+      const isDataCover = isDataImageUrl(rawCover);
+      let localCoverId: string | undefined;
+      if (isDataCover) {
+        const saved = await saveLocalCoverFromDataUrl(id, rawCover);
+        if (saved) {
+          localCoverId = id;
+          await refreshCachedCoverIds();
+        }
+      } else if (/^https?:\/\//i.test(rawCover)) {
+        localCoverId = id;
+        autoCachedIdsRef.current.add(id);
+      }
+
+      const mappedStatus: PureMangaStatus =
+        work.statusLabel === '已完结'
+          ? '已看完'
+          : work.statusLabel === '连载中'
+          ? '追更中'
+          : '想看';
+
+      const newItem: PureMangaItem = {
+        id,
+        url: finalUrl,
+        links: [],
+        title: finalTitle,
+        author: finalAuthor,
+        coverUrl: isDataCover ? '' : rawCover,
+        localCoverId,
+        coverAspectRatio: 0.72,
+        siteName: finalSiteName,
+        description: finalDesc,
+        status: mappedStatus,
+        unit: work.unit || '话',
+        watched: 0,
+        total: Math.max(1, work.totalCount || 1),
+        tags: (work.tags || []).slice(0, 8),
+        note: '',
+        favorite: false,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      onAddItem(newItem);
+      onToast(`已一键收录《${finalTitle}》到纯漫画板块`);
+
+      if (!isDataCover && /^https?:\/\//i.test(rawCover)) {
+        void cacheRemoteCoverLocally(id, rawCover, finalUrl).then((ok) => {
+          setCoverVersions((prev) => ({ ...prev, [id]: (prev[id] || 0) + 1 }));
+          if (ok) {
+            void refreshCachedCoverIds();
+          }
+        });
+      }
+    } finally {
+      setCollectingWorkKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(workKey);
+        return next;
+      });
+    }
+  };
+
+  const handleFillDraftFromSiteWork = (work: MangaSiteWorkPreview) => {
+    setSiteBrowserOpen(false);
+    setUrlInput(work.url || '');
+    setResolvedUrl(work.url || '');
+    setTitleInput(work.title || '');
+    setAuthorInput(work.author || '');
+    setCoverInput(work.coverUrl || '');
+    setSiteNameInput(work.siteName || siteData?.siteName || getHostLabel(work.url));
+    setDescInput(work.description || '');
+    setTagsInput((work.tags || []).slice(0, 8).join(' '));
+    setUnitInput(work.unit || '话');
+    setTotalInput(Math.max(1, work.totalCount || 1));
+    setStatusInput(
+      work.statusLabel === '已完结'
+        ? '已看完'
+        : work.statusLabel === '连载中'
+        ? '追更中'
+        : '想看'
+    );
+    setHasPreviewPanel(true);
+    if (work.url) {
+      void fetchPreviewFromUrl(work.url, true, true);
+    }
+  };
+
   const draftPreviewWidth = Math.max(148, Math.min(400, Math.round(208 * (draftRatio || 0.75))));
   const editPreviewWidth = Math.max(130, Math.min(280, Math.round(192 * (editRatio || 0.75))));
   const safeCardHeight = clampCardHeight(cardHeight);
@@ -1630,6 +2014,48 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                 <span>读取预览图与名称</span>
               </>
             )}
+          </button>
+        </div>
+
+        {/* Saved Manga Websites Strip */}
+        <div className="flex items-center gap-1.5 flex-wrap pt-0.5 text-xs">
+          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 mr-0.5">
+            <Compass className="w-3.5 h-3.5 text-pink-600" />
+            <span>常用网站:</span>
+          </span>
+
+          {savedSites.map((site) => (
+            <div
+              key={site.id}
+              className="group/msite inline-flex items-center rounded-lg border border-zinc-200 bg-zinc-50/90 hover:border-pink-300 hover:bg-pink-50/70 transition-colors overflow-hidden"
+            >
+              <button
+                type="button"
+                onClick={() => handleOpenSavedSite(site)}
+                className="inline-flex items-center gap-1.5 pl-2.5 pr-2 py-1 text-[11px] font-medium text-zinc-700 hover:text-pink-700"
+                title={`站内打开 ${site.name}（${site.url}）浏览作品`}
+              >
+                <Globe className="w-3 h-3 text-pink-500 shrink-0" />
+                <span>{site.name}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDeleteSavedSite(site.id)}
+                className="pr-1.5 pl-0.5 py-1 text-zinc-400 hover:text-rose-600 opacity-60 group-hover/msite:opacity-100 transition-opacity"
+                title={`移除网站「${site.name}」`}
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          ))}
+
+          <button
+            type="button"
+            onClick={() => setAddSiteModalOpen(true)}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-dashed border-zinc-300 hover:border-pink-400 hover:bg-pink-50/50 text-[11px] font-medium text-zinc-600 hover:text-pink-700 transition-colors"
+          >
+            <Plus className="w-3 h-3" />
+            <span>添加网站</span>
           </button>
         </div>
 
@@ -2949,6 +3375,618 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
             <option key={`datalist-author-${a.author}`} value={a.author} />
           ))}
         </datalist>
+      )}
+
+      {/* ==================================================================== */}
+      {/* Add Manga Website Modal                                              */}
+      {/* ==================================================================== */}
+      {addSiteModalOpen && (
+        <div
+          className="fixed inset-0 z-[70] bg-black/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => setAddSiteModalOpen(false)}
+        >
+          <div
+            className="bg-white border border-zinc-200 rounded-2xl w-full max-w-md shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-zinc-200 flex items-center justify-between">
+              <div className="flex items-center gap-2 font-semibold text-sm text-zinc-900">
+                <Compass className="w-4 h-4 text-pink-600" />
+                <span>添加常用漫画网站</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAddSiteModalOpen(false)}
+                className="text-zinc-400 hover:text-zinc-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3.5 text-xs">
+              <div>
+                <label className="block text-[11px] text-zinc-500 mb-1">网站名称</label>
+                <input
+                  type="text"
+                  value={siteNameDraft}
+                  onChange={(e) => setSiteNameDraft(e.target.value)}
+                  placeholder="例如：MangaDex、E-Hentai、我的漫站"
+                  className="w-full px-3 py-2 rounded-xl border border-zinc-200 bg-white focus:outline-none focus:border-pink-400"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-zinc-500 mb-1">网站网址 *</label>
+                <input
+                  type="text"
+                  value={siteUrlDraft}
+                  onChange={(e) => setSiteUrlDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleAddSiteBookmark();
+                  }}
+                  placeholder="https://mangadex.org 或任意漫画站首页/分类页"
+                  className="w-full px-3 py-2 rounded-xl border border-zinc-200 bg-white focus:outline-none focus:border-pink-400"
+                />
+              </div>
+
+              <div className="pt-1 space-y-1.5">
+                <div className="text-[11px] text-zinc-400">快速填入推荐站点</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {QUICK_MANGA_SITE_PRESETS.map((p) => (
+                    <button
+                      key={p.url}
+                      type="button"
+                      onClick={() => {
+                        setSiteNameDraft(p.name);
+                        setSiteUrlDraft(p.url);
+                      }}
+                      className="px-2.5 py-1 rounded-lg border border-zinc-200 bg-zinc-50 hover:bg-pink-50 hover:border-pink-300 text-[11px] text-zinc-700 hover:text-pink-700 transition-colors"
+                    >
+                      + {p.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="px-5 py-3 border-t border-zinc-200 bg-zinc-50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setAddSiteModalOpen(false)}
+                className="px-3 py-1.5 text-xs rounded-lg border border-zinc-200 bg-white text-zinc-700"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleAddSiteBookmark}
+                className="px-4 py-1.5 text-xs font-medium rounded-lg bg-zinc-900 hover:bg-pink-600 text-white transition-colors"
+              >
+                添加并打开浏览
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* In-App Manga Website Browser & 1-Click Collection Modal              */}
+      {/* ==================================================================== */}
+      {siteBrowserOpen && (
+        <div
+          className="fixed inset-0 z-[65] bg-black/55 backdrop-blur-[1px] flex items-center justify-center p-2.5 sm:p-5"
+          onClick={() => setSiteBrowserOpen(false)}
+        >
+          <div
+            className="bg-white border border-zinc-200 rounded-2xl w-full max-w-6xl h-[90vh] shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Top Header & Site Switcher */}
+            <div className="px-4 sm:px-5 py-3 border-b border-zinc-200 bg-zinc-50/80 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-7 h-7 rounded-lg bg-pink-100 text-pink-700 flex items-center justify-center shrink-0">
+                    <Compass className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="font-editorial font-bold text-sm text-zinc-900 truncate">
+                        {siteData?.siteName || '漫画站内浏览器'}
+                      </h3>
+                      {siteData?.ok && (
+                        <span className="px-1.5 py-0.5 rounded bg-pink-50 border border-pink-200 text-[10px] font-medium text-pink-700">
+                          {siteData.engine === 'mangadex' ? 'MangaDex API 直连' : '网页智能解析'}
+                        </span>
+                      )}
+                      {typeof siteData?.totalCount === 'number' && (
+                        <span className="font-mono-num text-[11px] text-zinc-500">
+                          共 {siteData.totalCount.toLocaleString()} 部作品
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Quick Saved Site Pills inside Browser */}
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {savedSites.map((s) => {
+                    const isActive = activeSiteId === s.id;
+                    return (
+                      <button
+                        key={`modal-msite-${s.id}`}
+                        type="button"
+                        onClick={() => handleOpenSavedSite(s)}
+                        className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors ${
+                          isActive
+                            ? 'bg-zinc-900 text-white border-zinc-900'
+                            : 'bg-white text-zinc-700 border-zinc-200 hover:border-pink-300 hover:text-pink-700'
+                        }`}
+                      >
+                        {s.name}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => setAddSiteModalOpen(true)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-dashed border-zinc-300 bg-white hover:border-pink-400 text-[11px] text-zinc-600 hover:text-pink-700"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>添加</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSiteBrowserOpen(false)}
+                    className="ml-1 p-1.5 rounded-lg text-zinc-400 hover:text-zinc-800 hover:bg-zinc-200/60"
+                    title="关闭站内浏览"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Navigation & Search Controls */}
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  disabled={siteHistory.length === 0 || siteLoading}
+                  onClick={() => {
+                    const prev = siteHistory[siteHistory.length - 1];
+                    if (!prev) return;
+                    setSiteHistory((h) => h.slice(0, -1));
+                    setSiteKeywordInput(prev.keyword);
+                    setSiteAppliedKeyword(prev.keyword);
+                    setSiteOrder(prev.order);
+                    void fetchMangaSiteBrowse({
+                      url: prev.url,
+                      page: prev.page,
+                      keyword: prev.keyword,
+                      order: prev.order,
+                      pushHistory: false,
+                    });
+                  }}
+                  className="p-1.5 rounded-lg border border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-100 disabled:opacity-40"
+                  title="返回上一页浏览记录"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={siteLoading || !siteAddressInput.trim()}
+                  onClick={() =>
+                    void fetchMangaSiteBrowse({
+                      url: siteAddressInput,
+                      page: siteData?.page || 1,
+                      pushHistory: false,
+                    })
+                  }
+                  className="p-1.5 rounded-lg border border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-100 disabled:opacity-40"
+                  title="刷新当前页面"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${siteLoading ? 'animate-spin text-pink-600' : ''}`} />
+                </button>
+
+                {/* Editable URL Bar */}
+                <div className="relative flex-1 min-w-[200px] flex items-center gap-1">
+                  <div className="relative flex-1">
+                    <Globe className="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={siteAddressInput}
+                      onChange={(e) => setSiteAddressInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          void fetchMangaSiteBrowse({
+                            url: siteAddressInput,
+                            page: 1,
+                            pushHistory: true,
+                          });
+                        }
+                      }}
+                      placeholder="输入网址直接跳转…"
+                      className="w-full pl-8 pr-2.5 py-1.5 bg-white border border-zinc-200 rounded-lg text-xs text-zinc-700 focus:outline-none focus:border-pink-400"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void fetchMangaSiteBrowse({
+                        url: siteAddressInput,
+                        page: 1,
+                        pushHistory: true,
+                      })
+                    }
+                    className="px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 text-xs font-medium text-zinc-700 shrink-0"
+                  >
+                    访问
+                  </button>
+                </div>
+
+                {/* Keyword Search inside Site */}
+                <div className="flex items-center gap-1">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={siteKeywordInput}
+                      onChange={(e) => setSiteKeywordInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          const kw = siteKeywordInput.trim();
+                          setSiteAppliedKeyword(kw);
+                          void fetchMangaSiteBrowse({
+                            url: siteData?.siteUrl || siteAddressInput,
+                            page: 1,
+                            keyword: kw,
+                            pushHistory: true,
+                          });
+                        }
+                      }}
+                      placeholder="站内搜索漫画/作者/关键词…"
+                      className="pl-7 pr-6 py-1.5 bg-white border border-zinc-200 rounded-lg text-xs w-44 sm:w-52 focus:outline-none focus:border-pink-400"
+                    />
+                    {siteKeywordInput && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSiteKeywordInput('');
+                          if (siteAppliedKeyword) {
+                            setSiteAppliedKeyword('');
+                            void fetchMangaSiteBrowse({
+                              url: siteData?.siteUrl || siteAddressInput,
+                              page: 1,
+                              keyword: '',
+                              pushHistory: false,
+                            });
+                          }
+                        }}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const kw = siteKeywordInput.trim();
+                      setSiteAppliedKeyword(kw);
+                      void fetchMangaSiteBrowse({
+                        url: siteData?.siteUrl || siteAddressInput,
+                        page: 1,
+                        keyword: kw,
+                        pushHistory: true,
+                      });
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-pink-600 text-white text-xs font-medium transition-colors shrink-0"
+                  >
+                    搜索
+                  </button>
+                </div>
+
+                {/* MangaDex Order Selector */}
+                {siteData?.engine === 'mangadex' && (
+                  <select
+                    value={siteOrder}
+                    onChange={(e) => {
+                      const nextOrder = e.target.value;
+                      setSiteOrder(nextOrder);
+                      void fetchMangaSiteBrowse({
+                        url: siteData?.siteUrl || siteAddressInput,
+                        page: 1,
+                        order: nextOrder,
+                        pushHistory: false,
+                      });
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white text-xs text-zinc-700 focus:outline-none"
+                  >
+                    <option value="latestUploadedChapter">最新更新 ↓</option>
+                    <option value="followedCount">最多收藏 ↓</option>
+                    <option value="rating">评分最高 ↓</option>
+                    <option value="createdAt">最新收录 ↓</option>
+                  </select>
+                )}
+
+                {safeHref(siteAddressInput) && (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenLink(siteAddressInput)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 text-xs text-zinc-600 shrink-0"
+                    title="在外部浏览器中打开当前网址"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">外部打开</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Extracted HTML Site Nav Links */}
+              {siteData?.navLinks && siteData.navLinks.length > 0 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[11px]">
+                  <span className="text-zinc-400 shrink-0">站内板块:</span>
+                  {siteData.navLinks.map((lnk) => (
+                    <button
+                      key={lnk.url}
+                      type="button"
+                      onClick={() => {
+                        setSiteKeywordInput('');
+                        setSiteAppliedKeyword('');
+                        void fetchMangaSiteBrowse({
+                          url: lnk.url,
+                          page: 1,
+                          keyword: '',
+                          pushHistory: true,
+                        });
+                      }}
+                      className="px-2 py-0.5 rounded-md border border-zinc-200 bg-white hover:border-pink-300 hover:text-pink-700 text-zinc-600 whitespace-nowrap transition-colors"
+                    >
+                      {lnk.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Site Works Grid Body */}
+            <div className="flex-1 overflow-y-auto p-4 sm:p-5 bg-zinc-50/40">
+              {siteLoading ? (
+                <div className="h-full min-h-[280px] flex flex-col items-center justify-center gap-3 text-xs text-zinc-500">
+                  <Loader2 className="w-7 h-7 animate-spin text-pink-600" />
+                  <span>正在读取站内漫画作品列表…</span>
+                </div>
+              ) : siteError ? (
+                <div className="max-w-lg mx-auto my-12 bg-white border border-amber-200 rounded-2xl p-6 text-center space-y-3 text-xs">
+                  <div className="text-amber-800 font-medium">{siteError}</div>
+                  <div className="flex items-center justify-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void fetchMangaSiteBrowse({
+                          url: siteAddressInput,
+                          page: siteData?.page || 1,
+                          pushHistory: false,
+                        })
+                      }
+                      className="px-3.5 py-1.5 rounded-lg bg-zinc-900 text-white font-medium"
+                    >
+                      重试加载
+                    </button>
+                    {safeHref(siteAddressInput) && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenLink(siteAddressInput)}
+                        className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-lg border border-zinc-200 bg-white text-zinc-700"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>用浏览器打开</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : !siteData || siteData.works.length === 0 ? (
+                <div className="max-w-lg mx-auto my-12 bg-white border border-dashed border-zinc-300 rounded-2xl p-8 text-center space-y-2.5 text-xs">
+                  <Compass className="w-8 h-8 text-zinc-300 mx-auto" />
+                  <div className="font-semibold text-zinc-800">当前页面未提取到漫画作品列表</div>
+                  <p className="text-zinc-500 leading-relaxed">
+                    若目标站点需要登录、动态脚本渲染或使用了独立分类页，可点击上方「站内板块」跳转分类页，或用系统浏览器打开后复制作品页链接一键解析。
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
+                  {siteData.works.map((work) => {
+                    const existing = findExistingMangaInLibrary(work);
+                    const workKey = work.url || work.id;
+                    const isCollecting = collectingWorkKeys.has(workKey);
+
+                    return (
+                      <article
+                        key={`${work.id}-${work.url}`}
+                        className={`bg-white border rounded-xl overflow-hidden flex flex-col transition-all hover:shadow-md ${
+                          existing ? 'border-emerald-300/90' : 'border-zinc-200/90 hover:border-pink-300'
+                        }`}
+                      >
+                        {/* Cover */}
+                        <div
+                          onClick={() => work.url && handleOpenLink(work.url)}
+                          className="relative aspect-[3/4] w-full bg-zinc-100 border-b border-zinc-100 overflow-hidden cursor-pointer"
+                          title="点击在外部打开作品网页"
+                        >
+                          <CoverImage
+                            coverUrl={work.coverUrl}
+                            pageUrl={work.url}
+                            title={work.title}
+                            fit="cover"
+                          />
+
+                          {(work.statusLabel || work.totalCount) && (
+                            <span className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-xs text-[10px] font-medium text-white">
+                              {work.statusLabel || ''}
+                              {work.statusLabel && work.totalCount ? ' · ' : ''}
+                              {work.totalCount ? `${work.totalCount}${work.unit || '话'}` : ''}
+                            </span>
+                          )}
+
+                          {existing && (
+                            <span className="absolute top-2 right-2 inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-emerald-600/95 text-[10px] font-medium text-white shadow-xs">
+                              <Check className="w-2.5 h-2.5" />
+                              <span>已收录</span>
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Info & Collect Actions */}
+                        <div className="p-3 flex-1 flex flex-col justify-between gap-2 text-xs">
+                          <div className="space-y-1.5">
+                            <h4
+                              className="font-editorial font-bold text-zinc-900 text-[12.5px] leading-snug line-clamp-2"
+                              title={work.title}
+                            >
+                              {work.title}
+                            </h4>
+
+                            {work.author && (
+                              <div className="inline-flex items-center gap-1 text-[11px] text-zinc-500 max-w-full truncate">
+                                <User className="w-3 h-3 text-zinc-400 shrink-0" />
+                                <span className="truncate">{work.author}</span>
+                              </div>
+                            )}
+
+                            {work.tags && work.tags.length > 0 && (
+                              <div className="flex items-center gap-1 flex-wrap max-h-[20px] overflow-hidden">
+                                {work.tags.slice(0, 3).map((tg) => (
+                                  <span
+                                    key={tg}
+                                    className="px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-500 text-[10px] truncate max-w-[90px]"
+                                  >
+                                    #{tg}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="pt-2 border-t border-zinc-100 flex items-center justify-between gap-1.5">
+                            {existing ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSiteBrowserOpen(false);
+                                  setEditRatio(
+                                    coverRatios[existing.id] || existing.coverAspectRatio || 0.75
+                                  );
+                                  setEditingItem({
+                                    ...existing,
+                                    links: sanitizeExtraLinks(existing.links),
+                                  });
+                                }}
+                                className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-medium text-[11px] transition-colors"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                <span>已收录 · 编辑</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isCollecting}
+                                onClick={() => void handleQuickCollectMangaWork(work)}
+                                className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-pink-600 text-white font-medium text-[11px] transition-colors disabled:opacity-60"
+                              >
+                                {isCollecting ? (
+                                  <>
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    <span>收录中…</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <BookmarkPlus className="w-3.5 h-3.5 text-pink-300" />
+                                    <span>一键收录</span>
+                                  </>
+                                )}
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => handleFillDraftFromSiteWork(work)}
+                              className="px-2 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-600 text-[11px]"
+                              title="填充到表单微调后保存"
+                            >
+                              编辑
+                            </button>
+
+                            {work.url && safeHref(work.url) && (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenLink(work.url)}
+                                className="p-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-500 hover:text-pink-600"
+                                title="在外部浏览器打开此漫画"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Pagination Footer */}
+            {siteData && (
+              <div className="px-4 sm:px-5 py-2.5 border-t border-zinc-200 bg-white flex items-center justify-between gap-2 text-xs">
+                <div className="text-zinc-500 font-mono-num">
+                  第 <strong className="text-zinc-900">{siteData.page || 1}</strong> 页
+                  {siteData.totalPages ? ` / 共 ${siteData.totalPages} 页` : ''}
+                  {siteData.works.length > 0 ? ` · 本页 ${siteData.works.length} 部` : ''}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={
+                      siteLoading ||
+                      (!siteData.prevPageUrl && (siteData.page || 1) <= 1)
+                    }
+                    onClick={() => {
+                      const prevPage = Math.max(1, (siteData.page || 1) - 1);
+                      const nextUrl = siteData.prevPageUrl || siteData.siteUrl || siteAddressInput;
+                      void fetchMangaSiteBrowse({
+                        url: nextUrl,
+                        page: prevPage,
+                        pushHistory: false,
+                      });
+                    }}
+                    className="px-3 py-1 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 disabled:opacity-40"
+                  >
+                    上一页
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      siteLoading ||
+                      (!siteData.hasNextPage && !siteData.nextPageUrl)
+                    }
+                    onClick={() => {
+                      const nextPage = (siteData.page || 1) + 1;
+                      const nextUrl = siteData.nextPageUrl || siteData.siteUrl || siteAddressInput;
+                      void fetchMangaSiteBrowse({
+                        url: nextUrl,
+                        page: nextPage,
+                        pushHistory: false,
+                      });
+                    }}
+                    className="px-3 py-1 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 disabled:opacity-40"
+                  >
+                    下一页
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
       )}
     </div>
   );
