@@ -3743,6 +3743,52 @@ pub struct AsmrPreviewResult {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AsmrSiteWorkPreview {
+    pub id: String,
+    pub url: String,
+    pub rj_code: Option<String>,
+    pub title: String,
+    pub circle: Option<String>,
+    pub voice_actors: Vec<String>,
+    pub cover_url: String,
+    pub description: Option<String>,
+    pub site_name: Option<String>,
+    pub tags: Vec<String>,
+    pub duration_sec: Option<f64>,
+    pub has_subtitle: Option<bool>,
+    pub rating: Option<f64>,
+    pub dl_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsmrSiteNavLink {
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsmrSiteBrowseResult {
+    pub ok: bool,
+    pub site_url: String,
+    pub current_url: String,
+    pub site_name: String,
+    pub engine: String,
+    pub supports_search: bool,
+    pub page: u32,
+    pub total_pages: Option<u32>,
+    pub total_count: Option<u64>,
+    pub has_next_page: bool,
+    pub next_page_url: Option<String>,
+    pub prev_page_url: Option<String>,
+    pub works: Vec<AsmrSiteWorkPreview>,
+    pub nav_links: Vec<AsmrSiteNavLink>,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AsmrDownloadResult {
     pub local_path: String,
     pub bytes: u64,
@@ -4902,6 +4948,944 @@ async fn cmd_fetch_asmr_preview(
     })
 }
 
+fn percent_encode_uri_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn strip_html_tags_to_text(raw: &str) -> String {
+    let mut plain = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        if ch == '<' {
+            in_tag = true;
+            plain.push(' ');
+        } else if ch == '>' {
+            in_tag = false;
+        } else if !in_tag {
+            plain.push(ch);
+        }
+    }
+    decode_html_entities_simple(&plain)
+}
+
+fn map_kikoeru_work_summary_rust(
+    raw_work: &serde_json::Value,
+    api_base: &str,
+    web_origin: &str,
+    site_name: &str,
+) -> Option<AsmrSiteWorkPreview> {
+    let title = raw_work
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if title.is_empty() {
+        return None;
+    }
+
+    let raw_id = if let Some(s) = raw_work.get("id").and_then(|v| v.as_str()) {
+        s.trim().to_string()
+    } else if let Some(n) = raw_work.get("id").and_then(|v| v.as_u64()) {
+        n.to_string()
+    } else {
+        String::new()
+    };
+
+    let source_id = raw_work
+        .get("source_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let rj_code = if !source_id.is_empty() {
+        source_id
+    } else if !raw_id.is_empty() {
+        format!("RJ{raw_id}")
+    } else {
+        String::new()
+    };
+    let work_seg = if !rj_code.is_empty() {
+        rj_code.clone()
+    } else {
+        raw_id.clone()
+    };
+    if work_seg.is_empty() {
+        return None;
+    }
+
+    let circle = raw_work
+        .get("circle")
+        .and_then(|c| c.get("name"))
+        .and_then(|v| v.as_str())
+        .or_else(|| raw_work.get("name").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let mut voice_actors = Vec::new();
+    if let Some(vas) = raw_work.get("vas").and_then(|v| v.as_array()) {
+        for va in vas {
+            if let Some(name) = va.get("name").and_then(|v| v.as_str()) {
+                let t = name.trim();
+                if !t.is_empty() && !voice_actors.iter().any(|x| x == t) {
+                    voice_actors.push(t.to_string());
+                }
+            }
+        }
+    }
+
+    let mut tags = Vec::new();
+    if let Some(tag_arr) = raw_work.get("tags").and_then(|v| v.as_array()) {
+        for tg in tag_arr {
+            if let Some(name) = tg
+                .get("i18n")
+                .and_then(|i| i.get("zh-cn"))
+                .and_then(|z| z.get("name"))
+                .and_then(|v| v.as_str())
+                .or_else(|| tg.get("name").and_then(|v| v.as_str()))
+            {
+                let t = name.trim();
+                if !t.is_empty() && !tags.iter().any(|x| x == t) {
+                    tags.push(t.to_string());
+                }
+            }
+        }
+    }
+
+    let raw_cover = raw_work
+        .get("mainCoverUrl")
+        .or_else(|| raw_work.get("samCoverUrl"))
+        .or_else(|| raw_work.get("thumbnailCoverUrl"))
+        .or_else(|| raw_work.get("coverUrl"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let cover_url = if !raw_cover.is_empty() {
+        resolve_api_media_url(raw_cover, api_base)
+    } else if !raw_id.is_empty() {
+        format!("{}/api/cover/{}.jpg?type=main", api_base.trim_end_matches('/'), raw_id)
+    } else {
+        String::new()
+    };
+
+    let description = raw_work
+        .get("intro")
+        .or_else(|| raw_work.get("description"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    Some(AsmrSiteWorkPreview {
+        id: work_seg.clone(),
+        url: format!("{}/work/{}", web_origin.trim_end_matches('/'), percent_encode_uri_component(&work_seg)),
+        rj_code: if rj_code.is_empty() { None } else { Some(rj_code) },
+        title,
+        circle: if circle.is_empty() { None } else { Some(circle) },
+        voice_actors,
+        cover_url,
+        description,
+        site_name: Some(site_name.to_string()),
+        tags,
+        duration_sec: raw_work.get("duration").and_then(|v| v.as_f64()),
+        has_subtitle: raw_work.get("has_subtitle").and_then(|v| v.as_bool()),
+        rating: raw_work.get("rate_average_2dec").and_then(|v| v.as_f64()),
+        dl_count: raw_work.get("dl_count").and_then(|v| v.as_u64()),
+    })
+}
+
+fn try_browse_kikoeru_api_rust(
+    api_bases: &[String],
+    web_origin: &str,
+    site_name: &str,
+    page: u32,
+    keyword: &str,
+    order: &str,
+    sort: &str,
+    subtitle_only: bool,
+    tmp_dir: &Path,
+    base_dir: Option<&Path>,
+) -> Option<AsmrSiteBrowseResult> {
+    let safe_order = match order {
+        "release" | "create_date" | "dl_count" | "rate_average_2dec" | "review_count" | "nsfw" => order,
+        _ => "release",
+    };
+    let safe_sort = if sort == "asc" { "asc" } else { "desc" };
+    let safe_page = page.clamp(1, 500);
+    let sub_flag = if subtitle_only { "1" } else { "0" };
+    let kw = keyword.trim();
+    let ref_origin = format!("{}/", web_origin.trim_end_matches('/'));
+
+    for api_base in api_bases {
+        let clean_base = api_base.trim_end_matches('/');
+        let endpoint = if kw.is_empty() {
+            format!("{clean_base}/api/works?order={safe_order}&sort={safe_sort}&page={safe_page}&subtitle={sub_flag}")
+        } else {
+            format!(
+                "{clean_base}/api/search/{}?order={safe_order}&sort={safe_sort}&page={safe_page}&subtitle={sub_flag}",
+                percent_encode_uri_component(kw)
+            )
+        };
+
+        let Ok((code, _ct, _final_u, bytes)) = curl_fetch_raw(
+            &endpoint,
+            Some(&ref_origin),
+            "application/json",
+            "6291456",
+            "20",
+            tmp_dir,
+            base_dir,
+            "asmr_site_browse",
+        ) else {
+            continue;
+        };
+        if code >= 400 || bytes.is_empty() {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let Some(arr) = parsed.get("works").and_then(|v| v.as_array()) else {
+            continue;
+        };
+
+        let mut works = Vec::new();
+        for item in arr {
+            if let Some(mapped) = map_kikoeru_work_summary_rust(item, clean_base, web_origin, site_name) {
+                works.push(mapped);
+            }
+        }
+
+        let pag = parsed.get("pagination");
+        let total_count = pag.and_then(|p| p.get("totalCount")).and_then(|v| v.as_u64());
+        let page_size = pag
+            .and_then(|p| p.get("pageSize"))
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+            .unwrap_or(20);
+        let total_pages = total_count.map(|tc| ((tc + page_size - 1) / page_size).max(1) as u32);
+        let has_next_page = total_pages
+            .map(|tp| safe_page < tp)
+            .unwrap_or_else(|| (works.len() as u64) >= page_size);
+
+        let current_url = if kw.is_empty() {
+            format!("{}/works?page={safe_page}", web_origin.trim_end_matches('/'))
+        } else {
+            format!(
+                "{}/works?keyword={}&page={safe_page}",
+                web_origin.trim_end_matches('/'),
+                percent_encode_uri_component(kw)
+            )
+        };
+
+        return Some(AsmrSiteBrowseResult {
+            ok: true,
+            site_url: web_origin.to_string(),
+            current_url,
+            site_name: site_name.to_string(),
+            engine: "kikoeru".to_string(),
+            supports_search: true,
+            page: safe_page,
+            total_pages,
+            total_count,
+            has_next_page,
+            next_page_url: None,
+            prev_page_url: None,
+            works,
+            nav_links: Vec::new(),
+            error: String::new(),
+        });
+    }
+    None
+}
+
+fn is_skippable_site_href_rust(href: &str, page_url_str: &str) -> bool {
+    if href.is_empty() || href.eq_ignore_ascii_case(page_url_str) {
+        return true;
+    }
+    let lower = href.to_ascii_lowercase();
+    let path_only = lower.split('?').next().unwrap_or(&lower);
+    for ext in [
+        ".css", ".js", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".ico", ".woff", ".woff2",
+        ".ttf", ".eot",
+    ] {
+        if path_only.ends_with(ext) {
+            return true;
+        }
+    }
+    for kw in [
+        "/login", "/register", "/signup", "/signin", "/logout", "/account", "/cart", "/checkout",
+        "/privacy", "/terms", "/about", "/contact", "/rss", "/feed",
+    ] {
+        if lower.contains(kw) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_audio_file_href_rust(href: &str) -> bool {
+    let lower = href.to_ascii_lowercase();
+    let path_only = lower.split('?').next().unwrap_or(&lower);
+    matches!(
+        path_only.rsplit('.').next().unwrap_or(""),
+        "mp3" | "flac" | "wav" | "m4a" | "opus" | "ogg" | "aac"
+    )
+}
+
+fn pick_img_from_html_block(block: &str, page_url: &tauri::Url) -> String {
+    let lower = block.to_ascii_lowercase();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<img") {
+        let start = pos + rel;
+        let after_kw = start + 4;
+        if after_kw < lower.len()
+            && (lower.as_bytes()[after_kw].is_ascii_whitespace()
+                || lower.as_bytes()[after_kw] == b'>')
+        {
+            if let Some(end_rel) = lower[start..].find('>') {
+                let tag = &block[start..=start + end_rel];
+                let attrs = parse_tag_attrs_simple(tag);
+                let raw_src = attrs
+                    .get("data-src")
+                    .or_else(|| attrs.get("data-original"))
+                    .or_else(|| attrs.get("data-lazy-src"))
+                    .or_else(|| attrs.get("data-cover"))
+                    .or_else(|| attrs.get("src"))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if let Some(resolved) = resolve_candidate_url_with_base(raw_src, page_url) {
+                    let sig = format!(
+                        "{} {} {}",
+                        resolved,
+                        attrs.get("class").map(String::as_str).unwrap_or(""),
+                        attrs.get("alt").map(String::as_str).unwrap_or("")
+                    )
+                    .to_ascii_lowercase();
+                    let skip = [
+                        "avatar", "logo", "icon", "favicon", "spinner", "loading", "placeholder",
+                        "1x1", "pixel", "emoji", "badge", ".svg",
+                    ]
+                    .iter()
+                    .any(|kw| sig.contains(kw));
+                    if !skip {
+                        return resolved;
+                    }
+                }
+                pos = start + end_rel + 1;
+                continue;
+            }
+        }
+        pos = after_kw;
+    }
+    String::new()
+}
+
+fn push_html_site_work_block(
+    works: &mut Vec<AsmrSiteWorkPreview>,
+    seen_urls: &mut std::collections::HashSet<String>,
+    seen_rj: &mut std::collections::HashSet<String>,
+    block: &str,
+    page_url: &tauri::Url,
+    page_url_str: &str,
+    site_name: &str,
+) {
+    if works.len() >= 60 {
+        return;
+    }
+    let lower = block.to_ascii_lowercase();
+    let mut best_href = String::new();
+    let mut best_title_attr = String::new();
+    let mut best_inner = String::new();
+
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<a") {
+        let start = pos + rel;
+        let after_kw = start + 2;
+        if after_kw < lower.len()
+            && (lower.as_bytes()[after_kw].is_ascii_whitespace()
+                || lower.as_bytes()[after_kw] == b'>')
+        {
+            if let Some(gt_rel) = lower[start..].find('>') {
+                let tag_end = start + gt_rel;
+                let open_tag = &block[start..=tag_end];
+                let close_rel = lower[tag_end + 1..].find("</a>");
+                let inner = if let Some(cr) = close_rel {
+                    &block[tag_end + 1..tag_end + 1 + cr]
+                } else {
+                    ""
+                };
+                let attrs = parse_tag_attrs_simple(open_tag);
+                if let Some(resolved) = attrs
+                    .get("href")
+                    .and_then(|h| resolve_candidate_url_with_base(h, page_url))
+                {
+                    if !is_skippable_site_href_rust(&resolved, page_url_str) {
+                        let inner_text = strip_html_tags_to_text(inner);
+                        let has_rj = extract_rj_info(&resolved).is_some();
+                        let has_img = inner.to_ascii_lowercase().contains("<img");
+                        if best_href.is_empty() || has_rj || has_img || inner_text.chars().count() > 4 {
+                            best_href = resolved;
+                            best_title_attr = attrs.get("title").cloned().unwrap_or_default();
+                            best_inner = inner.to_string();
+                            if has_rj || has_img {
+                                break;
+                            }
+                        }
+                    }
+                }
+                pos = tag_end + 1;
+                continue;
+            }
+        }
+        pos = after_kw;
+    }
+
+    if best_href.is_empty() {
+        return;
+    }
+
+    let rj_info = extract_rj_info(&best_href).or_else(|| extract_rj_info(block));
+    let cover_url = pick_img_from_html_block(block, page_url);
+    let is_audio = is_audio_file_href_rust(&best_href);
+    if rj_info.is_none() && cover_url.is_empty() && !is_audio {
+        return;
+    }
+
+    let mut title = String::new();
+    for h_open in ["<h1", "<h2", "<h3", "<h4"] {
+        if let Some(hs) = lower.find(h_open) {
+            if let Some(gt) = lower[hs..].find('>') {
+                let inner_start = hs + gt + 1;
+                let h_close = format!("</{}", &h_open[1..]);
+                if let Some(he) = lower[inner_start..].find(&h_close) {
+                    let cand = strip_html_tags_to_text(&block[inner_start..inner_start + he]);
+                    if cand.chars().count() >= 2 && cand.chars().count() <= 220 {
+                        title = cand;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if title.is_empty() && best_title_attr.trim().chars().count() >= 2 {
+        title = best_title_attr.trim().to_string();
+    }
+    if title.is_empty() {
+        let inner_clean = strip_html_tags_to_text(&best_inner);
+        if inner_clean.chars().count() >= 2 {
+            title = inner_clean;
+        }
+    }
+    if title.is_empty() {
+        if let Some(img_start) = lower.find("<img") {
+            if let Some(gt) = lower[img_start..].find('>') {
+                let img_attrs = parse_tag_attrs_simple(&block[img_start..=img_start + gt]);
+                let alt = img_attrs
+                    .get("alt")
+                    .or_else(|| img_attrs.get("title"))
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                if alt.chars().count() >= 2 {
+                    title = alt.to_string();
+                }
+            }
+        }
+    }
+
+    if title.trim().chars().count() < 2 {
+        return;
+    }
+    if seen_urls.contains(&best_href) {
+        return;
+    }
+    if let Some((ref rj_upper, _)) = rj_info {
+        if seen_rj.contains(rj_upper) {
+            return;
+        }
+        seen_rj.insert(rj_upper.clone());
+    }
+    seen_urls.insert(best_href.clone());
+
+    let trimmed_title: String = title.trim().chars().take(180).collect();
+    let rj_opt = rj_info.map(|x| x.0);
+    let id = rj_opt
+        .clone()
+        .unwrap_or_else(|| format!("web-{}", works.len() + 1));
+
+    works.push(AsmrSiteWorkPreview {
+        id,
+        url: best_href,
+        rj_code: rj_opt,
+        title: trimmed_title,
+        circle: None,
+        voice_actors: Vec::new(),
+        cover_url,
+        description: None,
+        site_name: Some(site_name.to_string()),
+        tags: Vec::new(),
+        duration_sec: None,
+        has_subtitle: None,
+        rating: None,
+        dl_count: None,
+    });
+}
+
+fn extract_tag_blocks_rust<'a>(
+    html: &'a str,
+    lower: &str,
+    open_kw: &str,
+    close_kw: &str,
+    limit: usize,
+) -> Vec<&'a str> {
+    let mut blocks = Vec::new();
+    let mut pos = 0;
+    while pos < lower.len() && blocks.len() < limit {
+        let Some(rel) = lower[pos..].find(open_kw) else {
+            break;
+        };
+        let start = pos + rel;
+        let after_kw = start + open_kw.len();
+        if after_kw < lower.len()
+            && (lower.as_bytes()[after_kw].is_ascii_whitespace()
+                || lower.as_bytes()[after_kw] == b'>')
+        {
+            if let Some(close_rel) = lower[after_kw..].find(close_kw) {
+                let end = after_kw + close_rel + close_kw.len();
+                blocks.push(&html[start..end]);
+                pos = end;
+                continue;
+            }
+        }
+        pos = after_kw;
+    }
+    blocks
+}
+
+fn extract_html_site_works_rust(
+    html: &str,
+    page_url: &tauri::Url,
+    site_name: &str,
+) -> (Vec<AsmrSiteWorkPreview>, Vec<AsmrSiteNavLink>, String, String) {
+    let lower = html.to_ascii_lowercase();
+    let page_url_str = page_url.as_str();
+    let mut works = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
+    let mut seen_rj = std::collections::HashSet::new();
+
+    for blk in extract_tag_blocks_rust(html, &lower, "<article", "</article>", 160) {
+        push_html_site_work_block(
+            &mut works,
+            &mut seen_urls,
+            &mut seen_rj,
+            blk,
+            page_url,
+            page_url_str,
+            site_name,
+        );
+    }
+    for blk in extract_tag_blocks_rust(html, &lower, "<li", "</li>", 200) {
+        push_html_site_work_block(
+            &mut works,
+            &mut seen_urls,
+            &mut seen_rj,
+            blk,
+            page_url,
+            page_url_str,
+            site_name,
+        );
+    }
+    if works.len() < 3 {
+        for blk in extract_tag_blocks_rust(html, &lower, "<a", "</a>", 360) {
+            push_html_site_work_block(
+                &mut works,
+                &mut seen_urls,
+                &mut seen_rj,
+                blk,
+                page_url,
+                page_url_str,
+                site_name,
+            );
+        }
+    }
+
+    let mut next_page_url = String::new();
+    let mut prev_page_url = String::new();
+    let mut nav_links = Vec::new();
+    let mut seen_nav = std::collections::HashSet::new();
+    let page_host = page_url.host_str().unwrap_or("");
+
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<a") {
+        let start = pos + rel;
+        let after_kw = start + 2;
+        if after_kw < lower.len()
+            && (lower.as_bytes()[after_kw].is_ascii_whitespace()
+                || lower.as_bytes()[after_kw] == b'>')
+        {
+            if let Some(gt_rel) = lower[start..].find('>') {
+                let tag_end = start + gt_rel;
+                let open_tag = &html[start..=tag_end];
+                let close_rel = lower[tag_end + 1..].find("</a>");
+                let inner = if let Some(cr) = close_rel {
+                    &html[tag_end + 1..tag_end + 1 + cr]
+                } else {
+                    ""
+                };
+                let attrs = parse_tag_attrs_simple(open_tag);
+                if let Some(resolved) = attrs
+                    .get("href")
+                    .and_then(|h| resolve_candidate_url_with_base(h, page_url))
+                {
+                    if !is_skippable_site_href_rust(&resolved, page_url_str) {
+                        let text = strip_html_tags_to_text(inner);
+                        let rel_attr = attrs.get("rel").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                        let text_l = text.to_ascii_lowercase();
+                        if next_page_url.is_empty()
+                            && (rel_attr == "next"
+                                || matches!(text.as_str(), "下一页" | "下一頁" | "›" | "»" | ">")
+                                || text_l == "next")
+                        {
+                            next_page_url = resolved;
+                        } else if prev_page_url.is_empty()
+                            && (rel_attr == "prev"
+                                || matches!(text.as_str(), "上一页" | "上一頁" | "‹" | "«" | "<")
+                                || text_l == "prev"
+                                || text_l == "previous")
+                        {
+                            prev_page_url = resolved;
+                        } else if nav_links.len() < 16
+                            && !seen_urls.contains(&resolved)
+                            && !seen_nav.contains(&resolved)
+                            && (2..=22).contains(&text.chars().count())
+                        {
+                            if let Ok(u) = resolved.parse::<tauri::Url>() {
+                                if u.host_str() == Some(page_host) && u.path() != "/" {
+                                    seen_nav.insert(resolved.clone());
+                                    nav_links.push(AsmrSiteNavLink {
+                                        label: text,
+                                        url: resolved,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                pos = tag_end + 1;
+                continue;
+            }
+        }
+        pos = after_kw;
+    }
+
+    (works, nav_links, next_page_url, prev_page_url)
+}
+
+#[tauri::command]
+async fn cmd_browse_asmr_site(
+    app: tauri::AppHandle,
+    url: String,
+    page: Option<u32>,
+    keyword: Option<String>,
+    order: Option<String>,
+    sort: Option<String>,
+    subtitle_only: Option<bool>,
+) -> Result<AsmrSiteBrowseResult, String> {
+    let raw_input = url.trim();
+    if raw_input.is_empty() {
+        return Err("请输入要浏览的 ASMR 网站地址".to_string());
+    }
+    let page_num = page.unwrap_or(1).clamp(1, 500);
+    let kw = keyword.unwrap_or_default().trim().to_string();
+    let ord = order.unwrap_or_else(|| "release".to_string());
+    let srt = sort.unwrap_or_else(|| "desc".to_string());
+    let sub_only = subtitle_only.unwrap_or(false);
+
+    let normalized = if raw_input.to_ascii_lowercase().starts_with("http://")
+        || raw_input.to_ascii_lowercase().starts_with("https://")
+    {
+        raw_input.to_string()
+    } else {
+        format!("https://{raw_input}")
+    };
+    let parsed_target: tauri::Url = normalized
+        .parse()
+        .map_err(|_| "网址格式不正确".to_string())?;
+    let host_raw = parsed_target.host_str().unwrap_or("").to_string();
+    let host_clean = host_raw.trim_start_matches("www.").to_ascii_lowercase();
+    let site_origin = format!(
+        "{}://{}{}",
+        parsed_target.scheme(),
+        host_raw,
+        parsed_target
+            .port()
+            .map(|p| format!(":{p}"))
+            .unwrap_or_default()
+    );
+    let default_site_name = if host_clean.is_empty() {
+        host_raw.clone()
+    } else {
+        host_clean.clone()
+    };
+
+    let base_dir = resolve_storage_dir(&app).ok();
+    let tmp_dir = base_dir.clone().unwrap_or_else(std::env::temp_dir);
+    let _ = fs::create_dir_all(&tmp_dir);
+
+    let is_known_kikoeru = host_clean == "asmr.one"
+        || host_clean == "asmr-100.com"
+        || host_clean == "asmr-200.com"
+        || host_clean == "asmr-300.com"
+        || host_clean.starts_with("api.asmr");
+
+    if is_known_kikoeru {
+        if let Some((rj_upper, api_id)) = extract_rj_info(parsed_target.path()) {
+            if let Some(single) =
+                try_fetch_kikoeru_work(&rj_upper, &api_id, Some(&host_raw), &tmp_dir, base_dir.as_deref())
+            {
+                return Ok(AsmrSiteBrowseResult {
+                    ok: true,
+                    site_url: site_origin,
+                    current_url: single.url.clone(),
+                    site_name: single.site_name.clone(),
+                    engine: "kikoeru".to_string(),
+                    supports_search: true,
+                    page: 1,
+                    total_pages: Some(1),
+                    total_count: Some(1),
+                    has_next_page: false,
+                    next_page_url: None,
+                    prev_page_url: None,
+                    works: vec![AsmrSiteWorkPreview {
+                        id: if single.rj_code.is_empty() {
+                            rj_upper
+                        } else {
+                            single.rj_code.clone()
+                        },
+                        url: single.url,
+                        rj_code: if single.rj_code.is_empty() {
+                            None
+                        } else {
+                            Some(single.rj_code)
+                        },
+                        title: single.title,
+                        circle: if single.circle.is_empty() {
+                            None
+                        } else {
+                            Some(single.circle)
+                        },
+                        voice_actors: single.voice_actors,
+                        cover_url: single.cover_url,
+                        description: if single.description.is_empty() {
+                            None
+                        } else {
+                            Some(single.description)
+                        },
+                        site_name: Some(single.site_name),
+                        tags: single.tags,
+                        duration_sec: None,
+                        has_subtitle: None,
+                        rating: None,
+                        dl_count: None,
+                    }],
+                    nav_links: Vec::new(),
+                    error: String::new(),
+                });
+            }
+        }
+
+        let mut bases = Vec::new();
+        if host_clean.starts_with("api.") {
+            bases.push(format!("https://{host_clean}"));
+        } else {
+            bases.push(format!("https://api.{host_clean}"));
+        }
+        for cand in [
+            "https://api.asmr-200.com",
+            "https://api.asmr.one",
+            "https://api.asmr-100.com",
+            "https://api.asmr-300.com",
+        ] {
+            if !bases.iter().any(|b| b == cand) {
+                bases.push(cand.to_string());
+            }
+        }
+        let web_origin = if let Some(rest) = host_clean.strip_prefix("api.") {
+            format!("https://{rest}")
+        } else {
+            site_origin.clone()
+        };
+
+        if let Some(res) = try_browse_kikoeru_api_rust(
+            &bases,
+            &web_origin,
+            "ASMR.one",
+            page_num,
+            &kw,
+            &ord,
+            &srt,
+            sub_only,
+            &tmp_dir,
+            base_dir.as_deref(),
+        ) {
+            return Ok(res);
+        }
+    }
+
+    let is_dlsite = host_clean == "dlsite.com" || host_clean.ends_with(".dlsite.com");
+    let fetch_url = if is_dlsite && !kw.is_empty() {
+        format!(
+            "https://www.dlsite.com/maniax/fsr/=/keyword/{}/work_type_category/audio/page/{page_num}",
+            percent_encode_uri_component(&kw)
+        )
+    } else {
+        parsed_target.to_string()
+    };
+
+    let (http_code, content_type, final_url_str, bytes) = curl_fetch_raw(
+        &fetch_url,
+        None,
+        "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        "4194304",
+        "20",
+        &tmp_dir,
+        base_dir.as_deref(),
+        "asmr_site_html",
+    )?;
+
+    if http_code >= 400 {
+        return Ok(AsmrSiteBrowseResult {
+            ok: false,
+            site_url: site_origin,
+            current_url: final_url_str,
+            site_name: default_site_name,
+            engine: "html".to_string(),
+            supports_search: is_dlsite,
+            page: page_num,
+            total_pages: None,
+            total_count: None,
+            has_next_page: false,
+            next_page_url: None,
+            prev_page_url: None,
+            works: Vec::new(),
+            nav_links: Vec::new(),
+            error: format!("目标站点返回状态码 {http_code}，可能存在访问限制或需检查代理"),
+        });
+    }
+
+    let text_body = String::from_utf8_lossy(&bytes);
+    if content_type.contains("application/json") || text_body.trim_start().starts_with('{') {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text_body) {
+            if let Some(arr) = parsed.get("works").and_then(|v| v.as_array()) {
+                let mut works = Vec::new();
+                for item in arr {
+                    if let Some(mapped) =
+                        map_kikoeru_work_summary_rust(item, &site_origin, &site_origin, &default_site_name)
+                    {
+                        works.push(mapped);
+                    }
+                }
+                let has_next = works.len() >= 20;
+                return Ok(AsmrSiteBrowseResult {
+                    ok: true,
+                    site_url: site_origin,
+                    current_url: final_url_str,
+                    site_name: default_site_name,
+                    engine: "kikoeru".to_string(),
+                    supports_search: true,
+                    page: page_num,
+                    total_pages: None,
+                    total_count: None,
+                    has_next_page: has_next,
+                    next_page_url: None,
+                    prev_page_url: None,
+                    works,
+                    nav_links: Vec::new(),
+                    error: String::new(),
+                });
+            }
+        }
+    }
+
+    let body_lower = text_body.to_ascii_lowercase();
+    if body_lower.contains("kikoeru") || body_lower.contains("asmr.one") || body_lower.contains("q-app") {
+        if let Some(res) = try_browse_kikoeru_api_rust(
+            &[site_origin.clone()],
+            &site_origin,
+            &default_site_name,
+            page_num,
+            &kw,
+            &ord,
+            &srt,
+            sub_only,
+            &tmp_dir,
+            base_dir.as_deref(),
+        ) {
+            return Ok(res);
+        }
+    }
+
+    let final_parsed: tauri::Url = final_url_str.parse().unwrap_or(parsed_target);
+    let (_t, _a, _c, _d, html_site_name) = extract_html_preview_metadata(&text_body, &final_parsed);
+    let site_title = if html_site_name.is_empty() {
+        default_site_name
+    } else {
+        html_site_name
+    };
+    let (mut works, nav_links, next_page_url, prev_page_url) =
+        extract_html_site_works_rust(&text_body, &final_parsed, &site_title);
+
+    if !is_dlsite && !kw.is_empty() {
+        let kw_lower = kw.to_ascii_lowercase();
+        works.retain(|w| {
+            w.title.to_ascii_lowercase().contains(&kw_lower)
+                || w.rj_code
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains(&kw_lower)
+                || w.circle
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains(&kw_lower)
+        });
+    }
+
+    Ok(AsmrSiteBrowseResult {
+        ok: true,
+        site_url: site_origin,
+        current_url: final_url_str,
+        site_name: site_title,
+        engine: "html".to_string(),
+        supports_search: is_dlsite,
+        page: page_num,
+        total_pages: None,
+        total_count: None,
+        has_next_page: !next_page_url.is_empty(),
+        next_page_url: if next_page_url.is_empty() {
+            None
+        } else {
+            Some(next_page_url)
+        },
+        prev_page_url: if prev_page_url.is_empty() {
+            None
+        } else {
+            Some(prev_page_url)
+        },
+        works,
+        nav_links,
+        error: String::new(),
+    })
+}
+
 #[tauri::command]
 async fn cmd_download_asmr_track(
     app: tauri::AppHandle,
@@ -5229,6 +6213,7 @@ pub fn run() {
             cmd_change_asmr_download_dir,
             cmd_open_asmr_dir,
             cmd_fetch_asmr_preview,
+            cmd_browse_asmr_site,
             cmd_download_asmr_track,
             cmd_get_asmr_stream_url,
             cmd_read_asmr_text_asset,

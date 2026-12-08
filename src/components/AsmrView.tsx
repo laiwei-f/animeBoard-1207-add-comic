@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  BookmarkPlus,
   Check,
   ChevronDown,
   ClipboardPaste,
+  Compass,
   Download,
   ExternalLink,
   FileAudio,
@@ -19,6 +22,7 @@ import {
   Pencil,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   SlidersHorizontal,
@@ -107,7 +111,96 @@ interface AsmrPreviewResponse {
   error?: string;
 }
 
+interface AsmrSiteBookmark {
+  id: string;
+  name: string;
+  url: string;
+  createdAt: number;
+}
+
+interface AsmrSiteWorkPreview {
+  id: string;
+  url: string;
+  rjCode?: string;
+  title: string;
+  circle?: string;
+  voiceActors?: string[];
+  coverUrl: string;
+  description?: string;
+  siteName?: string;
+  tags?: string[];
+  durationSec?: number;
+  hasSubtitle?: boolean;
+  rating?: number;
+  dlCount?: number;
+}
+
+interface AsmrSiteNavLink {
+  label: string;
+  url: string;
+}
+
+interface AsmrSiteBrowseResponse {
+  ok: boolean;
+  siteUrl: string;
+  currentUrl: string;
+  siteName: string;
+  engine: 'kikoeru' | 'html';
+  supportsSearch: boolean;
+  page: number;
+  totalPages?: number;
+  totalCount?: number;
+  hasNextPage: boolean;
+  nextPageUrl?: string;
+  prevPageUrl?: string;
+  works: AsmrSiteWorkPreview[];
+  navLinks: AsmrSiteNavLink[];
+  error?: string;
+}
+
 const STATUS_OPTIONS: PureAsmrStatus[] = ['想听', '收听中', '已听完', '收藏', '搁置'];
+
+const ASMR_SITES_STORAGE_KEY = 'anime_tracker_asmr_sites_v1';
+const DEFAULT_ASMR_SITES: AsmrSiteBookmark[] = [
+  { id: 'site-asmr-one', name: 'ASMR.one', url: 'https://asmr.one', createdAt: 1 },
+  { id: 'site-asmr-200', name: 'ASMR-200 镜像', url: 'https://www.asmr-200.com', createdAt: 2 },
+];
+
+const QUICK_SITE_PRESETS: Array<{ name: string; url: string }> = [
+  { name: 'ASMR.one', url: 'https://asmr.one' },
+  { name: 'ASMR-200', url: 'https://www.asmr-200.com' },
+  { name: 'ASMR-100', url: 'https://www.asmr-100.com' },
+  { name: 'DLsite 音声', url: 'https://www.dlsite.com/maniax/fsr/=/work_type_category/audio' },
+];
+
+function loadSavedAsmrSites(): AsmrSiteBookmark[] {
+  try {
+    const raw = localStorage.getItem(ASMR_SITES_STORAGE_KEY);
+    if (!raw) return DEFAULT_ASMR_SITES;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return DEFAULT_ASMR_SITES;
+    const cleaned = parsed
+      .filter((s) => s && typeof s.url === 'string' && s.url.trim())
+      .map((s, idx) => ({
+        id: String(s.id || `site-${idx}-${Date.now()}`),
+        name: String(s.name || s.url).trim(),
+        url: String(s.url).trim(),
+        createdAt: typeof s.createdAt === 'number' ? s.createdAt : idx + 1,
+      }));
+    return cleaned;
+  } catch {
+    return DEFAULT_ASMR_SITES;
+  }
+}
+
+function normalizeSiteCompareKey(rawUrl: string): string {
+  return String(rawUrl || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/^www\./i, '')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+}
 
 const ASMR_CARD_HEIGHT_KEY = 'anime_tracker_asmr_card_height_v1';
 const DEFAULT_ASMR_CARD_HEIGHT = 360;
@@ -698,6 +791,28 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
   const [pendingDelete, setPendingDelete] = useState<PureAsmrItem | null>(null);
   const [deleteLocalWithItem, setDeleteLocalWithItem] = useState(false);
 
+  // Saved ASMR websites & In-app Site Browser modal
+  const [savedSites, setSavedSites] = useState<AsmrSiteBookmark[]>(loadSavedAsmrSites);
+  const [addSiteModalOpen, setAddSiteModalOpen] = useState(false);
+  const [siteNameDraft, setSiteNameDraft] = useState('');
+  const [siteUrlDraft, setSiteUrlDraft] = useState('');
+
+  const [siteBrowserOpen, setSiteBrowserOpen] = useState(false);
+  const [activeSiteId, setActiveSiteId] = useState<string | null>(null);
+  const [siteAddressInput, setSiteAddressInput] = useState('');
+  const [siteKeywordInput, setSiteKeywordInput] = useState('');
+  const [siteAppliedKeyword, setSiteAppliedKeyword] = useState('');
+  const [siteOrder, setSiteOrder] = useState('release');
+  const [siteSubtitleOnly, setSiteSubtitleOnly] = useState(false);
+  const [siteLoading, setSiteLoading] = useState(false);
+  const [siteError, setSiteError] = useState<string | null>(null);
+  const [siteData, setSiteData] = useState<AsmrSiteBrowseResponse | null>(null);
+  const [siteHistory, setSiteHistory] = useState<
+    Array<{ url: string; page: number; keyword: string; order: string; subtitleOnly: boolean }>
+  >([]);
+  const [collectingWorkKeys, setCollectingWorkKeys] = useState<Set<string>>(() => new Set());
+  const siteBrowseSeqRef = useRef(0);
+
   // Keep latest items ref for sequential async batch downloads
   const itemsRef = useRef(items);
   itemsRef.current = items;
@@ -727,6 +842,14 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
       // ignore storage failure
     }
   }, [cardHeight]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(ASMR_SITES_STORAGE_KEY, JSON.stringify(savedSites));
+    } catch {
+      // ignore storage failure
+    }
+  }, [savedSites]);
 
   useEffect(() => {
     if (!circleMenuOpen && !vaMenuOpen && !tagMenuOpen && !heightMenuOpen) return;
@@ -1512,6 +1635,281 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
     reader.readAsDataURL(file);
   };
 
+  // Lookup existing item by RJ code or normalized URL to detect already-collected works
+  const findExistingWorkInLibrary = (w: AsmrSiteWorkPreview): PureAsmrItem | undefined => {
+    const rjUpper = (w.rjCode || '').trim().toUpperCase();
+    const urlKey = normalizeSiteCompareKey(w.url);
+    return items.find((it) => {
+      if (rjUpper && (it.rjCode || '').trim().toUpperCase() === rjUpper) return true;
+      if (urlKey && it.url && normalizeSiteCompareKey(it.url) === urlKey) return true;
+      return false;
+    });
+  };
+
+  const fetchSiteBrowse = async (opts: {
+    url: string;
+    page?: number;
+    keyword?: string;
+    order?: string;
+    subtitleOnly?: boolean;
+    pushHistory?: boolean;
+  }) => {
+    const trimmedUrl = normalizeUrlInput(opts.url);
+    if (!trimmedUrl) {
+      onToast('请输入有效的网站地址');
+      return;
+    }
+
+    if (opts.pushHistory && siteData?.currentUrl) {
+      setSiteHistory((prev) => [
+        ...prev.slice(-14),
+        {
+          url: siteData.currentUrl,
+          page: siteData.page || 1,
+          keyword: siteAppliedKeyword,
+          order: siteOrder,
+          subtitleOnly: siteSubtitleOnly,
+        },
+      ]);
+    }
+
+    const pageNum = opts.page ?? 1;
+    const kw = (opts.keyword ?? siteAppliedKeyword).trim();
+    const ord = opts.order ?? siteOrder;
+    const subOnly = opts.subtitleOnly ?? siteSubtitleOnly;
+
+    const seq = ++siteBrowseSeqRef.current;
+    setSiteLoading(true);
+    setSiteError(null);
+    setSiteAddressInput(trimmedUrl);
+
+    try {
+      let resData: AsmrSiteBrowseResponse;
+      if (invoke) {
+        resData = (await invoke('cmd_browse_asmr_site', {
+          url: trimmedUrl,
+          page: pageNum,
+          keyword: kw || null,
+          order: ord,
+          sort: 'desc',
+          subtitleOnly: subOnly,
+        })) as AsmrSiteBrowseResponse;
+      } else {
+        const res = await fetch('/api/asmr-site-browse', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: trimmedUrl,
+            page: pageNum,
+            keyword: kw,
+            order: ord,
+            sort: 'desc',
+            subtitleOnly: subOnly,
+          }),
+        });
+        resData = (await res.json()) as AsmrSiteBrowseResponse;
+      }
+
+      if (seq !== siteBrowseSeqRef.current) return;
+      setSiteData(resData);
+      if (resData.currentUrl) setSiteAddressInput(resData.currentUrl);
+      if (!resData.ok) {
+        setSiteError(resData.error || '未能解析该站点内容，可点击右上角在系统浏览器打开');
+      }
+    } catch (err) {
+      if (seq !== siteBrowseSeqRef.current) return;
+      setSiteError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (seq === siteBrowseSeqRef.current) {
+        setSiteLoading(false);
+      }
+    }
+  };
+
+  const handleOpenSavedSite = (site: AsmrSiteBookmark) => {
+    setActiveSiteId(site.id);
+    setSiteBrowserOpen(true);
+    setSiteHistory([]);
+    setSiteKeywordInput('');
+    setSiteAppliedKeyword('');
+    setSiteOrder('release');
+    setSiteSubtitleOnly(false);
+    setSiteData(null);
+    void fetchSiteBrowse({
+      url: site.url,
+      page: 1,
+      keyword: '',
+      order: 'release',
+      subtitleOnly: false,
+      pushHistory: false,
+    });
+  };
+
+  const handleAddSiteBookmark = () => {
+    const normUrl = normalizeUrlInput(siteUrlDraft);
+    if (!normUrl) {
+      onToast('请输入要添加的 ASMR 网站网址');
+      return;
+    }
+    let fallbackName = normUrl;
+    try {
+      fallbackName = new URL(normUrl).hostname.replace(/^www\./i, '');
+    } catch {
+      // keep raw
+    }
+    const cleanName = siteNameDraft.trim() || fallbackName;
+    const key = normalizeSiteCompareKey(normUrl);
+    const existing = savedSites.find((s) => normalizeSiteCompareKey(s.url) === key);
+    if (existing) {
+      setAddSiteModalOpen(false);
+      setSiteNameDraft('');
+      setSiteUrlDraft('');
+      handleOpenSavedSite(existing);
+      onToast(`站点「${existing.name}」已在列表中，已为你打开`);
+      return;
+    }
+
+    const newSite: AsmrSiteBookmark = {
+      id: `site-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      name: cleanName,
+      url: normUrl,
+      createdAt: Date.now(),
+    };
+    setSavedSites((prev) => [...prev, newSite]);
+    setAddSiteModalOpen(false);
+    setSiteNameDraft('');
+    setSiteUrlDraft('');
+    onToast(`已添加网站「${cleanName}」，点击即可站内浏览`);
+    handleOpenSavedSite(newSite);
+  };
+
+  const handleDeleteSavedSite = (siteId: string) => {
+    setSavedSites((prev) => prev.filter((s) => s.id !== siteId));
+    if (activeSiteId === siteId) setActiveSiteId(null);
+  };
+
+  const handleQuickCollectSiteWork = async (work: AsmrSiteWorkPreview) => {
+    const existing = findExistingWorkInLibrary(work);
+    if (existing) {
+      onToast(`「${existing.title}」已在收录库中`);
+      return;
+    }
+    const workKey = work.rjCode || work.url || work.id;
+    if (collectingWorkKeys.has(workKey)) return;
+
+    setCollectingWorkKeys((prev) => new Set(prev).add(workKey));
+    try {
+      const targetQuery = work.url || work.rjCode || '';
+      let preview: AsmrPreviewResponse | null = null;
+      if (targetQuery) {
+        try {
+          if (invoke) {
+            preview = (await invoke('cmd_fetch_asmr_preview', {
+              url: targetQuery,
+            })) as AsmrPreviewResponse;
+          } else {
+            const res = await fetch('/api/asmr-preview', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ url: targetQuery }),
+            });
+            preview = (await res.json()) as AsmrPreviewResponse;
+          }
+        } catch {
+          preview = null;
+        }
+      }
+
+      const now = Date.now();
+      const id = `asmr-${now}-${Math.random().toString(36).slice(2, 6)}`;
+      const okPreview = preview && preview.ok ? preview : null;
+
+      const finalTitle = (okPreview?.title || work.title || work.rjCode || '未命名音声').trim();
+      const finalRj = (okPreview?.rjCode || work.rjCode || '').trim() || undefined;
+      const finalUrl = (okPreview?.url || work.url || '').trim();
+      const finalCircle = (okPreview?.circle || work.circle || '').trim() || undefined;
+      const finalVas =
+        okPreview?.voiceActors && okPreview.voiceActors.length > 0
+          ? okPreview.voiceActors
+          : work.voiceActors || [];
+      const finalTags =
+        okPreview?.tags && okPreview.tags.length > 0
+          ? okPreview.tags.slice(0, 10)
+          : (work.tags || []).slice(0, 10);
+      const finalCover = (okPreview?.coverUrl || work.coverUrl || '').trim();
+      const finalDesc = (okPreview?.description || work.description || '').trim() || undefined;
+      const finalSiteName = (okPreview?.siteName || work.siteName || siteData?.siteName || '').trim() || undefined;
+      const mappedTracks = mapPreviewTracks(okPreview?.tracks);
+
+      const folderBase = finalRj
+        ? `${sanitizeFolderName(finalRj)}_${id.slice(-4)}`
+        : `${sanitizeFolderName(finalTitle)}_${id.slice(-4)}`;
+
+      const newItem: PureAsmrItem = {
+        id,
+        url: finalUrl,
+        rjCode: finalRj,
+        title: finalTitle,
+        circle: finalCircle,
+        voiceActors: finalVas,
+        coverUrl: finalCover,
+        localCoverId: id,
+        siteName: finalSiteName,
+        description: finalDesc,
+        status: '想听',
+        localFolder: folderBase,
+        tracks: mappedTracks,
+        tags: finalTags,
+        note: '',
+        favorite: false,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      onAddItem(newItem);
+
+      if (/^https?:\/\//i.test(finalCover)) {
+        void cacheRemoteCoverLocally(id, finalCover, finalUrl).then((ok) => {
+          if (ok) {
+            setCoverVersions((prev) => ({ ...prev, [id]: (prev[id] || 0) + 1 }));
+            void refreshCachedCoverIds();
+          }
+        });
+      }
+
+      const audioCount = mappedTracks.filter((t) => t.kind === 'audio').length;
+      if (audioCount > 0) {
+        onToast(`已一键收录「${finalTitle}」（共 ${audioCount} 条音轨）`);
+      } else {
+        onToast(`已收录「${finalTitle}」（暂未解析出直连音轨，可在详情页补充）`);
+      }
+    } finally {
+      setCollectingWorkKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(workKey);
+        return next;
+      });
+    }
+  };
+
+  const handleFillDraftFromSiteWork = (work: AsmrSiteWorkPreview) => {
+    setSiteBrowserOpen(false);
+    setUrlInput(work.url || work.rjCode || '');
+    setResolvedUrl(work.url || '');
+    setRjInput(work.rjCode || '');
+    setTitleInput(work.title || '');
+    setCircleInput(work.circle || '');
+    setVaInput((work.voiceActors || []).join(', '));
+    setCoverInput(work.coverUrl || '');
+    setSiteNameInput(work.siteName || siteData?.siteName || '');
+    setDescInput(work.description || '');
+    setTagsInput((work.tags || []).slice(0, 8).join(', '));
+    setHasPreviewPanel(true);
+    if (work.url || work.rjCode) {
+      void runPreviewFetch(work.url || work.rjCode || '');
+    }
+  };
+
   // Group tracks by folder inside Detail Modal
   const groupedDetailTracks = useMemo(() => {
     if (!detailWork) return [];
@@ -1634,6 +2032,48 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
           >
             {isFetching ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5 text-violet-300" />}
             <span>{isFetching ? '正在解析…' : '读取内容'}</span>
+          </button>
+        </div>
+
+        {/* Saved ASMR Websites Strip */}
+        <div className="flex items-center gap-1.5 flex-wrap pt-0.5 text-xs">
+          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 mr-0.5">
+            <Compass className="w-3.5 h-3.5 text-violet-600" />
+            <span>常用网站:</span>
+          </span>
+
+          {savedSites.map((site) => (
+            <div
+              key={site.id}
+              className="group/site inline-flex items-center rounded-lg border border-zinc-200 bg-zinc-50/90 hover:border-violet-300 hover:bg-violet-50/70 transition-colors overflow-hidden"
+            >
+              <button
+                type="button"
+                onClick={() => handleOpenSavedSite(site)}
+                className="inline-flex items-center gap-1.5 pl-2.5 pr-2 py-1 text-[11px] font-medium text-zinc-700 hover:text-violet-800"
+                title={`站内打开 ${site.name}（${site.url}）浏览作品`}
+              >
+                <Globe className="w-3 h-3 text-violet-500 shrink-0" />
+                <span>{site.name}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDeleteSavedSite(site.id)}
+                className="pr-1.5 pl-0.5 py-1 text-zinc-400 hover:text-rose-600 opacity-60 group-hover/site:opacity-100 transition-opacity"
+                title={`移除网站「${site.name}」`}
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          ))}
+
+          <button
+            type="button"
+            onClick={() => setAddSiteModalOpen(true)}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-dashed border-zinc-300 hover:border-violet-400 hover:bg-violet-50/50 text-[11px] font-medium text-zinc-600 hover:text-violet-700 transition-colors"
+          >
+            <Plus className="w-3 h-3" />
+            <span>添加网站</span>
           </button>
         </div>
 
@@ -3170,20 +3610,682 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
               >
                 取消
               </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = pendingDelete;
+                    setPendingDelete(null);
+                    if (detailWorkId === target.id) setDetailWorkId(null);
+                    void deleteLocalCover(target.localCoverId || target.id);
+                    onDeleteItem(target.id, deleteLocalWithItem);
+                  }}
+                  className="px-3.5 py-1.5 text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white rounded-lg"
+                >
+                  确认删除
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+      {/* ==================================================================== */}
+      {/* Add ASMR Website Modal                                               */}
+      {/* ==================================================================== */}
+      {addSiteModalOpen && (
+        <div
+          className="fixed inset-0 z-[70] bg-black/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => setAddSiteModalOpen(false)}
+        >
+          <div
+            className="bg-white border border-zinc-200 rounded-2xl w-full max-w-md shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-zinc-200 flex items-center justify-between">
+              <div className="flex items-center gap-2 font-semibold text-sm text-zinc-900">
+                <Compass className="w-4 h-4 text-violet-600" />
+                <span>添加常用 ASMR 网站</span>
+              </div>
               <button
                 type="button"
-                onClick={() => {
-                  const target = pendingDelete;
-                  setPendingDelete(null);
-                  if (detailWorkId === target.id) setDetailWorkId(null);
-                  void deleteLocalCover(target.localCoverId || target.id);
-                  onDeleteItem(target.id, deleteLocalWithItem);
-                }}
-                className="px-3.5 py-1.5 text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white rounded-lg"
+                onClick={() => setAddSiteModalOpen(false)}
+                className="text-zinc-400 hover:text-zinc-800"
               >
-                确认删除
+                <X className="w-4 h-4" />
               </button>
             </div>
+
+            <div className="p-5 space-y-3.5 text-xs">
+              <div>
+                <label className="block text-[11px] text-zinc-500 mb-1">网站名称</label>
+                <input
+                  type="text"
+                  value={siteNameDraft}
+                  onChange={(e) => setSiteNameDraft(e.target.value)}
+                  placeholder="例如：ASMR.one、DLsite、我的音声站"
+                  className="w-full px-3 py-2 rounded-xl border border-zinc-200 bg-white focus:outline-none focus:border-violet-400"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-zinc-500 mb-1">网站网址 *</label>
+                <input
+                  type="text"
+                  value={siteUrlDraft}
+                  onChange={(e) => setSiteUrlDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleAddSiteBookmark();
+                  }}
+                  placeholder="https://asmr.one 或任意 ASMR 网页地址"
+                  className="w-full px-3 py-2 rounded-xl border border-zinc-200 bg-white focus:outline-none focus:border-violet-400"
+                />
+              </div>
+
+              <div className="pt-1 space-y-1.5">
+                <div className="text-[11px] text-zinc-400">快速填入推荐站点</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {QUICK_SITE_PRESETS.map((p) => (
+                    <button
+                      key={p.url}
+                      type="button"
+                      onClick={() => {
+                        setSiteNameDraft(p.name);
+                        setSiteUrlDraft(p.url);
+                      }}
+                      className="px-2.5 py-1 rounded-lg border border-zinc-200 bg-zinc-50 hover:bg-violet-50 hover:border-violet-300 text-[11px] text-zinc-700 hover:text-violet-800 transition-colors"
+                    >
+                      + {p.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="px-5 py-3 border-t border-zinc-200 bg-zinc-50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setAddSiteModalOpen(false)}
+                className="px-3 py-1.5 text-xs rounded-lg border border-zinc-200 bg-white text-zinc-700"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleAddSiteBookmark}
+                className="px-4 py-1.5 text-xs font-medium rounded-lg bg-zinc-900 hover:bg-violet-700 text-white transition-colors"
+              >
+                添加并打开浏览
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* In-App ASMR Website Browser & 1-Click Collection Modal               */}
+      {/* ==================================================================== */}
+      {siteBrowserOpen && (
+        <div
+          className="fixed inset-0 z-[65] bg-black/55 backdrop-blur-[1px] flex items-center justify-center p-2.5 sm:p-5"
+          onClick={() => setSiteBrowserOpen(false)}
+        >
+          <div
+            className="bg-white border border-zinc-200 rounded-2xl w-full max-w-6xl h-[90vh] shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Top Header & Site Switcher */}
+            <div className="px-4 sm:px-5 py-3 border-b border-zinc-200 bg-zinc-50/80 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-7 h-7 rounded-lg bg-violet-100 text-violet-700 flex items-center justify-center shrink-0">
+                    <Compass className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="font-editorial font-bold text-sm text-zinc-900 truncate">
+                        {siteData?.siteName || 'ASMR 站内浏览器'}
+                      </h3>
+                      {siteData?.ok && (
+                        <span className="px-1.5 py-0.5 rounded bg-violet-50 border border-violet-200 text-[10px] font-medium text-violet-700">
+                          {siteData.engine === 'kikoeru' ? 'Kikoeru API 直连' : '网页智能解析'}
+                        </span>
+                      )}
+                      {typeof siteData?.totalCount === 'number' && (
+                        <span className="font-mono-num text-[11px] text-zinc-500">
+                          共 {siteData.totalCount.toLocaleString()} 部作品
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Quick Saved Site Pills inside Browser */}
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {savedSites.map((s) => {
+                    const isActive = activeSiteId === s.id;
+                    return (
+                      <button
+                        key={`modal-site-${s.id}`}
+                        type="button"
+                        onClick={() => handleOpenSavedSite(s)}
+                        className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors ${
+                          isActive
+                            ? 'bg-zinc-900 text-white border-zinc-900'
+                            : 'bg-white text-zinc-700 border-zinc-200 hover:border-violet-300 hover:text-violet-700'
+                        }`}
+                      >
+                        {s.name}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => setAddSiteModalOpen(true)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-dashed border-zinc-300 bg-white hover:border-violet-400 text-[11px] text-zinc-600 hover:text-violet-700"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>添加</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSiteBrowserOpen(false)}
+                    className="ml-1 p-1.5 rounded-lg text-zinc-400 hover:text-zinc-800 hover:bg-zinc-200/60"
+                    title="关闭站内浏览"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Navigation & Search Controls */}
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  disabled={siteHistory.length === 0 || siteLoading}
+                  onClick={() => {
+                    const prev = siteHistory[siteHistory.length - 1];
+                    if (!prev) return;
+                    setSiteHistory((h) => h.slice(0, -1));
+                    setSiteKeywordInput(prev.keyword);
+                    setSiteAppliedKeyword(prev.keyword);
+                    setSiteOrder(prev.order);
+                    setSiteSubtitleOnly(prev.subtitleOnly);
+                    void fetchSiteBrowse({
+                      url: prev.url,
+                      page: prev.page,
+                      keyword: prev.keyword,
+                      order: prev.order,
+                      subtitleOnly: prev.subtitleOnly,
+                      pushHistory: false,
+                    });
+                  }}
+                  className="p-1.5 rounded-lg border border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-100 disabled:opacity-40"
+                  title="返回上一页浏览记录"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={siteLoading || !siteAddressInput.trim()}
+                  onClick={() =>
+                    void fetchSiteBrowse({
+                      url: siteAddressInput,
+                      page: siteData?.page || 1,
+                      pushHistory: false,
+                    })
+                  }
+                  className="p-1.5 rounded-lg border border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-100 disabled:opacity-40"
+                  title="刷新当前页面"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${siteLoading ? 'animate-spin text-violet-600' : ''}`} />
+                </button>
+
+                {/* Editable URL Bar */}
+                <div className="relative flex-1 min-w-[200px] flex items-center gap-1">
+                  <div className="relative flex-1">
+                    <Globe className="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={siteAddressInput}
+                      onChange={(e) => setSiteAddressInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          void fetchSiteBrowse({
+                            url: siteAddressInput,
+                            page: 1,
+                            pushHistory: true,
+                          });
+                        }
+                      }}
+                      placeholder="输入网址直接跳转…"
+                      className="w-full pl-8 pr-2.5 py-1.5 bg-white border border-zinc-200 rounded-lg text-xs text-zinc-700 focus:outline-none focus:border-violet-400"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void fetchSiteBrowse({
+                        url: siteAddressInput,
+                        page: 1,
+                        pushHistory: true,
+                      })
+                    }
+                    className="px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 text-xs font-medium text-zinc-700 shrink-0"
+                  >
+                    访问
+                  </button>
+                </div>
+
+                {/* Keyword Search inside Site */}
+                <div className="flex items-center gap-1">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={siteKeywordInput}
+                      onChange={(e) => setSiteKeywordInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          const kw = siteKeywordInput.trim();
+                          setSiteAppliedKeyword(kw);
+                          void fetchSiteBrowse({
+                            url: siteData?.siteUrl || siteAddressInput,
+                            page: 1,
+                            keyword: kw,
+                            pushHistory: true,
+                          });
+                        }
+                      }}
+                      placeholder="站内搜索标题/CV/标签…"
+                      className="pl-7 pr-6 py-1.5 bg-white border border-zinc-200 rounded-lg text-xs w-44 sm:w-52 focus:outline-none focus:border-violet-400"
+                    />
+                    {siteKeywordInput && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSiteKeywordInput('');
+                          if (siteAppliedKeyword) {
+                            setSiteAppliedKeyword('');
+                            void fetchSiteBrowse({
+                              url: siteData?.siteUrl || siteAddressInput,
+                              page: 1,
+                              keyword: '',
+                              pushHistory: false,
+                            });
+                          }
+                        }}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const kw = siteKeywordInput.trim();
+                      setSiteAppliedKeyword(kw);
+                      void fetchSiteBrowse({
+                        url: siteData?.siteUrl || siteAddressInput,
+                        page: 1,
+                        keyword: kw,
+                        pushHistory: true,
+                      });
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-violet-700 text-white text-xs font-medium transition-colors shrink-0"
+                  >
+                    搜索
+                  </button>
+                </div>
+
+                {/* Kikoeru Order & Subtitle Filter */}
+                {siteData?.engine === 'kikoeru' && (
+                  <>
+                    <select
+                      value={siteOrder}
+                      onChange={(e) => {
+                        const nextOrder = e.target.value;
+                        setSiteOrder(nextOrder);
+                        void fetchSiteBrowse({
+                          url: siteData?.siteUrl || siteAddressInput,
+                          page: 1,
+                          order: nextOrder,
+                          pushHistory: false,
+                        });
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white text-xs text-zinc-700 focus:outline-none"
+                    >
+                      <option value="release">最新发布 ↓</option>
+                      <option value="dl_count">热门下载 ↓</option>
+                      <option value="rate_average_2dec">评分最高 ↓</option>
+                      <option value="create_date">站内收录 ↓</option>
+                      <option value="review_count">评论最多 ↓</option>
+                    </select>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextSub = !siteSubtitleOnly;
+                        setSiteSubtitleOnly(nextSub);
+                        void fetchSiteBrowse({
+                          url: siteData?.siteUrl || siteAddressInput,
+                          page: 1,
+                          subtitleOnly: nextSub,
+                          pushHistory: false,
+                        });
+                      }}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+                        siteSubtitleOnly
+                          ? 'bg-sky-600 border-sky-600 text-white'
+                          : 'bg-white border-zinc-200 text-zinc-700 hover:border-sky-300'
+                      }`}
+                    >
+                      <Subtitles className="w-3.5 h-3.5" />
+                      <span>带字幕</span>
+                    </button>
+                  </>
+                )}
+
+                {safeHref(siteAddressInput) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openExternalOrLocalLink(siteAddressInput, localOpenMode, openerCfg, onToast)
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 text-xs text-zinc-600 shrink-0"
+                    title="在系统浏览器中打开当前网址"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">外部打开</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Extracted HTML Site Nav Links */}
+              {siteData?.navLinks && siteData.navLinks.length > 0 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[11px]">
+                  <span className="text-zinc-400 shrink-0">站内板块:</span>
+                  {siteData.navLinks.map((lnk) => (
+                    <button
+                      key={lnk.url}
+                      type="button"
+                      onClick={() => {
+                        setSiteKeywordInput('');
+                        setSiteAppliedKeyword('');
+                        void fetchSiteBrowse({
+                          url: lnk.url,
+                          page: 1,
+                          keyword: '',
+                          pushHistory: true,
+                        });
+                      }}
+                      className="px-2 py-0.5 rounded-md border border-zinc-200 bg-white hover:border-violet-300 hover:text-violet-700 text-zinc-600 whitespace-nowrap transition-colors"
+                    >
+                      {lnk.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Site Works Grid Body */}
+            <div className="flex-1 overflow-y-auto p-4 sm:p-5 bg-zinc-50/40">
+              {siteLoading ? (
+                <div className="h-full min-h-[280px] flex flex-col items-center justify-center gap-3 text-xs text-zinc-500">
+                  <Loader2 className="w-7 h-7 animate-spin text-violet-600" />
+                  <span>正在读取站内 ASMR 作品列表…</span>
+                </div>
+              ) : siteError ? (
+                <div className="max-w-lg mx-auto my-12 bg-white border border-amber-200 rounded-2xl p-6 text-center space-y-3 text-xs">
+                  <div className="text-amber-800 font-medium">{siteError}</div>
+                  <div className="flex items-center justify-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void fetchSiteBrowse({
+                          url: siteAddressInput,
+                          page: siteData?.page || 1,
+                          pushHistory: false,
+                        })
+                      }
+                      className="px-3.5 py-1.5 rounded-lg bg-zinc-900 text-white font-medium"
+                    >
+                      重试加载
+                    </button>
+                    {safeHref(siteAddressInput) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openExternalOrLocalLink(siteAddressInput, localOpenMode, openerCfg, onToast)
+                        }
+                        className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-lg border border-zinc-200 bg-white text-zinc-700"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>用浏览器打开</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : !siteData || siteData.works.length === 0 ? (
+                <div className="max-w-lg mx-auto my-12 bg-white border border-dashed border-zinc-300 rounded-2xl p-8 text-center space-y-2.5 text-xs">
+                  <Compass className="w-8 h-8 text-zinc-300 mx-auto" />
+                  <div className="font-semibold text-zinc-800">当前页面未提取到 ASMR 作品列表</div>
+                  <p className="text-zinc-500 leading-relaxed">
+                    若目标站点需要登录、动态脚本渲染或使用了独立分类页，可点击上方「站内板块」跳转分类页，或用系统浏览器打开后复制作品页链接一键解析。
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
+                  {siteData.works.map((work) => {
+                    const existing = findExistingWorkInLibrary(work);
+                    const workKey = work.rjCode || work.url || work.id;
+                    const isCollecting = collectingWorkKeys.has(workKey);
+
+                    return (
+                      <article
+                        key={`${work.id}-${work.url}`}
+                        className={`bg-white border rounded-xl overflow-hidden flex flex-col transition-all hover:shadow-md ${
+                          existing ? 'border-emerald-300/90' : 'border-zinc-200/90 hover:border-violet-300'
+                        }`}
+                      >
+                        {/* Cover */}
+                        <div className="relative aspect-[4/3] w-full bg-zinc-100 border-b border-zinc-100 overflow-hidden">
+                          <AsmrCoverThumb
+                            coverUrl={work.coverUrl}
+                            pageUrl={work.url}
+                            title={work.title}
+                            fit="cover"
+                          />
+
+                          {work.hasSubtitle && (
+                            <span className="absolute top-2 left-2 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-sky-600/90 backdrop-blur-xs text-[10px] font-medium text-white">
+                              <Subtitles className="w-2.5 h-2.5" />
+                              <span>字幕</span>
+                            </span>
+                          )}
+
+                          {existing && (
+                            <span className="absolute top-2 right-2 inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-emerald-600/95 text-[10px] font-medium text-white shadow-xs">
+                              <Check className="w-2.5 h-2.5" />
+                              <span>已收录</span>
+                            </span>
+                          )}
+
+                          <div className="absolute bottom-1.5 left-2 right-2 flex items-center justify-between gap-1 pointer-events-none">
+                            {work.rjCode ? (
+                              <span className="px-1.5 py-0.5 rounded bg-black/65 backdrop-blur-xs font-mono-num text-[10px] font-medium text-white">
+                                {work.rjCode}
+                              </span>
+                            ) : (
+                              <span />
+                            )}
+                            {typeof work.durationSec === 'number' && work.durationSec > 0 && (
+                              <span className="px-1.5 py-0.5 rounded bg-black/65 backdrop-blur-xs font-mono-num text-[10px] text-white">
+                                {formatDurationSec(work.durationSec)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Info & Collect Actions */}
+                        <div className="p-3 flex-1 flex flex-col justify-between gap-2 text-xs">
+                          <div className="space-y-1.5">
+                            <h4
+                              className="font-editorial font-bold text-zinc-900 text-[12.5px] leading-snug line-clamp-2"
+                              title={work.title}
+                            >
+                              {work.title}
+                            </h4>
+
+                            {(work.circle || (work.voiceActors && work.voiceActors.length > 0)) && (
+                              <div className="flex items-center gap-1 flex-wrap text-[10.5px] text-zinc-500 max-h-[20px] overflow-hidden">
+                                {work.circle && (
+                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-700 font-medium truncate max-w-[115px]">
+                                    <Users className="w-2.5 h-2.5 opacity-60 shrink-0" />
+                                    <span className="truncate">{work.circle}</span>
+                                  </span>
+                                )}
+                                {work.voiceActors?.slice(0, 2).map((va) => (
+                                  <span
+                                    key={va}
+                                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 truncate max-w-[95px]"
+                                  >
+                                    <Mic className="w-2.5 h-2.5 opacity-70 shrink-0" />
+                                    <span className="truncate">{va}</span>
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+
+                            {work.tags && work.tags.length > 0 && (
+                              <div className="flex items-center gap-1 flex-wrap max-h-[20px] overflow-hidden">
+                                {work.tags.slice(0, 3).map((tg) => (
+                                  <span
+                                    key={tg}
+                                    className="px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-500 text-[10px] truncate max-w-[85px]"
+                                  >
+                                    {tg}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="pt-2 border-t border-zinc-100 flex items-center justify-between gap-1.5">
+                            {existing ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSiteBrowserOpen(false);
+                                  setDetailWorkId(existing.id);
+                                }}
+                                className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-medium text-[11px] transition-colors"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                <span>已收录 · 查看</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isCollecting}
+                                onClick={() => void handleQuickCollectSiteWork(work)}
+                                className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-violet-700 text-white font-medium text-[11px] transition-colors disabled:opacity-60"
+                              >
+                                {isCollecting ? (
+                                  <>
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    <span>收录中…</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <BookmarkPlus className="w-3.5 h-3.5 text-violet-300" />
+                                    <span>一键收录</span>
+                                  </>
+                                )}
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => handleFillDraftFromSiteWork(work)}
+                              className="px-2 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-600 text-[11px]"
+                              title="填充到表单微调后保存"
+                            >
+                              编辑
+                            </button>
+
+                            {work.url && safeHref(work.url) && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openExternalOrLocalLink(work.url, localOpenMode, openerCfg, onToast)
+                                }
+                                className="p-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-500 hover:text-violet-600"
+                                title="在外部浏览器打开此作品"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Pagination Footer */}
+            {siteData && (
+              <div className="px-4 sm:px-5 py-2.5 border-t border-zinc-200 bg-white flex items-center justify-between gap-2 text-xs">
+                <div className="text-zinc-500 font-mono-num">
+                  第 <strong className="text-zinc-900">{siteData.page || 1}</strong> 页
+                  {siteData.totalPages ? ` / 共 ${siteData.totalPages} 页` : ''}
+                  {siteData.works.length > 0 ? ` · 本页 ${siteData.works.length} 部` : ''}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={
+                      siteLoading ||
+                      (!siteData.prevPageUrl && (siteData.page || 1) <= 1)
+                    }
+                    onClick={() => {
+                      const prevPage = Math.max(1, (siteData.page || 1) - 1);
+                      const nextUrl = siteData.prevPageUrl || siteData.siteUrl || siteAddressInput;
+                      void fetchSiteBrowse({
+                        url: nextUrl,
+                        page: prevPage,
+                        pushHistory: false,
+                      });
+                    }}
+                    className="px-3 py-1 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 disabled:opacity-40"
+                  >
+                    上一页
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      siteLoading ||
+                      (!siteData.hasNextPage && !siteData.nextPageUrl)
+                    }
+                    onClick={() => {
+                      const nextPage = (siteData.page || 1) + 1;
+                      const nextUrl = siteData.nextPageUrl || siteData.siteUrl || siteAddressInput;
+                      void fetchSiteBrowse({
+                        url: nextUrl,
+                        page: nextPage,
+                        pushHistory: false,
+                      });
+                    }}
+                    className="px-3 py-1 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 disabled:opacity-40"
+                  >
+                    下一页
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

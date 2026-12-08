@@ -1149,6 +1149,573 @@ async function startServer() {
     }
   });
 
+  interface WebAsmrSiteWorkPreview {
+    id: string;
+    url: string;
+    rjCode?: string;
+    title: string;
+    circle?: string;
+    voiceActors?: string[];
+    coverUrl: string;
+    description?: string;
+    siteName?: string;
+    tags?: string[];
+    durationSec?: number;
+    hasSubtitle?: boolean;
+    rating?: number;
+    dlCount?: number;
+  }
+
+  interface WebAsmrSiteNavLink {
+    label: string;
+    url: string;
+  }
+
+  const mapKikoeruWorkSummaryWeb = (
+    rawWork: Record<string, unknown>,
+    apiBase: string,
+    webOrigin: string,
+    siteName: string
+  ): WebAsmrSiteWorkPreview | null => {
+    const title = String(rawWork.title || '').trim();
+    if (!title) return null;
+    const rawId = rawWork.id !== undefined && rawWork.id !== null ? String(rawWork.id).trim() : '';
+    const sourceId = String(rawWork.source_id || '').trim();
+    const rjCode = sourceId || (rawId ? `RJ${rawId}` : '');
+    const workSeg = rjCode || rawId;
+    if (!workSeg) return null;
+
+    const circleObj = rawWork.circle as Record<string, unknown> | undefined;
+    const circle = String(circleObj?.name || rawWork.name || '').trim();
+    const voiceActors = Array.isArray(rawWork.vas)
+      ? Array.from(
+          new Set(
+            rawWork.vas
+              .map((v) =>
+                v && typeof v === 'object' ? String((v as Record<string, unknown>).name || '').trim() : ''
+              )
+              .filter(Boolean)
+          )
+        )
+      : [];
+    const tags = Array.isArray(rawWork.tags)
+      ? Array.from(
+          new Set(
+            rawWork.tags
+              .map((t) => {
+                if (!t || typeof t !== 'object') return '';
+                const rec = t as Record<string, unknown>;
+                const i18n = rec.i18n as Record<string, Record<string, unknown>> | undefined;
+                return String(i18n?.['zh-cn']?.name || rec.name || '').trim();
+              })
+              .filter(Boolean)
+          )
+        )
+      : [];
+    const rawCover = String(
+      rawWork.mainCoverUrl || rawWork.samCoverUrl || rawWork.thumbnailCoverUrl || rawWork.coverUrl || ''
+    );
+    const coverUrl = rawCover
+      ? resolveApiUrlWeb(rawCover, apiBase)
+      : rawId
+      ? `${apiBase}/api/cover/${rawId}.jpg?type=main`
+      : '';
+    return {
+      id: workSeg,
+      url: `${webOrigin.replace(/\/$/, '')}/work/${encodeURIComponent(workSeg)}`,
+      rjCode: rjCode || undefined,
+      title,
+      circle: circle || undefined,
+      voiceActors,
+      coverUrl,
+      description: String(rawWork.intro || rawWork.description || '').trim() || undefined,
+      siteName,
+      tags,
+      durationSec: typeof rawWork.duration === 'number' ? rawWork.duration : undefined,
+      hasSubtitle: Boolean(rawWork.has_subtitle),
+      rating: typeof rawWork.rate_average_2dec === 'number' ? rawWork.rate_average_2dec : undefined,
+      dlCount: typeof rawWork.dl_count === 'number' ? rawWork.dl_count : undefined,
+    };
+  };
+
+  const tryBrowseKikoeruApiWeb = async (
+    apiBases: string[],
+    webOrigin: string,
+    siteName: string,
+    opts: { page: number; keyword: string; order: string; sort: string; subtitleOnly: boolean }
+  ) => {
+    const allowedOrders = new Set(['release', 'create_date', 'dl_count', 'rate_average_2dec', 'review_count', 'nsfw']);
+    const safeOrder = allowedOrders.has(opts.order) ? opts.order : 'release';
+    const safeSort = opts.sort === 'asc' ? 'asc' : 'desc';
+    const safePage = Math.max(1, Math.min(500, Math.floor(opts.page || 1)));
+    const subFlag = opts.subtitleOnly ? '1' : '0';
+    const kw = opts.keyword.trim();
+
+    for (const apiBase of apiBases) {
+      try {
+        const cleanBase = apiBase.replace(/\/$/, '');
+        const endpoint = kw
+          ? `${cleanBase}/api/search/${encodeURIComponent(kw)}?order=${safeOrder}&sort=${safeSort}&page=${safePage}&subtitle=${subFlag}`
+          : `${cleanBase}/api/works?order=${safeOrder}&sort=${safeSort}&page=${safePage}&subtitle=${subFlag}`;
+        const r = await safeFetchWithRedirects(
+          endpoint,
+          {
+            'User-Agent': BROWSER_UA,
+            Accept: 'application/json',
+            Referer: `${webOrigin.replace(/\/$/, '')}/`,
+          },
+          6 * 1024 * 1024
+        );
+        if (!r.response.ok) continue;
+        const parsed = JSON.parse(new TextDecoder('utf-8').decode(r.bytes)) as Record<string, unknown>;
+        if (!parsed || !Array.isArray(parsed.works)) continue;
+
+        const works: WebAsmrSiteWorkPreview[] = [];
+        for (const item of parsed.works) {
+          if (!item || typeof item !== 'object') continue;
+          const mapped = mapKikoeruWorkSummaryWeb(
+            item as Record<string, unknown>,
+            cleanBase,
+            webOrigin,
+            siteName
+          );
+          if (mapped) works.push(mapped);
+        }
+
+        const pag = (parsed.pagination || {}) as Record<string, unknown>;
+        const totalCount = typeof pag.totalCount === 'number' ? pag.totalCount : undefined;
+        const pageSize = typeof pag.pageSize === 'number' && pag.pageSize > 0 ? pag.pageSize : 20;
+        const totalPages = totalCount ? Math.max(1, Math.ceil(totalCount / pageSize)) : undefined;
+        const hasNextPage = totalPages ? safePage < totalPages : works.length >= pageSize;
+
+        return {
+          ok: true,
+          siteUrl: webOrigin,
+          currentUrl: kw
+            ? `${webOrigin.replace(/\/$/, '')}/works?keyword=${encodeURIComponent(kw)}&page=${safePage}`
+            : `${webOrigin.replace(/\/$/, '')}/works?page=${safePage}`,
+          siteName,
+          engine: 'kikoeru' as const,
+          supportsSearch: true,
+          page: safePage,
+          totalPages,
+          totalCount,
+          hasNextPage,
+          works,
+          navLinks: [],
+        };
+      } catch {
+        // try next api mirror
+      }
+    }
+    return null;
+  };
+
+  const extractHtmlSiteWorksWeb = (
+    html: string,
+    pageUrl: string,
+    siteName: string
+  ): {
+    works: WebAsmrSiteWorkPreview[];
+    navLinks: WebAsmrSiteNavLink[];
+    nextPageUrl: string;
+    prevPageUrl: string;
+  } => {
+    const works: WebAsmrSiteWorkPreview[] = [];
+    const seenWorkUrls = new Set<string>();
+    const seenRj = new Set<string>();
+    const parsedPage = new URL(pageUrl);
+
+    const isSkippableHref = (href: string): boolean => {
+      if (!href) return true;
+      const lower = href.toLowerCase();
+      if (
+        lower === pageUrl.toLowerCase() ||
+        /\.(?:css|js|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|eot)(\?|$)/i.test(lower) ||
+        /\/(?:login|register|signup|signin|logout|account|cart|checkout|privacy|terms|about|contact|rss|feed)\b/i.test(
+          lower
+        )
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const pickImgFromBlock = (block: string): string => {
+      const imgs = block.match(/<img\b[^>]*>/gi) || [];
+      for (const tag of imgs) {
+        const attrs = parseTagAttributes(tag);
+        const rawSrc =
+          attrs['data-src'] ||
+          attrs['data-original'] ||
+          attrs['data-lazy-src'] ||
+          attrs['data-cover'] ||
+          attrs.src ||
+          '';
+        const resolved = resolveCandidateUrl(rawSrc, pageUrl);
+        if (!resolved) continue;
+        const sig = `${resolved} ${attrs.class || ''} ${attrs.alt || ''}`.toLowerCase();
+        if (/avatar|logo|icon|favicon|spinner|loading|placeholder|1x1|pixel|emoji|badge|\.svg(\?|$)/i.test(sig)) {
+          continue;
+        }
+        return resolved;
+      }
+      return '';
+    };
+
+    const pickTitleFromBlock = (block: string, anchorTag: string, anchorInner: string): string => {
+      const hMatch = block.match(/<h[1-4]\b[^>]*>([\s\S]*?)<\/h[1-4]>/i);
+      if (hMatch) {
+        const t = cleanText(hMatch[1].replace(/<[^>]+>/g, ' '));
+        if (t.length >= 2 && t.length <= 220) return t;
+      }
+      const attrs = parseTagAttributes(anchorTag);
+      if (attrs.title && cleanText(attrs.title).length >= 2) {
+        return cleanText(attrs.title);
+      }
+      const imgMatch = block.match(/<img\b[^>]*>/i);
+      if (imgMatch) {
+        const imgAttrs = parseTagAttributes(imgMatch[0]);
+        const alt = cleanText(imgAttrs.alt || imgAttrs.title || '');
+        if (alt.length >= 2 && !/^(image|cover|thumb|img)$/i.test(alt)) return alt;
+      }
+      const stripped = cleanText(anchorInner.replace(/<[^>]+>/g, ' '));
+      return stripped;
+    };
+
+    const tryPushBlock = (block: string) => {
+      if (works.length >= 60) return;
+      const anchorRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+      let am: RegExpExecArray | null;
+      let bestHref = '';
+      let bestTag = '';
+      let bestInner = '';
+      while ((am = anchorRe.exec(block)) !== null) {
+        const fullTag = `<a${am[1]}>`;
+        const attrs = parseTagAttributes(fullTag);
+        const resolved = resolveCandidateUrl(attrs.href || '', pageUrl);
+        if (!resolved || isSkippableHref(resolved)) continue;
+        const innerText = cleanText(am[2].replace(/<[^>]+>/g, ' '));
+        const hasRj = /rj\d{5,10}/i.test(resolved);
+        const hasImg = /<img\b/i.test(am[2]);
+        if (!bestHref || hasRj || hasImg || (innerText.length > 4 && !/^(更多|详情|read more|view)$/i.test(innerText))) {
+          bestHref = resolved;
+          bestTag = fullTag;
+          bestInner = am[2];
+          if (hasRj || hasImg) break;
+        }
+      }
+      if (!bestHref) return;
+
+      const rjMatch = extractRjFromInput(`${bestHref} ${block}`);
+      const coverUrl = pickImgFromBlock(block);
+      const isAudioFile = /\.(?:mp3|flac|wav|m4a|opus|ogg|aac)(\?|$)/i.test(bestHref);
+      if (!rjMatch && !coverUrl && !isAudioFile) return;
+
+      const title = pickTitleFromBlock(block, bestTag, bestInner);
+      if (!title || title.length < 2) return;
+      if (seenWorkUrls.has(bestHref)) return;
+      if (rjMatch && seenRj.has(rjMatch.rjUpper)) return;
+
+      seenWorkUrls.add(bestHref);
+      if (rjMatch) seenRj.add(rjMatch.rjUpper);
+
+      let circle: string | undefined;
+      const makerMatch = block.match(/<(?:span|a|div)[^>]*class="[^"]*(?:maker|circle|author|brand)[^"]*"[^>]*>([\s\S]*?)<\/(?:span|a|div)>/i);
+      if (makerMatch) {
+        const cText = cleanText(makerMatch[1].replace(/<[^>]+>/g, ' '));
+        if (cText && cText.length <= 60 && cText !== title) circle = cText;
+      }
+
+      works.push({
+        id: rjMatch?.rjUpper || `web-${works.length + 1}`,
+        url: bestHref,
+        rjCode: rjMatch?.rjUpper,
+        title: title.slice(0, 180),
+        circle,
+        voiceActors: [],
+        coverUrl,
+        siteName,
+        tags: [],
+      });
+    };
+
+    const blockContainers = [
+      ...(html.match(/<article\b[^>]*>[\s\S]*?<\/article>/gi) || []),
+      ...(html.match(/<li\b[^>]*>[\s\S]*?<\/li>/gi) || []),
+      ...(html.match(
+        /<div\b[^>]*class="[^"]*(?:work|item|card|post|entry|product|album|voice|asmr|search_result)[^"]*"[^>]*>[\s\S]*?<\/div>/gi
+      ) || []),
+    ];
+    for (const blk of blockContainers.slice(0, 320)) {
+      tryPushBlock(blk);
+    }
+
+    if (works.length < 3) {
+      const anchorBlocks = html.match(/<a\b[^>]*>[\s\S]*?<\/a>/gi) || [];
+      for (const ab of anchorBlocks.slice(0, 400)) {
+        tryPushBlock(ab);
+      }
+    }
+
+    // Extract pagination & useful category nav links
+    let nextPageUrl = '';
+    let prevPageUrl = '';
+    const navLinks: WebAsmrSiteNavLink[] = [];
+    const seenNav = new Set<string>();
+    const allAnchors = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+    let nm: RegExpExecArray | null;
+    while ((nm = allAnchors.exec(html)) !== null) {
+      const tag = `<a${nm[1]}>`;
+      const attrs = parseTagAttributes(tag);
+      const resolved = resolveCandidateUrl(attrs.href || '', pageUrl);
+      if (!resolved || isSkippableHref(resolved)) continue;
+      const text = cleanText(nm[2].replace(/<[^>]+>/g, ' '));
+      const rel = (attrs.rel || '').toLowerCase();
+
+      if (!nextPageUrl && (rel === 'next' || /^(?:下一页|下一頁|next|›|»|>)$/i.test(text))) {
+        nextPageUrl = resolved;
+        continue;
+      }
+      if (!prevPageUrl && (rel === 'prev' || /^(?:上一页|上一頁|prev|previous|‹|«|<)$/i.test(text))) {
+        prevPageUrl = resolved;
+        continue;
+      }
+
+      if (navLinks.length < 16 && text.length >= 2 && text.length <= 22 && !seenWorkUrls.has(resolved)) {
+        try {
+          const u = new URL(resolved);
+          if (u.hostname === parsedPage.hostname && !seenNav.has(resolved)) {
+            const pathLower = u.pathname.toLowerCase();
+            if (
+              pathLower !== '/' &&
+              !pathLower.endsWith('.html') &&
+              (/(?:cat|category|tag|genre|sort|rank|top|new|hot|voice|asmr|page|list|maniax|work)/i.test(resolved) ||
+                text.length <= 10)
+            ) {
+              seenNav.add(resolved);
+              navLinks.push({ label: text, url: resolved });
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    return { works, navLinks, nextPageUrl, prevPageUrl };
+  };
+
+  app.post('/api/asmr-site-browse', async (req, res) => {
+    try {
+      const rawUrlInput = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      if (!rawUrlInput) {
+        res.status(400).json({ ok: false, error: '请输入要浏览的 ASMR 网站地址' });
+        return;
+      }
+      const page = typeof req.body?.page === 'number' ? req.body.page : Number(req.body?.page || 1) || 1;
+      const keyword = typeof req.body?.keyword === 'string' ? req.body.keyword.trim() : '';
+      const order = typeof req.body?.order === 'string' ? req.body.order.trim() : 'release';
+      const sort = typeof req.body?.sort === 'string' ? req.body.sort.trim() : 'desc';
+      const subtitleOnly = Boolean(req.body?.subtitleOnly);
+
+      const normalizedInput = /^https?:\/\//i.test(rawUrlInput) ? rawUrlInput : `https://${rawUrlInput}`;
+      const targetUrl = (await assertSafePublicHttpUrl(normalizedInput)).toString();
+      const parsedTarget = new URL(targetUrl);
+      const hostClean = parsedTarget.hostname.replace(/^www\./i, '').toLowerCase();
+      const siteOrigin = `${parsedTarget.protocol}//${parsedTarget.host}`;
+      const defaultSiteName = hostClean || parsedTarget.hostname;
+
+      const isKnownKikoeru =
+        hostClean === 'asmr.one' ||
+        /^asmr-\d+\.com$/i.test(hostClean) ||
+        /^api\.asmr(?:\.one|-\d+\.com)$/i.test(hostClean);
+
+      if (isKnownKikoeru) {
+        // Direct work URL inside Kikoeru
+        const pathRj = extractRjFromInput(parsedTarget.pathname);
+        if (pathRj) {
+          const single = await tryFetchKikoeruWeb(pathRj.rjUpper, pathRj.apiId, parsedTarget.hostname);
+          if (single) {
+            res.json({
+              ok: true,
+              siteUrl: siteOrigin,
+              currentUrl: single.url,
+              siteName: single.siteName || 'ASMR.one',
+              engine: 'kikoeru',
+              supportsSearch: true,
+              page: 1,
+              totalPages: 1,
+              totalCount: 1,
+              hasNextPage: false,
+              works: [
+                {
+                  id: single.rjCode || pathRj.rjUpper,
+                  url: single.url,
+                  rjCode: single.rjCode,
+                  title: single.title,
+                  circle: single.circle,
+                  voiceActors: single.voiceActors,
+                  coverUrl: single.coverUrl,
+                  description: single.description,
+                  siteName: single.siteName,
+                  tags: single.tags,
+                },
+              ],
+              navLinks: [],
+            });
+            return;
+          }
+        }
+
+        const bases: string[] = [];
+        if (hostClean.startsWith('api.')) bases.push(`https://${hostClean}`);
+        else bases.push(`https://api.${hostClean}`);
+        for (const cand of [
+          'https://api.asmr-200.com',
+          'https://api.asmr.one',
+          'https://api.asmr-100.com',
+          'https://api.asmr-300.com',
+        ]) {
+          if (!bases.includes(cand)) bases.push(cand);
+        }
+        const webOrigin = hostClean.startsWith('api.')
+          ? `https://${hostClean.slice(4)}`
+          : siteOrigin;
+
+        const browseRes = await tryBrowseKikoeruApiWeb(bases, webOrigin, 'ASMR.one', {
+          page,
+          keyword,
+          order,
+          sort,
+          subtitleOnly,
+        });
+        if (browseRes) {
+          res.json(browseRes);
+          return;
+        }
+      }
+
+      // DLsite search URL builder when user enters a search keyword on dlsite.com
+      let fetchUrl = targetUrl;
+      const isDlsite = /(?:^|\.)dlsite\.com$/i.test(hostClean);
+      if (isDlsite && keyword) {
+        fetchUrl = `https://www.dlsite.com/maniax/fsr/=/keyword/${encodeURIComponent(
+          keyword
+        )}/work_type_category/audio/page/${Math.max(1, page)}`;
+      }
+
+      const { finalUrl, response, bytes } = await safeFetchWithRedirects(
+        fetchUrl,
+        {
+          'User-Agent': BROWSER_UA,
+          Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7',
+        },
+        MAX_HTML_BYTES
+      );
+
+      if (!response.ok) {
+        res.status(502).json({
+          ok: false,
+          siteUrl: siteOrigin,
+          currentUrl: finalUrl,
+          siteName: defaultSiteName,
+          engine: 'html',
+          supportsSearch: isDlsite,
+          page,
+          hasNextPage: false,
+          works: [],
+          error: `目标站点返回状态码 ${response.status}，可能存在反爬或访问限制`,
+        });
+        return;
+      }
+
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      const textBody = decodeHtmlBytes(bytes, contentType);
+
+      // If endpoint itself returned Kikoeru JSON
+      if (contentType.includes('application/json') || textBody.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(textBody) as Record<string, unknown>;
+          if (parsed && Array.isArray(parsed.works)) {
+            const works: WebAsmrSiteWorkPreview[] = [];
+            for (const item of parsed.works) {
+              if (!item || typeof item !== 'object') continue;
+              const mapped = mapKikoeruWorkSummaryWeb(
+                item as Record<string, unknown>,
+                siteOrigin,
+                siteOrigin,
+                defaultSiteName
+              );
+              if (mapped) works.push(mapped);
+            }
+            res.json({
+              ok: true,
+              siteUrl: siteOrigin,
+              currentUrl: finalUrl,
+              siteName: defaultSiteName,
+              engine: 'kikoeru',
+              supportsSearch: true,
+              page,
+              hasNextPage: works.length >= 20,
+              works,
+              navLinks: [],
+            });
+            return;
+          }
+        } catch {
+          // continue as HTML
+        }
+      }
+
+      // Probe self-hosted Kikoeru SPA instances
+      if (/kikoeru|asmr\.one|id=["']q-app["']/i.test(textBody)) {
+        const probeRes = await tryBrowseKikoeruApiWeb([siteOrigin], siteOrigin, defaultSiteName, {
+          page,
+          keyword,
+          order,
+          sort,
+          subtitleOnly,
+        });
+        if (probeRes) {
+          res.json(probeRes);
+          return;
+        }
+      }
+
+      const meta = extractMetadataFromHtml(textBody, finalUrl);
+      const siteTitle = meta.siteName || defaultSiteName;
+      const extracted = extractHtmlSiteWorksWeb(textBody, finalUrl, siteTitle);
+
+      let filteredWorks = extracted.works;
+      if (!isDlsite && keyword) {
+        const kwLower = keyword.toLowerCase();
+        filteredWorks = extracted.works.filter((w) =>
+          [w.title, w.rjCode || '', w.circle || ''].join(' ').toLowerCase().includes(kwLower)
+        );
+      }
+
+      res.json({
+        ok: true,
+        siteUrl: siteOrigin,
+        currentUrl: finalUrl,
+        siteName: siteTitle,
+        engine: 'html',
+        supportsSearch: isDlsite,
+        page,
+        hasNextPage: Boolean(extracted.nextPageUrl),
+        nextPageUrl: extracted.nextPageUrl || undefined,
+        prevPageUrl: extracted.prevPageUrl || undefined,
+        works: filteredWorks,
+        navLinks: extracted.navLinks,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '浏览目标 ASMR 网站失败';
+      res.status(400).json({ ok: false, error: msg });
+    }
+  });
+
   app.get('/api/asmr-media-proxy', async (req, res) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
     const rawRef = typeof req.query.ref === 'string' ? req.query.ref : '';
