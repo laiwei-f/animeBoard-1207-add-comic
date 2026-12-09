@@ -2441,6 +2441,239 @@ async function startServer() {
     }
   });
 
+  app.post('/api/manga-download-inspect', async (req, res) => {
+    try {
+      const rawUrlInput = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      if (!rawUrlInput) {
+        res.status(400).json({ ok: false, error: '请输入要解析下载的漫画网页或章节地址' });
+        return;
+      }
+      const normalizedInput = /^https?:\/\//i.test(rawUrlInput) ? rawUrlInput : `https://${rawUrlInput}`;
+      const targetUrl = (await assertSafePublicHttpUrl(normalizedInput)).toString();
+      const parsedTarget = new URL(targetUrl);
+      const hostClean = parsedTarget.hostname.replace(/^www\./i, '').toLowerCase();
+
+      if (hostClean === 'mangadex.org') {
+        const segs = parsedTarget.pathname.split('/').filter(Boolean);
+        if (segs[0] === 'chapter' && segs[1]) {
+          const r = await fetch(`https://api.mangadex.org/at-home/server/${encodeURIComponent(segs[1])}`, {
+            headers: { 'User-Agent': 'AnimeBoard/1.0', Accept: 'application/json' },
+          });
+          if (r.ok) {
+            const json = (await r.json()) as { baseUrl?: string; chapter?: { hash?: string; data?: string[] } };
+            const base = (json.baseUrl || 'https://uploads.mangadex.org').replace(/\/+$/, '');
+            const hash = json.chapter?.hash || '';
+            const dataArr = Array.isArray(json.chapter?.data) ? json.chapter.data : [];
+            if (hash && dataArr.length > 0) {
+              res.json({
+                ok: true,
+                url: targetUrl,
+                title: `Chapter ${segs[1]}`,
+                engine: 'mangadex',
+                chapters: [],
+                images: dataArr.map((f) => `${base}/data/${hash}/${f}`),
+                error: '',
+              });
+              return;
+            }
+          }
+        }
+        if (segs[0] === 'title' && segs[1]) {
+          const r = await fetch(
+            `https://api.mangadex.org/manga/${encodeURIComponent(
+              segs[1]
+            )}/feed?limit=120&order[volume]=asc&order[chapter]=asc&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica`,
+            { headers: { 'User-Agent': 'AnimeBoard/1.0', Accept: 'application/json' } }
+          );
+          if (r.ok) {
+            const json = (await r.json()) as {
+              data?: Array<{
+                id?: string;
+                attributes?: {
+                  chapter?: string;
+                  volume?: string;
+                  title?: string;
+                  translatedLanguage?: string;
+                  pages?: number;
+                };
+              }>;
+            };
+            const chapters = (json.data || [])
+              .filter((x) => x.id)
+              .map((x) => {
+                const a = x.attributes || {};
+                const parts: string[] = [];
+                if (a.volume) parts.push(`Vol.${a.volume}`);
+                parts.push(a.chapter ? `Ch.${a.chapter}` : '单篇');
+                if (a.title) parts.push(a.title.trim());
+                const label = parts.join(' ');
+                return {
+                  id: String(x.id),
+                  title: label,
+                  label,
+                  url: `https://mangadex.org/chapter/${x.id}`,
+                  lang: a.translatedLanguage || undefined,
+                  pagesCount: typeof a.pages === 'number' ? a.pages : undefined,
+                };
+              });
+            res.json({
+              ok: true,
+              url: targetUrl,
+              title: `MangaDex #${segs[1]}`,
+              engine: 'mangadex',
+              chapters,
+              images: [],
+              error: '',
+            });
+            return;
+          }
+        }
+      }
+
+      const { finalUrl, response, bytes } = await safeFetchWithRedirects(
+        targetUrl,
+        {
+          'User-Agent': BROWSER_UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7',
+        },
+        MAX_HTML_BYTES
+      );
+      if (!response.ok) {
+        res.status(502).json({
+          ok: false,
+          url: finalUrl,
+          title: '',
+          engine: 'html',
+          chapters: [],
+          images: [],
+          error: `目标网页返回状态码 ${response.status}（如遇防爬/登录，请在浏览器纯净窗中点右下角「打包CBZ」）`,
+        });
+        return;
+      }
+
+      const html = decodeHtmlBytes(bytes, (response.headers.get('content-type') || '').toLowerCase());
+      const meta = extractMetadataFromHtml(html, finalUrl);
+      const images: string[] = [];
+      const seenImg = new Set<string>();
+      const badSig = /avatar|logo|icon|favicon|spinner|loading|placeholder|1x1|pixel|emoji|badge|banner|\.svg(\?|$)/i;
+      const pushImg = (raw: string, extra = '') => {
+        if (images.length >= 250 || !raw || /^data:/i.test(raw)) return;
+        const resolved = resolveCandidateUrl(raw.replace(/\\\//g, '/'), finalUrl);
+        if (!resolved || badSig.test(`${resolved} ${extra}`) || seenImg.has(resolved)) return;
+        seenImg.add(resolved);
+        images.push(resolved);
+      };
+
+      const imgRe = /<img\b([^>]*)>/gi;
+      let im: RegExpExecArray | null;
+      while ((im = imgRe.exec(html)) !== null) {
+        const attrs = parseTagAttributes(`<img${im[1]}>`);
+        const extra = `${attrs.class || ''} ${attrs.alt || ''}`;
+        for (const k of ['data-src', 'data-original', 'data-lazy-src', 'data-url', 'src']) {
+          if (attrs[k]) pushImg(attrs[k], extra);
+        }
+      }
+
+      const jsUrlRe = /https?:\\?\/\\?\/[^"'\s<>\\]+\.(?:jpe?g|png|webp)(?:\?[^"'\s<>\\]*)?/gi;
+      let jm: RegExpExecArray | null;
+      while ((jm = jsUrlRe.exec(html)) !== null) {
+        pushImg(jm[0]);
+      }
+
+      const chapters: Array<{ id: string; title: string; label: string; url: string }> = [];
+      const seenChap = new Set<string>();
+      let nextPageUrl: string | undefined;
+      const aRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+      let am: RegExpExecArray | null;
+      while ((am = aRe.exec(html)) !== null) {
+        const attrs = parseTagAttributes(`<a${am[1]}>`);
+        const resolved = resolveCandidateUrl(attrs.href || '', finalUrl);
+        if (
+          !resolved ||
+          !/^https?:\/\//i.test(resolved) ||
+          /\/(?:login|register|signup|signin|logout|privacy|terms|about|contact)\b/i.test(resolved)
+        ) {
+          continue;
+        }
+        if (/\.(?:jpe?g|png|webp)(?:\?|$)/i.test(resolved)) {
+          pushImg(resolved);
+          continue;
+        }
+        const text = cleanText(am[2].replace(/<[^>]+>/g, ' '));
+        const rel = (attrs.rel || '').toLowerCase();
+        if (!nextPageUrl && (rel === 'next' || /^(?:下一页|下一頁|next|›|»)$/i.test(text))) {
+          nextPageUrl = resolved;
+          continue;
+        }
+        if (chapters.length < 200 && !seenChap.has(resolved) && text.length >= 1 && text.length <= 100) {
+          if (
+            /\/(?:chapter|ep|read|view|comic-)/i.test(resolved) ||
+            /(?:话|話|章|卷|ch\.|chapter|vol\.|ep\.)/i.test(text)
+          ) {
+            seenChap.add(resolved);
+            chapters.push({
+              id: `ch-${chapters.length + 1}`,
+              title: text,
+              label: text,
+              url: resolved,
+            });
+          }
+        }
+      }
+
+      res.json({
+        ok: true,
+        url: finalUrl,
+        title: meta.title || '',
+        engine: 'html',
+        chapters,
+        images,
+        nextPageUrl,
+        error: '',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '解析漫画下载资源失败';
+      res.status(400).json({ ok: false, error: msg });
+    }
+  });
+
+  app.post('/api/manga-download-image', async (req, res) => {
+    try {
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      const rawRef = typeof req.body?.referer === 'string' ? req.body.referer.trim() : '';
+      const targetUrl = (await assertSafePublicHttpUrl(rawUrl)).toString();
+      let refHeader = new URL(targetUrl).origin;
+      if (rawRef) {
+        try {
+          refHeader = (await assertSafePublicHttpUrl(rawRef)).toString();
+        } catch {
+          // keep origin
+        }
+      }
+      const { response, bytes } = await safeFetchWithRedirects(
+        targetUrl,
+        {
+          'User-Agent': BROWSER_UA,
+          Accept: 'image/avif,image/webp,image/png,image/jpeg,*/*;q=0.8',
+          Referer: refHeader,
+        },
+        20 * 1024 * 1024
+      );
+      if (!response.ok || bytes.length < 128) {
+        res.status(502).end();
+        return;
+      }
+      const ct = response.headers.get('content-type') || 'image/jpeg';
+      res.status(200);
+      res.setHeader('Content-Type', ct);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(Buffer.from(bytes));
+    } catch {
+      if (!res.headersSent) res.status(400).end();
+    }
+  });
+
   app.get('/api/asmr-media-proxy', async (req, res) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
     const rawRef = typeof req.query.ref === 'string' ? req.query.ref : '';
