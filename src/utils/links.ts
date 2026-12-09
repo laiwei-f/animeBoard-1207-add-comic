@@ -203,6 +203,106 @@ export async function openTauriPlayerWindow(
   }
 }
 
+export interface MangaCleanWindowCollectPayload {
+  url: string;
+  title: string;
+  author?: string;
+  coverUrl?: string;
+  coverDataUrl?: string;
+  description?: string;
+  siteName?: string;
+  tags?: string[];
+  statusLabel?: string;
+}
+
+export async function openTauriMangaCleanWindow(
+  url: string,
+  title: string,
+  onToast?: (msg: string) => void
+): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  const href = safeHref(url);
+  if (!invoke || !href) return false;
+  try {
+    await invoke('cmd_open_manga_clean_window', { url: href, title });
+    return true;
+  } catch (err) {
+    onToast?.(`打开纯漫画纯净窗口失败：${String(err)}`);
+    return false;
+  }
+}
+
+export function subscribeMangaCleanWindowCollect(
+  onCollect: (payload: MangaCleanWindowCollectPayload) => void | Promise<void>
+): () => void {
+  const invoke = getTauriInvoke();
+  if (!invoke) return () => {};
+
+  let disposed = false;
+  let draining = false;
+
+  const drainPending = async () => {
+    if (disposed || draining) return;
+    draining = true;
+    try {
+      const pending = (await invoke('cmd_take_pending_manga_clean_collects')) as MangaCleanWindowCollectPayload[];
+      if (!disposed && Array.isArray(pending) && pending.length > 0) {
+        for (const item of pending) {
+          if (item && item.url) {
+            await onCollect(item);
+          }
+        }
+      }
+    } catch {
+      // ignore invoke error when not in tauri
+    } finally {
+      draining = false;
+    }
+  };
+
+  void drainPending();
+
+  const onFocus = () => {
+    void drainPending();
+  };
+  window.addEventListener('focus', onFocus);
+
+  let unlistenFn: (() => void) | null = null;
+  const win = window as unknown as {
+    __TAURI__?: {
+      event?: {
+        listen?: (event: string, cb: (ev: { payload?: unknown }) => void) => Promise<() => void>;
+      };
+    };
+  };
+  const listenApi = win.__TAURI__?.event?.listen;
+  if (listenApi) {
+    void listenApi('manga-clean-window-collect', () => {
+      void drainPending();
+    })
+      .then((unlisten) => {
+        if (disposed) {
+          unlisten();
+        } else {
+          unlistenFn = unlisten;
+        }
+      })
+      .catch(() => {});
+  }
+
+  return () => {
+    disposed = true;
+    window.removeEventListener('focus', onFocus);
+    if (unlistenFn) {
+      try {
+        unlistenFn();
+      } catch {
+        // ignore
+      }
+    }
+  };
+}
+
 export async function openTauriBrowserWindow(
   url: string,
   onToast?: (msg: string) => void,

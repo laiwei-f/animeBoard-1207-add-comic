@@ -1722,6 +1722,91 @@ async function startServer() {
     }
   });
 
+  app.post('/api/asmr-site-facets', async (req, res) => {
+    try {
+      const rawUrlInput = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      if (!rawUrlInput) {
+        res.status(400).json({ ok: false, error: '缺少网站地址' });
+        return;
+      }
+      const normalizedInput = /^https?:\/\//i.test(rawUrlInput) ? rawUrlInput : `https://${rawUrlInput}`;
+      const targetUrl = (await assertSafePublicHttpUrl(normalizedInput)).toString();
+      const parsed = new URL(targetUrl);
+      const hostClean = parsed.hostname.replace(/^www\./i, '').toLowerCase();
+      const siteOrigin = `${parsed.protocol}//${parsed.host}`;
+
+      const bases: string[] = [];
+      if (hostClean.startsWith('api.')) bases.push(`https://${hostClean}`);
+      else if (hostClean === 'asmr.one' || /^asmr-\d+\.com$/i.test(hostClean)) bases.push(`https://api.${hostClean}`);
+      else bases.push(siteOrigin);
+      for (const cand of ['https://api.asmr-200.com', 'https://api.asmr.one', 'https://api.asmr-100.com']) {
+        if (!bases.includes(cand)) bases.push(cand);
+      }
+
+      const fetchList = async (apiBase: string, endpoint: string) => {
+        const r = await safeFetchWithRedirects(
+          `${apiBase}${endpoint}`,
+          {
+            'User-Agent': BROWSER_UA,
+            Accept: 'application/json',
+            Referer: `${siteOrigin}/`,
+          },
+          4 * 1024 * 1024
+        );
+        if (!r.response.ok) return null;
+        const parsedJson = JSON.parse(new TextDecoder('utf-8').decode(r.bytes));
+        return Array.isArray(parsedJson) ? parsedJson : null;
+      };
+
+      for (const base of bases) {
+        try {
+          const [rawTags, rawCircles, rawVas] = await Promise.all([
+            fetchList(base, '/api/tags/').catch(() => null),
+            fetchList(base, '/api/circles/').catch(() => null),
+            fetchList(base, '/api/vas/').catch(() => null),
+          ]);
+          if (!rawTags && !rawCircles && !rawVas) continue;
+
+          const mapFacetList = (
+            arr: unknown[] | null,
+            limit: number,
+            isTag: boolean
+          ): Array<{ label: string; query: string; count: number }> => {
+            if (!arr) return [];
+            const out: Array<{ label: string; query: string; count: number }> = [];
+            for (const item of arr) {
+              if (!item || typeof item !== 'object') continue;
+              const rec = item as Record<string, unknown>;
+              const rawName = String(rec.name || '').trim();
+              if (!rawName) continue;
+              const i18n = rec.i18n as Record<string, Record<string, unknown>> | undefined;
+              const zhName = isTag ? String(i18n?.['zh-cn']?.name || '').trim() : '';
+              const label = zhName || rawName;
+              const count = typeof rec.count === 'number' ? rec.count : 0;
+              out.push({ label, query: rawName, count });
+            }
+            out.sort((a, b) => b.count - a.count);
+            return out.slice(0, limit);
+          };
+
+          res.json({
+            ok: true,
+            tags: mapFacetList(rawTags, 260, true),
+            circles: mapFacetList(rawCircles, 220, false),
+            vas: mapFacetList(rawVas, 220, false),
+          });
+          return;
+        } catch {
+          // try next mirror
+        }
+      }
+
+      res.json({ ok: false, tags: [], circles: [], vas: [] });
+    } catch (err) {
+      res.status(400).json({ ok: false, tags: [], circles: [], vas: [], error: String(err) });
+    }
+  });
+
   interface WebMangaSiteWorkPreview {
     id: string;
     url: string;

@@ -8,6 +8,7 @@ import {
   Compass,
   Download,
   ExternalLink,
+  Eye,
   FileAudio,
   FileText,
   FolderInput,
@@ -167,6 +168,56 @@ interface AsmrSiteBrowseResponse {
   works: AsmrSiteWorkPreview[];
   navLinks: AsmrSiteNavLink[];
   error?: string;
+}
+
+interface AsmrSiteFacetOption {
+  label: string;
+  query: string;
+  count: number;
+}
+
+interface AsmrSiteFacetsResponse {
+  ok: boolean;
+  tags: AsmrSiteFacetOption[];
+  circles: AsmrSiteFacetOption[];
+  vas: AsmrSiteFacetOption[];
+}
+
+interface AsmrSiteMemoryEntry {
+  url: string;
+  page: number;
+  keyword: string;
+  order: string;
+  subtitleOnly: boolean;
+  filterCircle: string;
+  filterVas: string[];
+  filterTags: string[];
+  scrollTop: number;
+  updatedAt: number;
+}
+
+const ASMR_SITE_MEMORY_KEY = 'anime_tracker_asmr_site_memory_v1';
+
+function loadAsmrSiteMemoryMap(): Record<string, AsmrSiteMemoryEntry> {
+  try {
+    const raw = localStorage.getItem(ASMR_SITE_MEMORY_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, AsmrSiteMemoryEntry>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveAsmrSiteMemoryEntry(siteKey: string, entry: AsmrSiteMemoryEntry): void {
+  if (!siteKey) return;
+  try {
+    const map = loadAsmrSiteMemoryMap();
+    map[siteKey] = entry;
+    localStorage.setItem(ASMR_SITE_MEMORY_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage failure
+  }
 }
 
 const STATUS_OPTIONS: PureAsmrStatus[] = ['想听', '收听中', '已听完', '收藏', '搁置'];
@@ -832,14 +883,50 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
   const [siteAppliedKeyword, setSiteAppliedKeyword] = useState('');
   const [siteOrder, setSiteOrder] = useState('release');
   const [siteSubtitleOnly, setSiteSubtitleOnly] = useState(false);
+  const [siteFilterCircle, setSiteFilterCircle] = useState('');
+  const [siteFilterVas, setSiteFilterVas] = useState<string[]>([]);
+  const [siteFilterTags, setSiteFilterTags] = useState<string[]>([]);
+  const [siteCircleMenuOpen, setSiteCircleMenuOpen] = useState(false);
+  const [siteCircleSearch, setSiteCircleSearch] = useState('');
+  const siteCircleMenuRef = useRef<HTMLDivElement | null>(null);
+  const [siteVaMenuOpen, setSiteVaMenuOpen] = useState(false);
+  const [siteVaSearch, setSiteVaSearch] = useState('');
+  const siteVaMenuRef = useRef<HTMLDivElement | null>(null);
+  const [siteTagMenuOpen, setSiteTagMenuOpen] = useState(false);
+  const [siteTagSearch, setSiteTagSearch] = useState('');
+  const siteTagMenuRef = useRef<HTMLDivElement | null>(null);
+  const [siteFacets, setSiteFacets] = useState<AsmrSiteFacetsResponse | null>(null);
+  const siteFacetsCacheRef = useRef<Map<string, AsmrSiteFacetsResponse>>(new Map());
   const [siteLoading, setSiteLoading] = useState(false);
   const [siteError, setSiteError] = useState<string | null>(null);
   const [siteData, setSiteData] = useState<AsmrSiteBrowseResponse | null>(null);
   const [siteHistory, setSiteHistory] = useState<
-    Array<{ url: string; page: number; keyword: string; order: string; subtitleOnly: boolean }>
+    Array<{
+      url: string;
+      page: number;
+      keyword: string;
+      order: string;
+      subtitleOnly: boolean;
+      filterCircle: string;
+      filterVas: string[];
+      filterTags: string[];
+    }>
   >([]);
   const [collectingWorkKeys, setCollectingWorkKeys] = useState<Set<string>>(() => new Set());
+  const [siteWorkDetail, setSiteWorkDetail] = useState<{
+    work: AsmrSiteWorkPreview;
+    loading: boolean;
+    preview: AsmrPreviewResponse | null;
+    error: string | null;
+  } | null>(null);
+  const siteDetailCacheRef = useRef<Map<string, AsmrPreviewResponse>>(new Map());
+  const [siteJumpInput, setSiteJumpInput] = useState('');
   const siteBrowseSeqRef = useRef(0);
+  const siteListBodyRef = useRef<HTMLDivElement | null>(null);
+  const activeSiteRootUrlRef = useRef('');
+  const pendingSiteScrollRef = useRef(0);
+  const detailReturnScrollRef = useRef(0);
+  const scrollSaveTimerRef = useRef<number | null>(null);
 
   // Keep latest items ref for sequential async batch downloads
   const itemsRef = useRef(items);
@@ -880,7 +967,17 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
   }, [savedSites]);
 
   useEffect(() => {
-    if (!circleMenuOpen && !vaMenuOpen && !tagMenuOpen && !heightMenuOpen) return;
+    if (
+      !circleMenuOpen &&
+      !vaMenuOpen &&
+      !tagMenuOpen &&
+      !heightMenuOpen &&
+      !siteCircleMenuOpen &&
+      !siteVaMenuOpen &&
+      !siteTagMenuOpen
+    ) {
+      return;
+    }
     const onOutside = (e: MouseEvent) => {
       if (circleMenuOpen && circleMenuRef.current && !circleMenuRef.current.contains(e.target as Node)) {
         setCircleMenuOpen(false);
@@ -894,10 +991,27 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
       if (heightMenuOpen && heightMenuRef.current && !heightMenuRef.current.contains(e.target as Node)) {
         setHeightMenuOpen(false);
       }
+      if (siteCircleMenuOpen && siteCircleMenuRef.current && !siteCircleMenuRef.current.contains(e.target as Node)) {
+        setSiteCircleMenuOpen(false);
+      }
+      if (siteVaMenuOpen && siteVaMenuRef.current && !siteVaMenuRef.current.contains(e.target as Node)) {
+        setSiteVaMenuOpen(false);
+      }
+      if (siteTagMenuOpen && siteTagMenuRef.current && !siteTagMenuRef.current.contains(e.target as Node)) {
+        setSiteTagMenuOpen(false);
+      }
     };
     window.addEventListener('mousedown', onOutside);
     return () => window.removeEventListener('mousedown', onOutside);
-  }, [circleMenuOpen, vaMenuOpen, tagMenuOpen, heightMenuOpen]);
+  }, [
+    circleMenuOpen,
+    vaMenuOpen,
+    tagMenuOpen,
+    heightMenuOpen,
+    siteCircleMenuOpen,
+    siteVaMenuOpen,
+    siteTagMenuOpen,
+  ]);
 
   const loadAsmrDownloadDir = async () => {
     if (!invoke) return;
@@ -1674,13 +1788,114 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
     });
   };
 
+  const persistSiteMemory = (overrides?: Partial<AsmrSiteMemoryEntry>) => {
+    const rootKey = normalizeSiteCompareKey(
+      activeSiteRootUrlRef.current || siteData?.siteUrl || siteAddressInput
+    );
+    if (!rootKey) return;
+    const prev = loadAsmrSiteMemoryMap()[rootKey];
+    const scrollVal =
+      typeof overrides?.scrollTop === 'number'
+        ? overrides.scrollTop
+        : siteListBodyRef.current?.scrollTop ?? prev?.scrollTop ?? 0;
+    saveAsmrSiteMemoryEntry(rootKey, {
+      url: overrides?.url ?? (siteData?.currentUrl || siteAddressInput || activeSiteRootUrlRef.current),
+      page: overrides?.page ?? (siteData?.page || prev?.page || 1),
+      keyword: overrides?.keyword ?? siteAppliedKeyword,
+      order: overrides?.order ?? siteOrder,
+      subtitleOnly: overrides?.subtitleOnly ?? siteSubtitleOnly,
+      filterCircle: overrides?.filterCircle ?? siteFilterCircle,
+      filterVas: overrides?.filterVas ?? siteFilterVas,
+      filterTags: overrides?.filterTags ?? siteFilterTags,
+      scrollTop: Math.max(0, Math.round(scrollVal)),
+      updatedAt: Date.now(),
+    });
+  };
+
+  useEffect(() => {
+    if (!siteBrowserOpen || siteLoading || !siteData || siteWorkDetail) return;
+    const targetTop = pendingSiteScrollRef.current;
+    if (targetTop <= 0) return;
+    pendingSiteScrollRef.current = 0;
+    const raf = window.requestAnimationFrame(() => {
+      if (siteListBodyRef.current) {
+        siteListBodyRef.current.scrollTop = targetTop;
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [siteBrowserOpen, siteLoading, siteData, siteWorkDetail]);
+
+  const loadSiteFacets = async (targetUrl: string): Promise<AsmrSiteFacetsResponse | null> => {
+    const key = normalizeSiteCompareKey(targetUrl);
+    if (!key) return null;
+    const cached = siteFacetsCacheRef.current.get(key);
+    if (cached) {
+      setSiteFacets(cached);
+      return cached;
+    }
+    try {
+      let data: AsmrSiteFacetsResponse | null = null;
+      if (invoke) {
+        data = (await invoke('cmd_fetch_asmr_site_facets', { url: targetUrl })) as AsmrSiteFacetsResponse;
+      } else {
+        const res = await fetch('/api/asmr-site-facets', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: targetUrl }),
+        });
+        data = (await res.json()) as AsmrSiteFacetsResponse;
+      }
+      if (data && data.ok) {
+        siteFacetsCacheRef.current.set(key, data);
+        setSiteFacets(data);
+        return data;
+      }
+    } catch {
+      // ignore facets failure
+    }
+    return null;
+  };
+
+  const resolveFacetQueryToken = (labelOrQuery: string, list?: AsmrSiteFacetOption[]): string => {
+    const clean = labelOrQuery.trim();
+    if (!clean) return '';
+    const hit = list?.find((f) => f.label === clean || f.query === clean);
+    return (hit?.query || clean).trim();
+  };
+
+  const composeSiteBrowseQuery = (
+    kw: string,
+    circle: string,
+    vas: string[],
+    tags: string[],
+    facets?: AsmrSiteFacetsResponse | null
+  ): string => {
+    const parts: string[] = [];
+    if (kw.trim()) parts.push(kw.trim());
+    const cq = resolveFacetQueryToken(circle, facets?.circles);
+    if (cq) parts.push(`$circle:${cq}$`);
+    for (const v of vas) {
+      const vq = resolveFacetQueryToken(v, facets?.vas);
+      if (vq) parts.push(`$va:${vq}$`);
+    }
+    for (const t of tags) {
+      const tq = resolveFacetQueryToken(t, facets?.tags);
+      if (tq) parts.push(`$tag:${tq}$`);
+    }
+    return parts.join(' ').trim();
+  };
+
   const fetchSiteBrowse = async (opts: {
     url: string;
     page?: number;
     keyword?: string;
     order?: string;
     subtitleOnly?: boolean;
+    filterCircle?: string;
+    filterVas?: string[];
+    filterTags?: string[];
     pushHistory?: boolean;
+    preserveScrollTop?: number;
   }) => {
     const trimmedUrl = normalizeUrlInput(opts.url);
     if (!trimmedUrl) {
@@ -1697,6 +1912,9 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
           keyword: siteAppliedKeyword,
           order: siteOrder,
           subtitleOnly: siteSubtitleOnly,
+          filterCircle: siteFilterCircle,
+          filterVas: siteFilterVas,
+          filterTags: siteFilterTags,
         },
       ]);
     }
@@ -1705,19 +1923,34 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
     const kw = (opts.keyword ?? siteAppliedKeyword).trim();
     const ord = opts.order ?? siteOrder;
     const subOnly = opts.subtitleOnly ?? siteSubtitleOnly;
+    const fCircle = (opts.filterCircle ?? siteFilterCircle).trim();
+    const fVas = opts.filterVas ?? siteFilterVas;
+    const fTags = opts.filterTags ?? siteFilterTags;
 
+    pendingSiteScrollRef.current = typeof opts.preserveScrollTop === 'number' ? opts.preserveScrollTop : 0;
+    if (typeof opts.preserveScrollTop !== 'number' && siteListBodyRef.current) {
+      siteListBodyRef.current.scrollTop = 0;
+    }
+
+    setSiteWorkDetail(null);
     const seq = ++siteBrowseSeqRef.current;
     setSiteLoading(true);
     setSiteError(null);
     setSiteAddressInput(trimmedUrl);
 
     try {
+      let activeFacets = siteFacets;
+      if (!activeFacets && fTags.length > 0) {
+        activeFacets = await loadSiteFacets(trimmedUrl);
+      }
+      const composedKeyword = composeSiteBrowseQuery(kw, fCircle, fVas, fTags, activeFacets);
+
       let resData: AsmrSiteBrowseResponse;
       if (invoke) {
         resData = (await invoke('cmd_browse_asmr_site', {
           url: trimmedUrl,
           page: pageNum,
-          keyword: kw || null,
+          keyword: composedKeyword || null,
           order: ord,
           sort: 'desc',
           subtitleOnly: subOnly,
@@ -1729,7 +1962,7 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
           body: JSON.stringify({
             url: trimmedUrl,
             page: pageNum,
-            keyword: kw,
+            keyword: composedKeyword,
             order: ord,
             sort: 'desc',
             subtitleOnly: subOnly,
@@ -1743,6 +1976,18 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
       if (resData.currentUrl) setSiteAddressInput(resData.currentUrl);
       if (!resData.ok) {
         setSiteError(resData.error || '未能解析该站点内容，可点击右上角在系统浏览器打开');
+      } else {
+        persistSiteMemory({
+          url: resData.currentUrl || trimmedUrl,
+          page: resData.page || pageNum,
+          keyword: kw,
+          order: ord,
+          subtitleOnly: subOnly,
+          filterCircle: fCircle,
+          filterVas: fVas,
+          filterTags: fTags,
+          scrollTop: typeof opts.preserveScrollTop === 'number' ? opts.preserveScrollTop : 0,
+        });
       }
     } catch (err) {
       if (seq !== siteBrowseSeqRef.current) return;
@@ -1756,20 +2001,48 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
 
   const handleOpenSavedSite = (site: AsmrSiteBookmark) => {
     setActiveSiteId(site.id);
+    activeSiteRootUrlRef.current = site.url;
     setSiteBrowserOpen(true);
     setSiteHistory([]);
-    setSiteKeywordInput('');
-    setSiteAppliedKeyword('');
-    setSiteOrder('release');
-    setSiteSubtitleOnly(false);
+    setSiteWorkDetail(null);
+    setSiteCircleMenuOpen(false);
+    setSiteVaMenuOpen(false);
+    setSiteTagMenuOpen(false);
+
+    const memKey = normalizeSiteCompareKey(site.url);
+    const mem = loadAsmrSiteMemoryMap()[memKey];
+    const restKw = mem?.keyword || '';
+    const restOrder = mem?.order || 'release';
+    const restSub = Boolean(mem?.subtitleOnly);
+    const restCircle = mem?.filterCircle || '';
+    const restVas = Array.isArray(mem?.filterVas) ? mem.filterVas : [];
+    const restTags = Array.isArray(mem?.filterTags) ? mem.filterTags : [];
+    const restPage = mem && mem.page > 0 ? mem.page : 1;
+    const restScroll = mem && mem.scrollTop > 0 ? mem.scrollTop : 0;
+
+    setSiteKeywordInput(restKw);
+    setSiteAppliedKeyword(restKw);
+    setSiteOrder(restOrder);
+    setSiteSubtitleOnly(restSub);
+    setSiteFilterCircle(restCircle);
+    setSiteFilterVas(restVas);
+    setSiteFilterTags(restTags);
+    setSiteJumpInput('');
     setSiteData(null);
+    setSiteFacets(null);
+
+    void loadSiteFacets(site.url);
     void fetchSiteBrowse({
-      url: site.url,
-      page: 1,
-      keyword: '',
-      order: 'release',
-      subtitleOnly: false,
+      url: mem?.url || site.url,
+      page: restPage,
+      keyword: restKw,
+      order: restOrder,
+      subtitleOnly: restSub,
+      filterCircle: restCircle,
+      filterVas: restVas,
+      filterTags: restTags,
       pushHistory: false,
+      preserveScrollTop: restScroll,
     });
   };
 
@@ -1937,6 +2210,179 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
       void runPreviewFetch(work.url || work.rjCode || '');
     }
   };
+
+  const applySiteFacetFilters = (next: {
+    filterCircle?: string;
+    filterVas?: string[];
+    filterTags?: string[];
+  }) => {
+    const nextCircle = next.filterCircle !== undefined ? next.filterCircle : siteFilterCircle;
+    const nextVas = next.filterVas !== undefined ? next.filterVas : siteFilterVas;
+    const nextTags = next.filterTags !== undefined ? next.filterTags : siteFilterTags;
+    setSiteFilterCircle(nextCircle);
+    setSiteFilterVas(nextVas);
+    setSiteFilterTags(nextTags);
+    setSiteWorkDetail(null);
+
+    const targetBase = siteData?.siteUrl || activeSiteRootUrlRef.current || siteAddressInput;
+    if (siteData?.engine === 'kikoeru') {
+      void fetchSiteBrowse({
+        url: targetBase,
+        page: 1,
+        filterCircle: nextCircle,
+        filterVas: nextVas,
+        filterTags: nextTags,
+        pushHistory: true,
+      });
+    } else {
+      persistSiteMemory({
+        filterCircle: nextCircle,
+        filterVas: nextVas,
+        filterTags: nextTags,
+      });
+    }
+  };
+
+  const handleOpenSiteWorkDetail = async (work: AsmrSiteWorkPreview) => {
+    detailReturnScrollRef.current = siteListBodyRef.current?.scrollTop ?? 0;
+    persistSiteMemory({ scrollTop: detailReturnScrollRef.current });
+
+    const cacheKey = work.rjCode || work.url || work.id;
+    const cached = siteDetailCacheRef.current.get(cacheKey);
+    if (cached) {
+      setSiteWorkDetail({ work, loading: false, preview: cached, error: null });
+      return;
+    }
+
+    setSiteWorkDetail({ work, loading: true, preview: null, error: null });
+    const targetQuery = work.url || work.rjCode || '';
+    if (!targetQuery) {
+      setSiteWorkDetail({ work, loading: false, preview: null, error: '该条目缺少详细链接' });
+      return;
+    }
+    try {
+      let data: AsmrPreviewResponse;
+      if (invoke) {
+        data = (await invoke('cmd_fetch_asmr_preview', { url: targetQuery })) as AsmrPreviewResponse;
+      } else {
+        const res = await fetch('/api/asmr-preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: targetQuery }),
+        });
+        data = (await res.json()) as AsmrPreviewResponse;
+      }
+      if (data.ok) {
+        siteDetailCacheRef.current.set(cacheKey, data);
+      }
+      setSiteWorkDetail((cur) => {
+        if (!cur || (cur.work.rjCode || cur.work.url || cur.work.id) !== cacheKey) return cur;
+        return {
+          work,
+          loading: false,
+          preview: data,
+          error: data.ok ? null : data.error || '未能解析更多详情',
+        };
+      });
+    } catch (err) {
+      setSiteWorkDetail((cur) => {
+        if (!cur || (cur.work.rjCode || cur.work.url || cur.work.id) !== cacheKey) return cur;
+        return {
+          work,
+          loading: false,
+          preview: null,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      });
+    }
+  };
+
+  const closeSiteWorkDetail = () => {
+    setSiteWorkDetail(null);
+    const restoreTop = detailReturnScrollRef.current;
+    window.requestAnimationFrame(() => {
+      if (siteListBodyRef.current) {
+        siteListBodyRef.current.scrollTop = restoreTop;
+      }
+    });
+  };
+
+  const buildPreviewPlayableItem = (
+    work: AsmrSiteWorkPreview,
+    preview: AsmrPreviewResponse | null
+  ): PureAsmrItem => {
+    const tempId = `site-preview-${work.rjCode || work.id}`;
+    const mappedTracks = mapPreviewTracks(preview?.tracks);
+    return {
+      id: tempId,
+      url: preview?.url || work.url,
+      rjCode: preview?.rjCode || work.rjCode,
+      title: preview?.title || work.title,
+      circle: preview?.circle || work.circle,
+      voiceActors: preview?.voiceActors && preview.voiceActors.length > 0 ? preview.voiceActors : work.voiceActors || [],
+      coverUrl: preview?.coverUrl || work.coverUrl,
+      siteName: preview?.siteName || work.siteName || siteData?.siteName,
+      description: preview?.description || work.description,
+      status: '想听',
+      tracks: mappedTracks,
+      tags: preview?.tags && preview.tags.length > 0 ? preview.tags : work.tags || [],
+      note: '',
+      favorite: false,
+      createdAt: 0,
+      updatedAt: 0,
+    };
+  };
+
+  const siteFacetOptions = useMemo(() => {
+    const circleMap = new Map<string, AsmrSiteFacetOption>();
+    const vaMap = new Map<string, AsmrSiteFacetOption>();
+    const tagMap = new Map<string, AsmrSiteFacetOption>();
+
+    for (const f of siteFacets?.circles || []) circleMap.set(f.label, f);
+    for (const f of siteFacets?.vas || []) vaMap.set(f.label, f);
+    for (const f of siteFacets?.tags || []) tagMap.set(f.label, f);
+
+    for (const w of siteData?.works || []) {
+      const c = (w.circle || '').trim();
+      if (c && !circleMap.has(c)) circleMap.set(c, { label: c, query: c, count: 0 });
+      for (const va of w.voiceActors || []) {
+        const v = va.trim();
+        if (v && !vaMap.has(v)) vaMap.set(v, { label: v, query: v, count: 0 });
+      }
+      for (const tg of w.tags || []) {
+        const t = tg.trim();
+        if (t && !tagMap.has(t)) tagMap.set(t, { label: t, query: t, count: 0 });
+      }
+    }
+
+    return {
+      circles: Array.from(circleMap.values()),
+      vas: Array.from(vaMap.values()),
+      tags: Array.from(tagMap.values()),
+    };
+  }, [siteFacets, siteData?.works]);
+
+  const displayedSiteWorks = useMemo(() => {
+    const works = siteData?.works || [];
+    if (!siteFilterCircle && siteFilterVas.length === 0 && siteFilterTags.length === 0) {
+      return works;
+    }
+    if (siteData?.engine === 'kikoeru') {
+      return works;
+    }
+    return works.filter((w) => {
+      if (siteFilterCircle && (w.circle || '').trim() !== siteFilterCircle) return false;
+      if (siteFilterVas.length > 0) {
+        const wVas = (w.voiceActors || []).map((v) => v.trim());
+        if (!siteFilterVas.every((v) => wVas.includes(v))) return false;
+      }
+      if (siteFilterTags.length > 0) {
+        const wTags = (w.tags || []).map((t) => t.trim());
+        if (!siteFilterTags.every((t) => wTags.includes(t))) return false;
+      }
+      return true;
+    });
+  }, [siteData?.works, siteData?.engine, siteFilterCircle, siteFilterVas, siteFilterTags]);
 
   // Group tracks by folder inside Detail Modal
   const groupedDetailTracks = useMemo(() => {
@@ -3873,7 +4319,10 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
       {siteBrowserOpen && (
         <div
           className="fixed inset-0 z-[65] bg-black/55 backdrop-blur-[1px] flex items-center justify-center p-2.5 sm:p-5"
-          onClick={() => setSiteBrowserOpen(false)}
+          onClick={() => {
+            persistSiteMemory();
+            setSiteBrowserOpen(false);
+          }}
         >
           <div
             className="bg-white border border-zinc-200 rounded-2xl w-full max-w-6xl h-[90vh] shadow-2xl flex flex-col overflow-hidden"
@@ -3899,6 +4348,11 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                       {typeof siteData?.totalCount === 'number' && (
                         <span className="font-mono-num text-[11px] text-zinc-500">
                           共 {siteData.totalCount.toLocaleString()} 部作品
+                        </span>
+                      )}
+                      {siteData && (siteData.page || 1) > 1 && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[10px] font-medium text-emerald-700 font-mono-num">
+                          已记忆第 {siteData.page} 页
                         </span>
                       )}
                     </div>
@@ -3934,9 +4388,12 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setSiteBrowserOpen(false)}
+                    onClick={() => {
+                      persistSiteMemory();
+                      setSiteBrowserOpen(false);
+                    }}
                     className="ml-1 p-1.5 rounded-lg text-zinc-400 hover:text-zinc-800 hover:bg-zinc-200/60"
-                    title="关闭站内浏览"
+                    title="关闭站内浏览（会自动记忆当前页码位置）"
                   >
                     <X className="w-4 h-4" />
                   </button>
@@ -3956,12 +4413,18 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                     setSiteAppliedKeyword(prev.keyword);
                     setSiteOrder(prev.order);
                     setSiteSubtitleOnly(prev.subtitleOnly);
+                    setSiteFilterCircle(prev.filterCircle);
+                    setSiteFilterVas(prev.filterVas);
+                    setSiteFilterTags(prev.filterTags);
                     void fetchSiteBrowse({
                       url: prev.url,
                       page: prev.page,
                       keyword: prev.keyword,
                       order: prev.order,
                       subtitleOnly: prev.subtitleOnly,
+                      filterCircle: prev.filterCircle,
+                      filterVas: prev.filterVas,
+                      filterTags: prev.filterTags,
                       pushHistory: false,
                     });
                   }}
@@ -3979,6 +4442,7 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                       url: siteAddressInput,
                       page: siteData?.page || 1,
                       pushHistory: false,
+                      preserveScrollTop: siteListBodyRef.current?.scrollTop ?? 0,
                     })
                   }
                   className="p-1.5 rounded-lg border border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-100 disabled:opacity-40"
@@ -3988,7 +4452,7 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                 </button>
 
                 {/* Editable URL Bar */}
-                <div className="relative flex-1 min-w-[200px] flex items-center gap-1">
+                <div className="relative flex-1 min-w-[180px] flex items-center gap-1">
                   <div className="relative flex-1">
                     <Globe className="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                     <input
@@ -4043,8 +4507,8 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                           });
                         }
                       }}
-                      placeholder="站内搜索标题/CV/标签…"
-                      className="pl-7 pr-6 py-1.5 bg-white border border-zinc-200 rounded-lg text-xs w-44 sm:w-52 focus:outline-none focus:border-violet-400"
+                      placeholder="关键词 / RJ号…"
+                      className="pl-7 pr-6 py-1.5 bg-white border border-zinc-200 rounded-lg text-xs w-40 sm:w-44 focus:outline-none focus:border-violet-400"
                     />
                     {siteKeywordInput && (
                       <button
@@ -4148,6 +4612,375 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                 )}
               </div>
 
+              {/* Site Facet Filters: Circle, Voice Actor & Tag */}
+              <div className="flex items-center gap-1.5 flex-wrap text-xs">
+                {/* Circle Dropdown */}
+                <div className="relative" ref={siteCircleMenuRef}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSiteCircleMenuOpen((v) => !v);
+                      setSiteVaMenuOpen(false);
+                      setSiteTagMenuOpen(false);
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-colors ${
+                      siteFilterCircle
+                        ? 'bg-amber-50 border-amber-300 text-amber-800 font-medium'
+                        : 'bg-white border-zinc-200 text-zinc-700 hover:bg-zinc-50'
+                    }`}
+                  >
+                    <Users className="w-3.5 h-3.5 text-amber-600" />
+                    <span className="max-w-[120px] truncate">
+                      {siteFilterCircle ? `社团: ${siteFilterCircle}` : '社团筛选'}
+                    </span>
+                    <ChevronDown className="w-3 h-3 opacity-60" />
+                  </button>
+                  {siteCircleMenuOpen && (
+                    <div className="absolute left-0 top-full mt-1.5 z-40 w-64 bg-white border border-zinc-200 rounded-xl shadow-xl p-2 space-y-1.5">
+                      <div className="relative">
+                        <Search className="w-3 h-3 text-zinc-400 absolute left-2 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={siteCircleSearch}
+                          onChange={(e) => setSiteCircleSearch(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && siteCircleSearch.trim()) {
+                              applySiteFacetFilters({ filterCircle: siteCircleSearch.trim() });
+                              setSiteCircleMenuOpen(false);
+                            }
+                          }}
+                          placeholder="搜索社团名（回车直接筛选）…"
+                          className="w-full pl-6 pr-2 py-1 text-[11px] bg-zinc-50 border border-zinc-200 rounded-lg focus:outline-none focus:border-amber-400"
+                        />
+                      </div>
+                      <div className="max-h-56 overflow-y-auto space-y-0.5">
+                        {siteCircleSearch.trim() &&
+                          !siteFacetOptions.circles.some(
+                            (c) => c.label.toLowerCase() === siteCircleSearch.trim().toLowerCase()
+                          ) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                applySiteFacetFilters({ filterCircle: siteCircleSearch.trim() });
+                                setSiteCircleMenuOpen(false);
+                              }}
+                              className="w-full text-left px-2 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-[11px] text-amber-800 font-medium"
+                            >
+                              按社团「{siteCircleSearch.trim()}」筛选
+                            </button>
+                          )}
+                        {siteFacetOptions.circles
+                          .filter(
+                            (c) =>
+                              !siteCircleSearch.trim() ||
+                              c.label.toLowerCase().includes(siteCircleSearch.trim().toLowerCase())
+                          )
+                          .slice(0, 120)
+                          .map((c) => {
+                            const selected = siteFilterCircle === c.label;
+                            return (
+                              <button
+                                key={c.label}
+                                type="button"
+                                onClick={() => {
+                                  applySiteFacetFilters({ filterCircle: selected ? '' : c.label });
+                                  setSiteCircleMenuOpen(false);
+                                }}
+                                className={`w-full flex items-center justify-between gap-2 px-2 py-1 rounded-lg text-[11px] text-left transition-colors ${
+                                  selected
+                                    ? 'bg-amber-600 text-white font-medium'
+                                    : 'hover:bg-zinc-100 text-zinc-700'
+                                }`}
+                              >
+                                <span className="truncate">{c.label}</span>
+                                {c.count > 0 && (
+                                  <span className={`font-mono-num text-[10px] ${selected ? 'text-amber-100' : 'text-zinc-400'}`}>
+                                    {c.count}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Voice Actor Multi-Select Dropdown */}
+                <div className="relative" ref={siteVaMenuRef}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSiteVaMenuOpen((v) => !v);
+                      setSiteCircleMenuOpen(false);
+                      setSiteTagMenuOpen(false);
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-colors ${
+                      siteFilterVas.length > 0
+                        ? 'bg-violet-50 border-violet-300 text-violet-800 font-medium'
+                        : 'bg-white border-zinc-200 text-zinc-700 hover:bg-zinc-50'
+                    }`}
+                  >
+                    <Mic className="w-3.5 h-3.5 text-violet-600" />
+                    <span>
+                      {siteFilterVas.length > 0 ? `声优 (${siteFilterVas.length})` : '声优筛选'}
+                    </span>
+                    <ChevronDown className="w-3 h-3 opacity-60" />
+                  </button>
+                  {siteVaMenuOpen && (
+                    <div className="absolute left-0 top-full mt-1.5 z-40 w-64 bg-white border border-zinc-200 rounded-xl shadow-xl p-2 space-y-1.5">
+                      <div className="relative">
+                        <Search className="w-3 h-3 text-zinc-400 absolute left-2 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={siteVaSearch}
+                          onChange={(e) => setSiteVaSearch(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && siteVaSearch.trim()) {
+                              const val = siteVaSearch.trim();
+                              if (!siteFilterVas.includes(val)) {
+                                applySiteFacetFilters({ filterVas: [...siteFilterVas, val] });
+                              }
+                              setSiteVaSearch('');
+                            }
+                          }}
+                          placeholder="搜索声优名（回车直接添加）…"
+                          className="w-full pl-6 pr-2 py-1 text-[11px] bg-zinc-50 border border-zinc-200 rounded-lg focus:outline-none focus:border-violet-400"
+                        />
+                      </div>
+                      <div className="max-h-56 overflow-y-auto space-y-0.5">
+                        {siteVaSearch.trim() &&
+                          !siteFacetOptions.vas.some(
+                            (v) => v.label.toLowerCase() === siteVaSearch.trim().toLowerCase()
+                          ) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const val = siteVaSearch.trim();
+                                if (!siteFilterVas.includes(val)) {
+                                  applySiteFacetFilters({ filterVas: [...siteFilterVas, val] });
+                                }
+                                setSiteVaSearch('');
+                              }}
+                              className="w-full text-left px-2 py-1.5 rounded-lg bg-violet-50 hover:bg-violet-100 text-[11px] text-violet-800 font-medium"
+                            >
+                              按声优「{siteVaSearch.trim()}」筛选
+                            </button>
+                          )}
+                        {siteFacetOptions.vas
+                          .filter(
+                            (v) =>
+                              !siteVaSearch.trim() ||
+                              v.label.toLowerCase().includes(siteVaSearch.trim().toLowerCase())
+                          )
+                          .slice(0, 120)
+                          .map((v) => {
+                            const selected = siteFilterVas.includes(v.label);
+                            return (
+                              <button
+                                key={v.label}
+                                type="button"
+                                onClick={() => {
+                                  const nextVas = selected
+                                    ? siteFilterVas.filter((x) => x !== v.label)
+                                    : [...siteFilterVas, v.label];
+                                  applySiteFacetFilters({ filterVas: nextVas });
+                                }}
+                                className={`w-full flex items-center justify-between gap-2 px-2 py-1 rounded-lg text-[11px] text-left transition-colors ${
+                                  selected
+                                    ? 'bg-violet-600 text-white font-medium'
+                                    : 'hover:bg-zinc-100 text-zinc-700'
+                                }`}
+                              >
+                                <span className="truncate flex items-center gap-1">
+                                  {selected && <Check className="w-3 h-3 shrink-0" />}
+                                  <span className="truncate">{v.label}</span>
+                                </span>
+                                {v.count > 0 && (
+                                  <span className={`font-mono-num text-[10px] ${selected ? 'text-violet-100' : 'text-zinc-400'}`}>
+                                    {v.count}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Tag Multi-Select Dropdown */}
+                <div className="relative" ref={siteTagMenuRef}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSiteTagMenuOpen((v) => !v);
+                      setSiteCircleMenuOpen(false);
+                      setSiteVaMenuOpen(false);
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-colors ${
+                      siteFilterTags.length > 0
+                        ? 'bg-sky-50 border-sky-300 text-sky-800 font-medium'
+                        : 'bg-white border-zinc-200 text-zinc-700 hover:bg-zinc-50'
+                    }`}
+                  >
+                    <Tag className="w-3.5 h-3.5 text-sky-600" />
+                    <span>
+                      {siteFilterTags.length > 0 ? `标签 (${siteFilterTags.length})` : '标签筛选'}
+                    </span>
+                    <ChevronDown className="w-3 h-3 opacity-60" />
+                  </button>
+                  {siteTagMenuOpen && (
+                    <div className="absolute left-0 top-full mt-1.5 z-40 w-64 bg-white border border-zinc-200 rounded-xl shadow-xl p-2 space-y-1.5">
+                      <div className="relative">
+                        <Search className="w-3 h-3 text-zinc-400 absolute left-2 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={siteTagSearch}
+                          onChange={(e) => setSiteTagSearch(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && siteTagSearch.trim()) {
+                              const val = siteTagSearch.trim();
+                              if (!siteFilterTags.includes(val)) {
+                                applySiteFacetFilters({ filterTags: [...siteFilterTags, val] });
+                              }
+                              setSiteTagSearch('');
+                            }
+                          }}
+                          placeholder="搜索标签名（回车直接添加）…"
+                          className="w-full pl-6 pr-2 py-1 text-[11px] bg-zinc-50 border border-zinc-200 rounded-lg focus:outline-none focus:border-sky-400"
+                        />
+                      </div>
+                      <div className="max-h-56 overflow-y-auto space-y-0.5">
+                        {siteTagSearch.trim() &&
+                          !siteFacetOptions.tags.some(
+                            (t) =>
+                              t.label.toLowerCase() === siteTagSearch.trim().toLowerCase() ||
+                              t.query.toLowerCase() === siteTagSearch.trim().toLowerCase()
+                          ) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const val = siteTagSearch.trim();
+                                if (!siteFilterTags.includes(val)) {
+                                  applySiteFacetFilters({ filterTags: [...siteFilterTags, val] });
+                                }
+                                setSiteTagSearch('');
+                              }}
+                              className="w-full text-left px-2 py-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 text-[11px] text-sky-800 font-medium"
+                            >
+                              按标签「{siteTagSearch.trim()}」筛选
+                            </button>
+                          )}
+                        {siteFacetOptions.tags
+                          .filter((t) => {
+                            const q = siteTagSearch.trim().toLowerCase();
+                            return !q || t.label.toLowerCase().includes(q) || t.query.toLowerCase().includes(q);
+                          })
+                          .slice(0, 150)
+                          .map((t) => {
+                            const selected = siteFilterTags.includes(t.label);
+                            return (
+                              <button
+                                key={`${t.label}-${t.query}`}
+                                type="button"
+                                onClick={() => {
+                                  const nextTags = selected
+                                    ? siteFilterTags.filter((x) => x !== t.label)
+                                    : [...siteFilterTags, t.label];
+                                  applySiteFacetFilters({ filterTags: nextTags });
+                                }}
+                                className={`w-full flex items-center justify-between gap-2 px-2 py-1 rounded-lg text-[11px] text-left transition-colors ${
+                                  selected
+                                    ? 'bg-sky-600 text-white font-medium'
+                                    : 'hover:bg-zinc-100 text-zinc-700'
+                                }`}
+                              >
+                                <span className="truncate flex items-center gap-1">
+                                  {selected && <Check className="w-3 h-3 shrink-0" />}
+                                  <span className="truncate">{t.label}</span>
+                                </span>
+                                {t.count > 0 && (
+                                  <span className={`font-mono-num text-[10px] ${selected ? 'text-sky-100' : 'text-zinc-400'}`}>
+                                    {t.count}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Selected Facet Chips */}
+                {siteFilterCircle && (
+                  <button
+                    type="button"
+                    onClick={() => applySiteFacetFilters({ filterCircle: '' })}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[11px] font-medium hover:bg-amber-200"
+                    title="点击移除该社团筛选"
+                  >
+                    <Users className="w-2.5 h-2.5" />
+                    <span>{siteFilterCircle}</span>
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+
+                {siteFilterVas.map((va) => (
+                  <button
+                    key={`chip-va-${va}`}
+                    type="button"
+                    onClick={() =>
+                      applySiteFacetFilters({
+                        filterVas: siteFilterVas.filter((x) => x !== va),
+                      })
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-100 text-violet-800 text-[11px] font-medium hover:bg-violet-200"
+                    title="点击移除该声优筛选"
+                  >
+                    <Mic className="w-2.5 h-2.5" />
+                    <span>{va}</span>
+                    <X className="w-3 h-3" />
+                  </button>
+                ))}
+
+                {siteFilterTags.map((tg) => (
+                  <button
+                    key={`chip-tag-${tg}`}
+                    type="button"
+                    onClick={() =>
+                      applySiteFacetFilters({
+                        filterTags: siteFilterTags.filter((x) => x !== tg),
+                      })
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-100 text-sky-800 text-[11px] font-medium hover:bg-sky-200"
+                    title="点击移除该标签筛选"
+                  >
+                    <Tag className="w-2.5 h-2.5" />
+                    <span>{tg}</span>
+                    <X className="w-3 h-3" />
+                  </button>
+                ))}
+
+                {(siteFilterCircle || siteFilterVas.length > 0 || siteFilterTags.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      applySiteFacetFilters({
+                        filterCircle: '',
+                        filterVas: [],
+                        filterTags: [],
+                      })
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-zinc-500 hover:text-zinc-900 hover:bg-zinc-200/70"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>清空筛选</span>
+                  </button>
+                )}
+              </div>
+
               {/* Extracted HTML Site Nav Links */}
               {siteData?.navLinks && siteData.navLinks.length > 0 && (
                 <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[11px]">
@@ -4175,9 +5008,345 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
               )}
             </div>
 
-            {/* Site Works Grid Body */}
-            <div className="flex-1 overflow-y-auto p-4 sm:p-5 bg-zinc-50/40">
-              {siteLoading ? (
+            {/* Body: either Nested Work Detail View or Works Grid */}
+            <div
+              ref={siteListBodyRef}
+              onScroll={() => {
+                if (siteWorkDetail) return;
+                if (scrollSaveTimerRef.current) {
+                  window.clearTimeout(scrollSaveTimerRef.current);
+                }
+                scrollSaveTimerRef.current = window.setTimeout(() => {
+                  persistSiteMemory();
+                }, 220);
+              }}
+              className="flex-1 overflow-y-auto p-4 sm:p-5 bg-zinc-50/40 relative"
+            >
+              {siteWorkDetail ? (
+                (() => {
+                  const detailW = siteWorkDetail.work;
+                  const pv = siteWorkDetail.preview;
+                  const mergedTitle = pv?.title || detailW.title;
+                  const mergedRj = pv?.rjCode || detailW.rjCode;
+                  const mergedCircle = pv?.circle || detailW.circle;
+                  const mergedVas =
+                    pv?.voiceActors && pv.voiceActors.length > 0
+                      ? pv.voiceActors
+                      : detailW.voiceActors || [];
+                  const mergedTags =
+                    pv?.tags && pv.tags.length > 0 ? pv.tags : detailW.tags || [];
+                  const mergedDesc = pv?.description || detailW.description;
+                  const mergedCover = pv?.coverUrl || detailW.coverUrl;
+                  const mergedUrl = pv?.url || detailW.url;
+                  const playableWork = buildPreviewPlayableItem(detailW, pv);
+                  const existing = findExistingWorkInLibrary(detailW);
+                  const workKey = mergedRj || mergedUrl || detailW.id;
+                  const isCollecting = collectingWorkKeys.has(workKey);
+                  const audioTracks = playableWork.tracks.filter((t) => t.kind === 'audio');
+                  const subTracks = playableWork.tracks.filter((t) => t.kind === 'subtitle');
+
+                  return (
+                    <div className="max-w-4xl mx-auto space-y-4">
+                      {/* Detail Back Bar */}
+                      <div className="flex items-center justify-between gap-2 flex-wrap bg-white border border-zinc-200 rounded-xl px-4 py-2.5 shadow-xs">
+                        <button
+                          type="button"
+                          onClick={closeSiteWorkDetail}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-100 hover:bg-zinc-200 text-xs font-medium text-zinc-800 transition-colors"
+                        >
+                          <ArrowLeft className="w-3.5 h-3.5" />
+                          <span>返回作品列表</span>
+                        </button>
+
+                        <div className="flex items-center gap-2 flex-wrap">
+                          {existing ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                persistSiteMemory();
+                                setSiteBrowserOpen(false);
+                                setDetailWorkId(existing.id);
+                              }}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-medium text-xs"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>已收录 · 打开本地详情</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isCollecting}
+                              onClick={() => void handleQuickCollectSiteWork(detailW)}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-violet-700 text-white font-medium text-xs transition-colors disabled:opacity-60"
+                            >
+                              {isCollecting ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <BookmarkPlus className="w-3.5 h-3.5 text-violet-300" />
+                              )}
+                              <span>{isCollecting ? '收录中…' : '一键收录到 ASMR 库'}</span>
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => handleFillDraftFromSiteWork(detailW)}
+                            className="px-3 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-xs text-zinc-700"
+                          >
+                            填充表单微调
+                          </button>
+
+                          {mergedUrl && safeHref(mergedUrl) && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openExternalOrLocalLink(mergedUrl, localOpenMode, openerCfg, onToast)
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-xs text-zinc-600"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>原网页</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Cover + Meta Card */}
+                      <div className="bg-white border border-zinc-200 rounded-2xl p-4 sm:p-5 shadow-xs grid grid-cols-1 md:grid-cols-[260px_1fr] gap-5">
+                        <div className="aspect-[4/3] md:aspect-[3/4] rounded-xl overflow-hidden bg-zinc-100 border border-zinc-200">
+                          <AsmrCoverThumb
+                            coverUrl={mergedCover}
+                            pageUrl={mergedUrl}
+                            title={mergedTitle}
+                            fit="cover"
+                          />
+                        </div>
+
+                        <div className="space-y-3 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap text-[11px]">
+                            {mergedRj && (
+                              <span className="px-2 py-0.5 rounded bg-zinc-900 text-white font-mono-num font-medium">
+                                {mergedRj}
+                              </span>
+                            )}
+                            {detailW.hasSubtitle && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-700 font-medium">
+                                <Subtitles className="w-3 h-3" />
+                                <span>带字幕</span>
+                              </span>
+                            )}
+                            {typeof detailW.durationSec === 'number' && detailW.durationSec > 0 && (
+                              <span className="px-2 py-0.5 rounded bg-zinc-100 text-zinc-700 font-mono-num">
+                                时长 {formatDurationSec(detailW.durationSec)}
+                              </span>
+                            )}
+                            {typeof detailW.rating === 'number' && detailW.rating > 0 && (
+                              <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded bg-amber-50 text-amber-700 font-mono-num">
+                                <Star className="w-3 h-3 fill-amber-400 text-amber-500" />
+                                <span>{detailW.rating.toFixed(2)}</span>
+                              </span>
+                            )}
+                          </div>
+
+                          <h4 className="font-editorial font-bold text-base sm:text-lg text-zinc-900 leading-snug">
+                            {mergedTitle}
+                          </h4>
+
+                          {mergedCircle && (
+                            <div className="flex items-center gap-1.5 flex-wrap text-xs">
+                              <span className="text-zinc-400">社团:</span>
+                              <button
+                                type="button"
+                                onClick={() => applySiteFacetFilters({ filterCircle: mergedCircle })}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 font-medium transition-colors"
+                                title={`点击按社团「${mergedCircle}」筛选作品`}
+                              >
+                                <Users className="w-3 h-3" />
+                                <span>{mergedCircle}</span>
+                              </button>
+                            </div>
+                          )}
+
+                          {mergedVas.length > 0 && (
+                            <div className="flex items-center gap-1.5 flex-wrap text-xs">
+                              <span className="text-zinc-400">声优:</span>
+                              {mergedVas.map((va) => (
+                                <button
+                                  key={`detail-va-${va}`}
+                                  type="button"
+                                  onClick={() => {
+                                    const nextVas = siteFilterVas.includes(va)
+                                      ? siteFilterVas
+                                      : [...siteFilterVas, va];
+                                    applySiteFacetFilters({ filterVas: nextVas });
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-50 hover:bg-violet-100 border border-violet-200 text-violet-700 font-medium transition-colors"
+                                  title={`点击按声优「${va}」筛选作品`}
+                                >
+                                  <Mic className="w-3 h-3" />
+                                  <span>{va}</span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          {mergedTags.length > 0 && (
+                            <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+                              <span className="text-zinc-400 text-xs">标签:</span>
+                              {mergedTags.map((tg) => (
+                                <button
+                                  key={`detail-tag-${tg}`}
+                                  type="button"
+                                  onClick={() => {
+                                    const nextTags = siteFilterTags.includes(tg)
+                                      ? siteFilterTags
+                                      : [...siteFilterTags, tg];
+                                    applySiteFacetFilters({ filterTags: nextTags });
+                                  }}
+                                  className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md bg-zinc-100 hover:bg-sky-100 text-zinc-700 hover:text-sky-800 transition-colors"
+                                  title={`点击按标签「${tg}」筛选作品`}
+                                >
+                                  <Tag className="w-2.5 h-2.5 opacity-60" />
+                                  <span>{tg}</span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          {mergedDesc && (
+                            <p className="text-xs text-zinc-600 leading-relaxed whitespace-pre-wrap pt-1 border-t border-zinc-100 max-h-40 overflow-y-auto">
+                              {mergedDesc}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Tracks & Subtitles Preview Section */}
+                      <div className="bg-white border border-zinc-200 rounded-2xl p-4 sm:p-5 shadow-xs space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-xs font-semibold text-zinc-800">
+                            <FileAudio className="w-4 h-4 text-violet-600" />
+                            <span>
+                              作品音轨与字幕清单
+                              {!siteWorkDetail.loading &&
+                                ` (${audioTracks.length} 音轨${
+                                  subTracks.length > 0 ? ` · ${subTracks.length} 字幕` : ''
+                                })`}
+                            </span>
+                          </div>
+                          {audioTracks.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (activeWorkId === playableWork.id) onTogglePlay();
+                                else onPlayTrack(playableWork, audioTracks[0]);
+                              }}
+                              className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-xs font-medium"
+                            >
+                              {activeWorkId === playableWork.id && isPlaying ? (
+                                <Pause className="w-3.5 h-3.5" />
+                              ) : (
+                                <Play className="w-3.5 h-3.5" />
+                              )}
+                              <span>
+                                {activeWorkId === playableWork.id && isPlaying
+                                  ? '暂停试听'
+                                  : '从头试听'}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+
+                        {siteWorkDetail.loading ? (
+                          <div className="py-8 flex items-center justify-center gap-2 text-xs text-zinc-500">
+                            <Loader2 className="w-4 h-4 animate-spin text-violet-600" />
+                            <span>正在解析音轨目录与作品详情…</span>
+                          </div>
+                        ) : siteWorkDetail.error ? (
+                          <div className="py-4 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-4">
+                            {siteWorkDetail.error}
+                          </div>
+                        ) : playableWork.tracks.length === 0 ? (
+                          <div className="py-6 text-center text-xs text-zinc-400">
+                            暂未提取到直连音轨文件，可点击上方「原网页」前往原站查看
+                          </div>
+                        ) : (
+                          <div className="divide-y divide-zinc-100 border border-zinc-100 rounded-xl overflow-hidden max-h-[340px] overflow-y-auto">
+                            {playableWork.tracks.map((trk) => {
+                              const isAudio = trk.kind === 'audio';
+                              const isSub = trk.kind === 'subtitle';
+                              const isThisCurrent =
+                                activeWorkId === playableWork.id && activeTrackId === trk.id;
+                              const isThisPlaying = isThisCurrent && isPlaying;
+                              return (
+                                <div
+                                  key={trk.id}
+                                  className={`px-3 py-2 flex items-center justify-between gap-2 text-xs ${
+                                    isThisCurrent ? 'bg-violet-50/70' : 'hover:bg-zinc-50'
+                                  }`}
+                                >
+                                  <div className="min-w-0 flex items-center gap-2">
+                                    {isAudio ? (
+                                      <FileAudio className="w-3.5 h-3.5 text-violet-500 shrink-0" />
+                                    ) : isSub ? (
+                                      <Subtitles className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+                                    ) : (
+                                      <FileText className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                                    )}
+                                    <div className="min-w-0">
+                                      <div className="truncate font-medium text-zinc-800">
+                                        {trk.folder ? `${trk.folder} / ` : ''}
+                                        {trk.title}
+                                      </div>
+                                      <div className="text-[10.5px] text-zinc-400 font-mono-num">
+                                        {typeof trk.durationSec === 'number' && trk.durationSec > 0
+                                          ? formatDurationSec(trk.durationSec)
+                                          : isSub
+                                          ? '同步台本/字幕'
+                                          : '文件'}
+                                        {typeof trk.totalBytes === 'number' && trk.totalBytes > 0
+                                          ? ` · ${formatBytes(trk.totalBytes)}`
+                                          : ''}
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  {isAudio && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (isThisCurrent) onTogglePlay();
+                                        else onPlayTrack(playableWork, trk);
+                                      }}
+                                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium shrink-0 transition-colors ${
+                                        isThisPlaying
+                                          ? 'bg-violet-600 text-white'
+                                          : 'bg-zinc-900 hover:bg-violet-700 text-white'
+                                      }`}
+                                    >
+                                      {isThisPlaying ? (
+                                        <>
+                                          <Pause className="w-3 h-3" />
+                                          <span>暂停</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Play className="w-3 h-3" />
+                                          <span>试听</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()
+              ) : siteLoading ? (
                 <div className="h-full min-h-[280px] flex flex-col items-center justify-center gap-3 text-xs text-zinc-500">
                   <Loader2 className="w-7 h-7 animate-spin text-violet-600" />
                   <span>正在读取站内 ASMR 作品列表…</span>
@@ -4213,17 +5382,23 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                     )}
                   </div>
                 </div>
-              ) : !siteData || siteData.works.length === 0 ? (
+              ) : !siteData || displayedSiteWorks.length === 0 ? (
                 <div className="max-w-lg mx-auto my-12 bg-white border border-dashed border-zinc-300 rounded-2xl p-8 text-center space-y-2.5 text-xs">
                   <Compass className="w-8 h-8 text-zinc-300 mx-auto" />
-                  <div className="font-semibold text-zinc-800">当前页面未提取到 ASMR 作品列表</div>
+                  <div className="font-semibold text-zinc-800">
+                    {siteData && siteData.works.length > 0
+                      ? '当前筛选条件下没有匹配的作品'
+                      : '当前页面未提取到 ASMR 作品列表'}
+                  </div>
                   <p className="text-zinc-500 leading-relaxed">
-                    若目标站点需要登录、动态脚本渲染或使用了独立分类页，可点击上方「站内板块」跳转分类页，或用系统浏览器打开后复制作品页链接一键解析。
+                    {siteData && siteData.works.length > 0
+                      ? '可点击上方「清空筛选」恢复显示，或更换社团、声优、标签关键词。'
+                      : '若目标站点需要登录、动态脚本渲染或使用了独立分类页，可点击上方「站内板块」跳转分类页，或用系统浏览器打开后复制作品页链接一键解析。'}
                   </p>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
-                  {siteData.works.map((work) => {
+                  {displayedSiteWorks.map((work) => {
                     const existing = findExistingWorkInLibrary(work);
                     const workKey = work.rjCode || work.url || work.id;
                     const isCollecting = collectingWorkKeys.has(workKey);
@@ -4235,8 +5410,12 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                           existing ? 'border-emerald-300/90' : 'border-zinc-200/90 hover:border-violet-300'
                         }`}
                       >
-                        {/* Cover */}
-                        <div className="relative aspect-[4/3] w-full bg-zinc-100 border-b border-zinc-100 overflow-hidden">
+                        {/* Cover (Click to open Card Detail) */}
+                        <div
+                          onClick={() => void handleOpenSiteWorkDetail(work)}
+                          className="relative aspect-[4/3] w-full bg-zinc-100 border-b border-zinc-100 overflow-hidden cursor-pointer group/cover"
+                          title="点击进入卡片内部查看详情、音轨与试听"
+                        >
                           <AsmrCoverThumb
                             coverUrl={work.coverUrl}
                             pageUrl={work.url}
@@ -4278,8 +5457,9 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                         <div className="p-3 flex-1 flex flex-col justify-between gap-2 text-xs">
                           <div className="space-y-1.5">
                             <h4
-                              className="font-editorial font-bold text-zinc-900 text-[12.5px] leading-snug line-clamp-2"
-                              title={work.title}
+                              onClick={() => void handleOpenSiteWorkDetail(work)}
+                              className="font-editorial font-bold text-zinc-900 hover:text-violet-700 text-[12.5px] leading-snug line-clamp-2 cursor-pointer transition-colors"
+                              title="点击进入卡片内部查看详情"
                             >
                               {work.title}
                             </h4>
@@ -4287,46 +5467,93 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                             {(work.circle || (work.voiceActors && work.voiceActors.length > 0)) && (
                               <div className="flex items-center gap-1 flex-wrap text-[10.5px] text-zinc-500 max-h-[20px] overflow-hidden">
                                 {work.circle && (
-                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-700 font-medium truncate max-w-[115px]">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      applySiteFacetFilters({
+                                        filterCircle:
+                                          siteFilterCircle === work.circle ? '' : work.circle || '',
+                                      })
+                                    }
+                                    className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded font-medium truncate max-w-[115px] transition-colors ${
+                                      siteFilterCircle === work.circle
+                                        ? 'bg-amber-600 text-white'
+                                        : 'bg-zinc-100 hover:bg-amber-100 text-zinc-700 hover:text-amber-800'
+                                    }`}
+                                    title={`点击按社团「${work.circle}」筛选`}
+                                  >
                                     <Users className="w-2.5 h-2.5 opacity-60 shrink-0" />
                                     <span className="truncate">{work.circle}</span>
-                                  </span>
+                                  </button>
                                 )}
-                                {work.voiceActors?.slice(0, 2).map((va) => (
-                                  <span
-                                    key={va}
-                                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 truncate max-w-[95px]"
-                                  >
-                                    <Mic className="w-2.5 h-2.5 opacity-70 shrink-0" />
-                                    <span className="truncate">{va}</span>
-                                  </span>
-                                ))}
+                                {work.voiceActors?.slice(0, 2).map((va) => {
+                                  const vaSelected = siteFilterVas.includes(va);
+                                  return (
+                                    <button
+                                      key={va}
+                                      type="button"
+                                      onClick={() =>
+                                        applySiteFacetFilters({
+                                          filterVas: vaSelected
+                                            ? siteFilterVas.filter((x) => x !== va)
+                                            : [...siteFilterVas, va],
+                                        })
+                                      }
+                                      className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded truncate max-w-[95px] transition-colors ${
+                                        vaSelected
+                                          ? 'bg-violet-600 text-white'
+                                          : 'bg-violet-50 hover:bg-violet-100 text-violet-700'
+                                      }`}
+                                      title={`点击按声优「${va}」筛选`}
+                                    >
+                                      <Mic className="w-2.5 h-2.5 opacity-70 shrink-0" />
+                                      <span className="truncate">{va}</span>
+                                    </button>
+                                  );
+                                })}
                               </div>
                             )}
 
                             {work.tags && work.tags.length > 0 && (
                               <div className="flex items-center gap-1 flex-wrap max-h-[20px] overflow-hidden">
-                                {work.tags.slice(0, 3).map((tg) => (
-                                  <span
-                                    key={tg}
-                                    className="px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-500 text-[10px] truncate max-w-[85px]"
-                                  >
-                                    {tg}
-                                  </span>
-                                ))}
+                                {work.tags.slice(0, 3).map((tg) => {
+                                  const tgSelected = siteFilterTags.includes(tg);
+                                  return (
+                                    <button
+                                      key={tg}
+                                      type="button"
+                                      onClick={() =>
+                                        applySiteFacetFilters({
+                                          filterTags: tgSelected
+                                            ? siteFilterTags.filter((x) => x !== tg)
+                                            : [...siteFilterTags, tg],
+                                        })
+                                      }
+                                      className={`px-1.5 py-0.5 rounded text-[10px] truncate max-w-[85px] transition-colors ${
+                                        tgSelected
+                                          ? 'bg-sky-600 text-white'
+                                          : 'bg-zinc-100 hover:bg-sky-100 text-zinc-500 hover:text-sky-700'
+                                      }`}
+                                      title={`点击按标签「${tg}」筛选`}
+                                    >
+                                      {tg}
+                                    </button>
+                                  );
+                                })}
                               </div>
                             )}
                           </div>
 
-                          <div className="pt-2 border-t border-zinc-100 flex items-center justify-between gap-1.5">
+                          <div className="pt-2 border-t border-zinc-100 flex items-center justify-between gap-1">
                             {existing ? (
                               <button
                                 type="button"
                                 onClick={() => {
+                                  persistSiteMemory();
                                   setSiteBrowserOpen(false);
                                   setDetailWorkId(existing.id);
                                 }}
-                                className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-medium text-[11px] transition-colors"
+                                className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-medium text-[11px] transition-colors"
                               >
                                 <Check className="w-3.5 h-3.5" />
                                 <span>已收录 · 查看</span>
@@ -4336,7 +5563,7 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                                 type="button"
                                 disabled={isCollecting}
                                 onClick={() => void handleQuickCollectSiteWork(work)}
-                                className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-violet-700 text-white font-medium text-[11px] transition-colors disabled:opacity-60"
+                                className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg bg-zinc-900 hover:bg-violet-700 text-white font-medium text-[11px] transition-colors disabled:opacity-60"
                               >
                                 {isCollecting ? (
                                   <>
@@ -4351,6 +5578,16 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
                                 )}
                               </button>
                             )}
+
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenSiteWorkDetail(work)}
+                              className="inline-flex items-center gap-0.5 px-2 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-violet-50 hover:border-violet-300 text-zinc-700 hover:text-violet-700 text-[11px]"
+                              title="进入卡片内部查看详情、音轨与试听"
+                            >
+                              <Eye className="w-3 h-3" />
+                              <span>详情</span>
+                            </button>
 
                             <button
                               type="button"
@@ -4383,15 +5620,72 @@ export const AsmrView: React.FC<AsmrViewProps> = ({
             </div>
 
             {/* Pagination Footer */}
-            {siteData && (
-              <div className="px-4 sm:px-5 py-2.5 border-t border-zinc-200 bg-white flex items-center justify-between gap-2 text-xs">
-                <div className="text-zinc-500 font-mono-num">
-                  第 <strong className="text-zinc-900">{siteData.page || 1}</strong> 页
-                  {siteData.totalPages ? ` / 共 ${siteData.totalPages} 页` : ''}
-                  {siteData.works.length > 0 ? ` · 本页 ${siteData.works.length} 部` : ''}
+            {siteData && !siteWorkDetail && (
+              <div className="px-4 sm:px-5 py-2.5 border-t border-zinc-200 bg-white flex items-center justify-between gap-2 flex-wrap text-xs">
+                <div className="text-zinc-500 font-mono-num flex items-center gap-2 flex-wrap">
+                  <span>
+                    第 <strong className="text-zinc-900">{siteData.page || 1}</strong> 页
+                    {siteData.totalPages ? ` / 共 ${siteData.totalPages} 页` : ''}
+                    {displayedSiteWorks.length > 0 ? ` · 本页 ${displayedSiteWorks.length} 部` : ''}
+                  </span>
+                  {(siteData.page || 1) > 1 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void fetchSiteBrowse({
+                          url: siteData.siteUrl || activeSiteRootUrlRef.current || siteAddressInput,
+                          page: 1,
+                          pushHistory: true,
+                        })
+                      }
+                      className="px-2 py-0.5 rounded bg-zinc-100 hover:bg-zinc-200 text-zinc-600 text-[11px] font-sans"
+                    >
+                      回到第 1 页
+                    </button>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">
+                  {siteData.engine === 'kikoeru' && (
+                    <div className="hidden sm:flex items-center gap-1 mr-1">
+                      <input
+                        type="number"
+                        min={1}
+                        max={siteData.totalPages || 500}
+                        value={siteJumpInput}
+                        onChange={(e) => setSiteJumpInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            const targetP = Math.max(1, Number(siteJumpInput) || 1);
+                            setSiteJumpInput('');
+                            void fetchSiteBrowse({
+                              url: siteData.siteUrl || siteAddressInput,
+                              page: targetP,
+                              pushHistory: false,
+                            });
+                          }
+                        }}
+                        placeholder="页码"
+                        className="w-14 px-2 py-1 rounded-lg border border-zinc-200 text-[11px] text-center font-mono-num focus:outline-none focus:border-violet-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetP = Math.max(1, Number(siteJumpInput) || 1);
+                          setSiteJumpInput('');
+                          void fetchSiteBrowse({
+                            url: siteData.siteUrl || siteAddressInput,
+                            page: targetP,
+                            pushHistory: false,
+                          });
+                        }}
+                        className="px-2 py-1 rounded-lg border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-[11px] text-zinc-700"
+                      >
+                        跳转
+                      </button>
+                    </div>
+                  )}
+
                   <button
                     type="button"
                     disabled={

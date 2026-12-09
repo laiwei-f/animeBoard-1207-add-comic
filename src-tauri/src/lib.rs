@@ -4,7 +4,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -2238,6 +2238,483 @@ async fn cmd_open_player_window(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MangaCleanWindowCollect {
+    pub url: String,
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub cover_url: String,
+    #[serde(default)]
+    pub cover_data_url: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub site_name: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub status_label: String,
+}
+
+static PENDING_MANGA_CLEAN_COLLECTS: std::sync::OnceLock<
+    std::sync::Mutex<Vec<MangaCleanWindowCollect>>,
+> = std::sync::OnceLock::new();
+
+fn pending_manga_collects_queue() -> &'static std::sync::Mutex<Vec<MangaCleanWindowCollect>> {
+    PENDING_MANGA_CLEAN_COLLECTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn percent_decode_utf8(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h1), Some(h2)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h1 << 4) | h2) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn manga_clean_collect_script() -> String {
+    r#"
+(function() {
+  if (window !== window.top) return;
+  if (window.__atpMangaCleanInstalled) return;
+  window.__atpMangaCleanInstalled = true;
+
+  // Keep links inside clean browser window
+  try {
+    var origOpen = window.open;
+    window.open = function(u, t, f) {
+      var feat = f ? String(f) : '';
+      if (/\b(width|height|left|top|popup)\s*=/i.test(feat)) {
+        return origOpen.apply(window, arguments);
+      }
+      var s = u ? String(u).trim() : '';
+      if (!s || s.toLowerCase() === 'about:blank' || /^javascript:/i.test(s)) {
+        return origOpen.apply(window, arguments);
+      }
+      try {
+        var abs = new URL(s, location.href).href;
+        if (/^https?:\/\//i.test(abs)) {
+          location.assign(abs);
+          return window;
+        }
+      } catch (_) {}
+      return origOpen.apply(window, arguments);
+    };
+  } catch (_) {}
+
+  document.addEventListener('click', function(e) {
+    var path = e.composedPath ? e.composedPath() : null;
+    var target = (path && path[0]) || e.target;
+    if (!target || !target.closest) return;
+    var a = target.closest('a');
+    if (!a) return;
+    var tgt = (a.getAttribute('target') || '').trim().toLowerCase();
+    if (tgt && tgt !== '_self' && tgt !== '_top' && tgt !== '_parent') {
+      a.setAttribute('target', '_self');
+    }
+  }, true);
+
+  function cleanText(s) {
+    return String(s || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function metaContent(sel) {
+    var el = document.querySelector(sel);
+    return el ? cleanText(el.getAttribute('content') || '') : '';
+  }
+
+  function pickTitle() {
+    var og = metaContent('meta[property="og:title"]');
+    var h1Selectors = [
+      'h1[class*="title"]',
+      'h1[class*="name"]',
+      '[class*="comic-title"]',
+      '[class*="manga-title"]',
+      '[class*="book-title"]',
+      '[class*="detail-title"]',
+      'main h1',
+      'h1'
+    ];
+    for (var i = 0; i < h1Selectors.length; i++) {
+      var el = document.querySelector(h1Selectors[i]);
+      if (el) {
+        var t = cleanText(el.textContent);
+        if (t && t.length >= 2 && t.length <= 160) return t;
+      }
+    }
+    if (og && og.length >= 2) return og.slice(0, 160);
+    return cleanText(document.title).slice(0, 160);
+  }
+
+  function pickAuthor() {
+    var metaA = metaContent('meta[name="author"]') || metaContent('meta[property="article:author"]');
+    if (metaA && metaA.length <= 80) return metaA;
+    var selectors = [
+      '[class*="author"] a',
+      '[class*="author"]',
+      '[class*="artist"] a',
+      '[class*="creator"] a',
+      '[data-author]'
+    ];
+    for (var i = 0; i < selectors.length; i++) {
+      var el = document.querySelector(selectors[i]);
+      if (el) {
+        var txt = cleanText(el.textContent).replace(/^(作者|Author|Artist|原作者|画师)[：:\s]*/i, '');
+        if (txt && txt.length >= 1 && txt.length <= 60) return txt;
+      }
+    }
+    return '';
+  }
+
+  function isBadCoverSig(src, cls, alt) {
+    var sig = (src + ' ' + cls + ' ' + alt).toLowerCase();
+    return /avatar|logo|icon|favicon|spinner|loading|placeholder|1x1|pixel|emoji|badge|banner|ad[_-]|\\.svg(\?|$)/.test(sig);
+  }
+
+  function pickCoverInfo() {
+    var bestEl = null;
+    var bestUrl = '';
+    var ogImg = metaContent('meta[property="og:image"]') || metaContent('meta[name="twitter:image"]');
+    var coverSelectors = [
+      'img[class*="cover"]',
+      '[class*="cover"] img',
+      '[class*="poster"] img',
+      '[class*="thumb"] img',
+      '[class*="detail"] img',
+      '[class*="info"] img',
+      'main img',
+      'img'
+    ];
+    var bestScore = -1;
+    for (var i = 0; i < coverSelectors.length; i++) {
+      var list = document.querySelectorAll(coverSelectors[i]);
+      for (var j = 0; j < list.length && j < 40; j++) {
+        var img = list[j];
+        var src = img.currentSrc || img.getAttribute('data-src') || img.getAttribute('data-original') || img.getAttribute('src') || '';
+        if (!src || /^data:image\/svg/i.test(src)) continue;
+        if (isBadCoverSig(src, img.className || '', img.alt || '')) continue;
+        var w = img.naturalWidth || img.clientWidth || 0;
+        var h = img.naturalHeight || img.clientHeight || 0;
+        if (w < 80 || h < 100) continue;
+        var rect = img.getBoundingClientRect();
+        if (rect.width < 60 || rect.height < 80) continue;
+        var bonus = i < 4 ? 50000 : 0;
+        var portraitBonus = h >= w ? 20000 : 0;
+        var score = bonus + portraitBonus + Math.min(w * h, 400000);
+        if (score > bestScore) {
+          bestScore = score;
+          bestEl = img;
+          bestUrl = src;
+        }
+      }
+      if (bestEl && i < 4) break;
+    }
+
+    var finalUrl = ogImg || bestUrl;
+    if (finalUrl && !/^https?:\/\//i.test(finalUrl) && !/^data:/i.test(finalUrl)) {
+      try { finalUrl = new URL(finalUrl, location.href).href; } catch (_) {}
+    }
+
+    var dataUrl = '';
+    if (bestEl && bestEl.complete && bestEl.naturalWidth > 0 && bestEl.naturalHeight > 0) {
+      try {
+        var maxW = 220;
+        var maxH = 320;
+        var scale = Math.min(maxW / bestEl.naturalWidth, maxH / bestEl.naturalHeight, 1);
+        var cw = Math.max(1, Math.round(bestEl.naturalWidth * scale));
+        var ch = Math.max(1, Math.round(bestEl.naturalHeight * scale));
+        var canvas = document.createElement('canvas');
+        canvas.width = cw;
+        canvas.height = ch;
+        var ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(bestEl, 0, 0, cw, ch);
+          var encoded = canvas.toDataURL('image/webp', 0.76);
+          if (encoded && encoded.length <= 26000) {
+            dataUrl = encoded;
+          }
+        }
+      } catch (_) {
+        dataUrl = '';
+      }
+    }
+
+    return { coverUrl: finalUrl || '', coverDataUrl: dataUrl };
+  }
+
+  function pickTags() {
+    var out = [];
+    var seen = {};
+    var els = document.querySelectorAll('[class*="tag"] a, .tags a, .tag, a[rel="tag"], [class*="genre"] a, [class*="category"] a');
+    for (var i = 0; i < els.length && out.length < 8; i++) {
+      var t = cleanText(els[i].textContent).replace(/^#/, '');
+      if (t && t.length >= 1 && t.length <= 24 && !seen[t] && !/更多|全部|首页|登录|注册/.test(t)) {
+        seen[t] = true;
+        out.push(t);
+      }
+    }
+    return out;
+  }
+
+  function pickStatusLabel() {
+    var nodes = document.querySelectorAll('[class*="status"], [class*="state"], .badge, .label');
+    for (var i = 0; i < nodes.length && i < 20; i++) {
+      var txt = cleanText(nodes[i].textContent);
+      if (!txt || txt.length > 24) continue;
+      if (/已完结|完结|completed/i.test(txt)) return '已完结';
+      if (/连载|更新中|ongoing/i.test(txt)) return '连载中';
+    }
+    return '';
+  }
+
+  function extractPayload() {
+    var canEl = document.querySelector('link[rel="canonical"]');
+    var canHref = canEl ? cleanText(canEl.getAttribute('href') || '') : '';
+    var pageUrl = location.href;
+    if (canHref) {
+      try {
+        var absCan = new URL(canHref, location.href).href;
+        if (/^https?:\/\//i.test(absCan)) pageUrl = absCan;
+      } catch (_) {}
+    }
+    var cover = pickCoverInfo();
+    var desc = metaContent('meta[property="og:description"]') || metaContent('meta[name="description"]');
+    if (!desc) {
+      var dEl = document.querySelector('[class*="intro"], [class*="desc"], [class*="summary"]');
+      if (dEl) desc = cleanText(dEl.textContent).slice(0, 400);
+    }
+    return {
+      url: pageUrl,
+      title: pickTitle(),
+      author: pickAuthor(),
+      coverUrl: cover.coverUrl,
+      coverDataUrl: cover.coverDataUrl,
+      description: desc.slice(0, 400),
+      siteName: metaContent('meta[property="og:site_name"]') || location.hostname.replace(/^www\./i, ''),
+      tags: pickTags(),
+      statusLabel: pickStatusLabel()
+    };
+  }
+
+  function mountToolbar() {
+    if (document.getElementById('__atp_manga_clean_host')) return;
+    var rootHost = document.createElement('div');
+    rootHost.id = '__atp_manga_clean_host';
+    rootHost.style.cssText = 'position:fixed!important;right:16px!important;bottom:16px!important;z-index:2147483647!important;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif!important;';
+    var shadow = rootHost.attachShadow ? rootHost.attachShadow({ mode: 'open' }) : rootHost;
+
+    var collapsed = false;
+    var resetTimer = null;
+
+    var wrap = document.createElement('div');
+    wrap.style.cssText = 'display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:14px;background:rgba(24,24,27,0.92);backdrop-filter:blur(10px);box-shadow:0 8px 28px rgba(0,0,0,0.35);border:1px solid rgba(255,255,255,0.14);color:#fff;font-size:12px;';
+
+    function mkIconBtn(label, title, onClick) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = label;
+      btn.title = title;
+      btn.style.cssText = 'width:28px;height:28px;border-radius:8px;border:1px solid rgba(255,255,255,0.12);background:rgba(255,255,255,0.08);color:#e4e4e7;cursor:pointer;font-size:13px;display:inline-flex;align-items:center;justify-content:center;padding:0;line-height:1;';
+      btn.onmouseenter = function() { btn.style.background = 'rgba(255,255,255,0.18)'; };
+      btn.onmouseleave = function() { btn.style.background = 'rgba(255,255,255,0.08)'; };
+      btn.onclick = onClick;
+      return btn;
+    }
+
+    var backBtn = mkIconBtn('←', '后退上一页', function() { history.back(); });
+    var fwdBtn = mkIconBtn('→', '前进下一页', function() { history.forward(); });
+    var refBtn = mkIconBtn('↻', '刷新页面', function() { location.reload(); });
+
+    var collectBtn = document.createElement('button');
+    collectBtn.type = 'button';
+    collectBtn.textContent = '★ 一键收录到纯漫画';
+    collectBtn.style.cssText = 'height:28px;padding:0 12px;border-radius:8px;border:none;background:linear-gradient(135deg,#ec4899,#f43f5e);color:#fff;font-weight:600;font-size:12px;cursor:pointer;white-space:nowrap;box-shadow:0 2px 10px rgba(236,72,153,0.4);';
+    collectBtn.onclick = function() {
+      var payload = extractPayload();
+      var jsonStr = JSON.stringify(payload);
+      if (jsonStr.length > 29000) {
+        payload.coverDataUrl = '';
+        jsonStr = JSON.stringify(payload);
+      }
+      collectBtn.textContent = '✓ 已收录到软件';
+      collectBtn.style.background = 'linear-gradient(135deg,#10b981,#059669)';
+      if (resetTimer) clearTimeout(resetTimer);
+      resetTimer = setTimeout(function() {
+        collectBtn.textContent = '★ 一键收录到纯漫画';
+        collectBtn.style.background = 'linear-gradient(135deg,#ec4899,#f43f5e)';
+      }, 2200);
+      window.location.href = 'https://animeshelf-collect.invalid/manga?data=' + encodeURIComponent(jsonStr);
+    };
+
+    var toggleBtn = mkIconBtn('—', '收起浮窗', function() {
+      collapsed = !collapsed;
+      if (collapsed) {
+        backBtn.style.display = 'none';
+        fwdBtn.style.display = 'none';
+        refBtn.style.display = 'none';
+        collectBtn.style.display = 'none';
+        toggleBtn.textContent = '★ 收录';
+        toggleBtn.style.width = 'auto';
+        toggleBtn.style.padding = '0 10px';
+        toggleBtn.title = '展开漫画纯净窗工具栏';
+      } else {
+        backBtn.style.display = 'inline-flex';
+        fwdBtn.style.display = 'inline-flex';
+        refBtn.style.display = 'inline-flex';
+        collectBtn.style.display = 'inline-flex';
+        toggleBtn.textContent = '—';
+        toggleBtn.style.width = '28px';
+        toggleBtn.style.padding = '0';
+        toggleBtn.title = '收起浮窗';
+      }
+    });
+
+    wrap.appendChild(backBtn);
+    wrap.appendChild(fwdBtn);
+    wrap.appendChild(refBtn);
+    wrap.appendChild(collectBtn);
+    wrap.appendChild(toggleBtn);
+    shadow.appendChild(wrap);
+    (document.body || document.documentElement).appendChild(rootHost);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mountToolbar, { once: true });
+  } else {
+    mountToolbar();
+  }
+  setInterval(function() {
+    if ((document.body || document.documentElement) && !document.getElementById('__atp_manga_clean_host')) {
+      mountToolbar();
+    }
+  }, 1500);
+})();
+"#.to_string()
+}
+
+#[tauri::command]
+async fn cmd_open_manga_clean_window(
+    app: tauri::AppHandle,
+    url: String,
+    title: String,
+) -> Result<(), String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err("仅支持打开 http/https 漫画网页".to_string());
+    }
+    let parsed_url: tauri::Url = trimmed
+        .parse()
+        .map_err(|e| format!("漫画网站地址解析失败: {e}"))?;
+
+    let win_title = if title.trim().is_empty() {
+        "追番养肥看板 · 纯漫画纯净浏览窗".to_string()
+    } else {
+        format!("纯漫画纯净浏览 · {}", title.trim())
+    };
+
+    let label = "manga-clean-browser";
+    if let Some(existing) = app.get_webview_window(label) {
+        existing
+            .navigate(parsed_url)
+            .map_err(|e| format!("跳转漫画页面失败: {e}"))?;
+        let _ = existing.set_title(&win_title);
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let clean_script = manga_clean_collect_script();
+    let app_for_nav = app.clone();
+    let app_for_new_win = app.clone();
+    let label_for_new_win = label.to_string();
+
+    let mut builder = tauri::WebviewWindowBuilder::new(
+        &app,
+        label,
+        tauri::WebviewUrl::External(parsed_url),
+    )
+    .title(&win_title)
+    .inner_size(1240.0, 820.0)
+    .min_inner_size(640.0, 480.0)
+    .center()
+    .initialization_script(&clean_script)
+    .on_navigation(move |nav_url| {
+        if nav_url.host_str() == Some("animeshelf-collect.invalid") {
+            if let Some(query) = nav_url.query() {
+                for pair in query.split('&') {
+                    if let Some(raw_data) = pair.strip_prefix("data=") {
+                        let decoded = percent_decode_utf8(raw_data);
+                        if let Ok(payload) = serde_json::from_str::<MangaCleanWindowCollect>(&decoded) {
+                            if let Ok(mut guard) = pending_manga_collects_queue().lock() {
+                                guard.push(payload.clone());
+                            }
+                            let _ = app_for_nav.emit_to("main", "manga-clean-window-collect", &payload);
+                        }
+                        break;
+                    }
+                }
+            }
+            return false;
+        }
+        true
+    })
+    .on_new_window(move |new_url, _features| {
+        let s = new_url.as_str();
+        if s.starts_with("http://") || s.starts_with("https://") {
+            let app_c = app_for_new_win.clone();
+            let lbl = label_for_new_win.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(win) = app_c.get_webview_window(&lbl) {
+                    let _ = win.navigate(new_url);
+                }
+            });
+        }
+        tauri::webview::NewWindowResponse::Deny
+    })
+    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0");
+
+    if let Ok(webview_dir) = resolve_webview_data_dir(&app) {
+        builder = builder.data_directory(webview_dir);
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("创建纯漫画纯净窗口失败: {e}"))?;
+
+    Ok(())
+}
+
+#[tauri::command]
+fn cmd_take_pending_manga_clean_collects() -> Vec<MangaCleanWindowCollect> {
+    if let Ok(mut guard) = pending_manga_collects_queue().lock() {
+        std::mem::take(&mut *guard)
+    } else {
+        Vec::new()
+    }
+}
+
 fn open_path_with_os(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -3792,6 +4269,23 @@ pub struct AsmrSiteBrowseResult {
     pub works: Vec<AsmrSiteWorkPreview>,
     pub nav_links: Vec<AsmrSiteNavLink>,
     pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsmrFacetOption {
+    pub label: String,
+    pub query: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsmrSiteFacetsResult {
+    pub ok: bool,
+    pub tags: Vec<AsmrFacetOption>,
+    pub circles: Vec<AsmrFacetOption>,
+    pub vas: Vec<AsmrFacetOption>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5965,6 +6459,190 @@ async fn cmd_browse_asmr_site(
     })
 }
 
+fn parse_kikoeru_facet_array_rust(
+    bytes: &[u8],
+    limit: usize,
+    is_tag: bool,
+) -> Vec<AsmrFacetOption> {
+    let Ok(serde_json::Value::Array(arr)) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let raw_name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if raw_name.is_empty() {
+            continue;
+        }
+        let zh_name = if is_tag {
+            item.get("i18n")
+                .and_then(|i| i.get("zh-cn"))
+                .and_then(|z| z.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
+        let label = if zh_name.is_empty() {
+            raw_name.clone()
+        } else {
+            zh_name
+        };
+        let count = item.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+        out.push(AsmrFacetOption {
+            label,
+            query: raw_name,
+            count,
+        });
+    }
+    out.sort_by(|a, b| b.count.cmp(&a.count));
+    out.truncate(limit);
+    out
+}
+
+#[tauri::command]
+async fn cmd_fetch_asmr_site_facets(
+    app: tauri::AppHandle,
+    url: String,
+) -> Result<AsmrSiteFacetsResult, String> {
+    let raw_input = url.trim();
+    if raw_input.is_empty() {
+        return Ok(AsmrSiteFacetsResult {
+            ok: false,
+            tags: Vec::new(),
+            circles: Vec::new(),
+            vas: Vec::new(),
+        });
+    }
+    let normalized = if raw_input.to_ascii_lowercase().starts_with("http://")
+        || raw_input.to_ascii_lowercase().starts_with("https://")
+    {
+        raw_input.to_string()
+    } else {
+        format!("https://{raw_input}")
+    };
+    let Ok(parsed) = normalized.parse::<tauri::Url>() else {
+        return Ok(AsmrSiteFacetsResult {
+            ok: false,
+            tags: Vec::new(),
+            circles: Vec::new(),
+            vas: Vec::new(),
+        });
+    };
+    let host_raw = parsed.host_str().unwrap_or("");
+    let host_clean = host_raw.trim_start_matches("www.").to_ascii_lowercase();
+    let site_origin = format!(
+        "{}://{}{}",
+        parsed.scheme(),
+        host_raw,
+        parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
+    );
+    let ref_origin = format!("{}/", site_origin.trim_end_matches('/'));
+
+    let mut bases = Vec::new();
+    if host_clean.starts_with("api.") {
+        bases.push(format!("https://{host_clean}"));
+    } else if host_clean == "asmr.one" || host_clean.starts_with("asmr-") {
+        bases.push(format!("https://api.{host_clean}"));
+    } else {
+        bases.push(site_origin);
+    }
+    for cand in [
+        "https://api.asmr-200.com",
+        "https://api.asmr.one",
+        "https://api.asmr-100.com",
+    ] {
+        if !bases.iter().any(|b| b == cand) {
+            bases.push(cand.to_string());
+        }
+    }
+
+    let base_dir = resolve_storage_dir(&app).ok();
+    let tmp_dir = base_dir.clone().unwrap_or_else(std::env::temp_dir);
+    let _ = fs::create_dir_all(&tmp_dir);
+
+    for api_base in bases {
+        let clean = api_base.trim_end_matches('/');
+        let tags_bytes = curl_fetch_raw(
+            &format!("{clean}/api/tags/"),
+            Some(&ref_origin),
+            "application/json",
+            "4194304",
+            "15",
+            &tmp_dir,
+            base_dir.as_deref(),
+            "asmr_facets_tags",
+        )
+        .ok()
+        .and_then(|(code, _, _, b)| if code < 400 { Some(b) } else { None });
+
+        let circles_bytes = curl_fetch_raw(
+            &format!("{clean}/api/circles/"),
+            Some(&ref_origin),
+            "application/json",
+            "4194304",
+            "15",
+            &tmp_dir,
+            base_dir.as_deref(),
+            "asmr_facets_circles",
+        )
+        .ok()
+        .and_then(|(code, _, _, b)| if code < 400 { Some(b) } else { None });
+
+        let vas_bytes = curl_fetch_raw(
+            &format!("{clean}/api/vas/"),
+            Some(&ref_origin),
+            "application/json",
+            "4194304",
+            "15",
+            &tmp_dir,
+            base_dir.as_deref(),
+            "asmr_facets_vas",
+        )
+        .ok()
+        .and_then(|(code, _, _, b)| if code < 400 { Some(b) } else { None });
+
+        if tags_bytes.is_none() && circles_bytes.is_none() && vas_bytes.is_none() {
+            continue;
+        }
+
+        let tags = tags_bytes
+            .as_deref()
+            .map(|b| parse_kikoeru_facet_array_rust(b, 260, true))
+            .unwrap_or_default();
+        let circles = circles_bytes
+            .as_deref()
+            .map(|b| parse_kikoeru_facet_array_rust(b, 220, false))
+            .unwrap_or_default();
+        let vas = vas_bytes
+            .as_deref()
+            .map(|b| parse_kikoeru_facet_array_rust(b, 220, false))
+            .unwrap_or_default();
+
+        if !tags.is_empty() || !circles.is_empty() || !vas.is_empty() {
+            return Ok(AsmrSiteFacetsResult {
+                ok: true,
+                tags,
+                circles,
+                vas,
+            });
+        }
+    }
+
+    Ok(AsmrSiteFacetsResult {
+        ok: false,
+        tags: Vec::new(),
+        circles: Vec::new(),
+        vas: Vec::new(),
+    })
+}
+
 fn pick_mangadex_lang_text(val: Option<&serde_json::Value>) -> String {
     let Some(obj) = val.and_then(|v| v.as_object()) else {
         return String::new();
@@ -7053,6 +7731,7 @@ pub fn run() {
             cmd_open_asmr_dir,
             cmd_fetch_asmr_preview,
             cmd_browse_asmr_site,
+            cmd_fetch_asmr_site_facets,
             cmd_download_asmr_track,
             cmd_get_asmr_stream_url,
             cmd_read_asmr_text_asset,
@@ -7073,6 +7752,8 @@ pub fn run() {
             cmd_is_fullscreen,
             cmd_toggle_fullscreen,
             cmd_open_player_window,
+            cmd_open_manga_clean_window,
+            cmd_take_pending_manga_clean_collects,
             cmd_open_in_browser,
             cmd_prepare_clean_window_extension,
             cmd_open_local_target,

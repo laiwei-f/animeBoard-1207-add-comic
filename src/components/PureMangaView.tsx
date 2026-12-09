@@ -45,7 +45,10 @@ import {
   isLocalPath,
   openExternalOrLocalLink,
   openTauriBrowserWindow,
+  openTauriMangaCleanWindow,
   safeHref,
+  subscribeMangaCleanWindowCollect,
+  type MangaCleanWindowCollectPayload,
 } from '../utils/links';
 import { ConfirmDialog } from './WipeConfirmModal';
 
@@ -963,8 +966,15 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
   >([]);
   const [collectingWorkKeys, setCollectingWorkKeys] = useState<Set<string>>(() => new Set());
   const siteBrowseSeqRef = useRef(0);
+  const cleanCollectHandlerRef = useRef<(payload: MangaCleanWindowCollectPayload) => Promise<void>>(async () => {});
 
   const isTauriEnv = Boolean(getTauriInvoke());
+
+  useEffect(() => {
+    return subscribeMangaCleanWindowCollect(async (payload) => {
+      await cleanCollectHandlerRef.current(payload);
+    });
+  }, []);
 
   const refreshCachedCoverIds = async () => {
     const keys = await getAllLocalCoverIds();
@@ -1709,6 +1719,17 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
   };
 
   const handleOpenSavedSite = (site: MangaSiteBookmark) => {
+    if (isTauriEnv) {
+      void openTauriMangaCleanWindow(site.url, site.name, onToast).then((ok) => {
+        if (ok) {
+          onToast(`已打开「${site.name}」纯净浏览窗，进入漫画页面后点击右下角「一键收录」即可加入书架`);
+          return;
+        }
+        setActiveSiteId(site.id);
+        setSiteBrowserOpen(true);
+      });
+      return;
+    }
     setActiveSiteId(site.id);
     setSiteBrowserOpen(true);
     setSiteHistory([]);
@@ -1856,6 +1877,119 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
         const next = new Set(prev);
         next.delete(workKey);
         return next;
+      });
+    }
+  };
+
+  cleanCollectHandlerRef.current = async (payload: MangaCleanWindowCollectPayload) => {
+    const finalUrl = normalizeInputHttpUrl(payload.url);
+    if (!finalUrl || !safeHref(finalUrl)) {
+      onToast('纯净窗口返回的作品链接无效');
+      return;
+    }
+
+    const pseudoWork: MangaSiteWorkPreview = {
+      id: `clean-${Date.now()}`,
+      url: finalUrl,
+      title: (payload.title || '').trim(),
+      author: (payload.author || '').trim() || undefined,
+      coverUrl: (payload.coverUrl || '').trim(),
+      description: (payload.description || '').trim() || undefined,
+      siteName: (payload.siteName || '').trim() || getHostLabel(finalUrl),
+      tags: Array.isArray(payload.tags) ? payload.tags : [],
+      statusLabel: (payload.statusLabel || '').trim() || undefined,
+    };
+
+    const existing = findExistingMangaInLibrary(pseudoWork);
+    if (existing) {
+      onToast(`《${existing.title}》已在纯漫画库中`);
+      return;
+    }
+
+    let preview: PreviewApiResponse | null = null;
+    if (!pseudoWork.title || (!pseudoWork.coverUrl && !payload.coverDataUrl)) {
+      try {
+        preview = await requestMangaPreview(finalUrl);
+      } catch {
+        preview = null;
+      }
+    }
+    const okPreview = preview && preview.ok ? preview : null;
+
+    const finalTitle = (
+      pseudoWork.title ||
+      okPreview?.title ||
+      getHostLabel(finalUrl) ||
+      '未命名漫画'
+    ).trim();
+    const finalAuthor = (pseudoWork.author || okPreview?.author || '').trim() || undefined;
+    const rawDataCover =
+      payload.coverDataUrl && isDataImageUrl(payload.coverDataUrl) ? payload.coverDataUrl : '';
+    const remoteCoverRaw = normalizeCoverUrlInput(pseudoWork.coverUrl || okPreview?.imageUrl || '');
+    const remoteCover =
+      remoteCoverRaw && !isDataImageUrl(remoteCoverRaw) && isSafeImageSrc(remoteCoverRaw)
+        ? remoteCoverRaw
+        : '';
+    const finalDesc = (pseudoWork.description || okPreview?.description || '').trim();
+    const finalSiteName = (
+      pseudoWork.siteName ||
+      okPreview?.siteName ||
+      getHostLabel(finalUrl)
+    ).trim();
+
+    const now = Date.now();
+    const id = `pm-${now}-${Math.random().toString(36).slice(2, 7)}`;
+    let localCoverId: string | undefined;
+
+    if (rawDataCover) {
+      const saved = await saveLocalCoverFromDataUrl(id, rawDataCover);
+      if (saved) {
+        localCoverId = id;
+        await refreshCachedCoverIds();
+      }
+    } else if (remoteCover) {
+      localCoverId = id;
+      autoCachedIdsRef.current.add(id);
+    }
+
+    const mappedStatus: PureMangaStatus =
+      pseudoWork.statusLabel === '已完结'
+        ? '已看完'
+        : pseudoWork.statusLabel === '连载中'
+        ? '追更中'
+        : '想看';
+
+    const newItem: PureMangaItem = {
+      id,
+      url: finalUrl,
+      links: [],
+      title: finalTitle,
+      author: finalAuthor,
+      coverUrl: remoteCover,
+      localCoverId,
+      coverAspectRatio: 0.72,
+      siteName: finalSiteName,
+      description: finalDesc,
+      status: mappedStatus,
+      unit: '话',
+      watched: 0,
+      total: 1,
+      tags: (pseudoWork.tags || []).slice(0, 8),
+      note: '',
+      favorite: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    onAddItem(newItem);
+    onToast(`已从纯净窗口一键收录《${finalTitle}》到纯漫画板块`);
+
+    if (remoteCover) {
+      void cacheRemoteCoverLocally(id, remoteCover, finalUrl).then((ok) => {
+        if (ok) {
+          setCoverVersions((prev) => ({ ...prev, [id]: (prev[id] || 0) + 1 }));
+          void refreshCachedCoverIds();
+        }
       });
     }
   };
@@ -2021,7 +2155,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
         <div className="flex items-center gap-1.5 flex-wrap pt-0.5 text-xs">
           <span className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 mr-0.5">
             <Compass className="w-3.5 h-3.5 text-pink-600" />
-            <span>常用网站:</span>
+            <span>常用网站{isTauriEnv ? '（点击纯净窗浏览并收录）' : ''}:</span>
           </span>
 
           {savedSites.map((site) => (
@@ -2033,7 +2167,11 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                 type="button"
                 onClick={() => handleOpenSavedSite(site)}
                 className="inline-flex items-center gap-1.5 pl-2.5 pr-2 py-1 text-[11px] font-medium text-zinc-700 hover:text-pink-700"
-                title={`站内打开 ${site.name}（${site.url}）浏览作品`}
+                title={
+                  isTauriEnv
+                    ? `在纯净窗口中打开 ${site.name}（${site.url}），支持浮窗一键收录`
+                    : `站内打开 ${site.name}（${site.url}）浏览作品`
+                }
               >
                 <Globe className="w-3 h-3 text-pink-500 shrink-0" />
                 <span>{site.name}</span>
@@ -3706,6 +3844,25 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                     <option value="rating">评分最高 ↓</option>
                     <option value="createdAt">最新收录 ↓</option>
                   </select>
+                )}
+
+                {isTauriEnv && safeHref(siteAddressInput) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSiteBrowserOpen(false);
+                      void openTauriMangaCleanWindow(
+                        siteAddressInput,
+                        siteData?.siteName || '纯漫画纯净浏览',
+                        onToast
+                      );
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-xs font-medium shrink-0"
+                    title="切换为纯净窗口显示当前网站，可直接在网页中一键收录"
+                  >
+                    <Globe className="w-3.5 h-3.5" />
+                    <span>纯净窗打开</span>
+                  </button>
                 )}
 
                 {safeHref(siteAddressInput) && (
