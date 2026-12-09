@@ -713,11 +713,23 @@ fn measure_clean_browser_profiles_cache_bytes(storage_dir: &Path) -> u64 {
     total
 }
 
+fn cleanup_legacy_manga_clean_dirs(storage_dir: &Path) {
+    let legacy_wv = storage_dir.join("MangaCleanWebView2Data");
+    if legacy_wv.exists() {
+        remove_dir_best_effort(&legacy_wv);
+    }
+    let legacy_ext = storage_dir.join("MangaCleanExtensions");
+    if legacy_ext.exists() {
+        remove_dir_best_effort(&legacy_ext);
+    }
+}
+
 fn execute_webview_clean_on_disk(storage_dir: &Path, mode: &str) -> bool {
     let webview_dir = storage_dir.join("WebView2Data");
+    cleanup_legacy_manga_clean_dirs(storage_dir);
     if mode == "full_reset" {
         remove_dir_best_effort(&webview_dir);
-        clean_clean_browser_profiles(storage_dir);
+        remove_dir_best_effort(&storage_dir.join("CleanBrowserProfile"));
         !webview_dir.exists()
     } else {
         clean_chromium_user_data_caches(&webview_dir);
@@ -829,6 +841,14 @@ fn apply_startup_pending_webview_clean() {
     let Some(storage_dir) = resolve_startup_storage_dir() else {
         return;
     };
+    let legacy_wv = storage_dir.join("MangaCleanWebView2Data");
+    let legacy_ext = storage_dir.join("MangaCleanExtensions");
+    if legacy_wv.exists() || legacy_ext.exists() {
+        let dir_bg = storage_dir.clone();
+        std::thread::spawn(move || {
+            cleanup_legacy_manga_clean_dirs(&dir_bg);
+        });
+    }
     let marker = storage_dir.join(PENDING_CACHE_CLEAN_FILE);
     if !marker.exists() {
         return;
@@ -933,6 +953,8 @@ fn apply_startup_network_args() {
     }
 
     args.push("--autoplay-policy=no-user-gesture-required".to_string());
+    args.push("--disk-cache-size=67108864".to_string());
+    args.push("--media-cache-size=67108864".to_string());
     for a in collect_network_browser_args(&cfg, true) {
         if a.starts_with("--host-resolver-rules=") {
             args.push(format!("\"{a}\""));
@@ -1935,8 +1957,12 @@ async fn cmd_get_cache_stats(app: tauri::AppHandle) -> Result<CacheStatsResult, 
     let browser_dir = dir.join("CleanBrowserProfile");
     let covers_dir = dir.join("manga_covers");
 
-    let webview_bytes = dir_size_bytes(&webview_dir);
-    let webview_cache_bytes = measure_chromium_user_data_cache_bytes(&webview_dir);
+    let legacy_wv_bytes = dir_size_bytes(&dir.join("MangaCleanWebView2Data"));
+    let legacy_ext_bytes = dir_size_bytes(&dir.join("MangaCleanExtensions"));
+    let webview_bytes = dir_size_bytes(&webview_dir).saturating_add(legacy_wv_bytes);
+    let webview_cache_bytes = measure_chromium_user_data_cache_bytes(&webview_dir)
+        .saturating_add(legacy_wv_bytes)
+        .saturating_add(legacy_ext_bytes);
     let browser_profile_bytes = dir_size_bytes(&browser_dir);
     let browser_cache_bytes = measure_clean_browser_profiles_cache_bytes(&dir);
     let covers_bytes = dir_size_bytes(&covers_dir);
@@ -1985,14 +2011,20 @@ async fn cmd_clear_webview_cache(
     let will_restart = restart_now.unwrap_or(false);
 
     let webview_dir = dir.join("WebView2Data");
+    let legacy_bytes = dir_size_bytes(&dir.join("MangaCleanWebView2Data"))
+        .saturating_add(dir_size_bytes(&dir.join("MangaCleanExtensions")));
     let before_bytes = if clean_mode == "full_reset" {
-        dir_size_bytes(&webview_dir).saturating_add(measure_clean_browser_profiles_cache_bytes(&dir))
+        dir_size_bytes(&webview_dir)
+            .saturating_add(measure_clean_browser_profiles_cache_bytes(&dir))
+            .saturating_add(legacy_bytes)
     } else {
         measure_chromium_user_data_cache_bytes(&webview_dir)
             .saturating_add(measure_clean_browser_profiles_cache_bytes(&dir))
+            .saturating_add(legacy_bytes)
     };
 
     let marker = dir.join(PENDING_CACHE_CLEAN_FILE);
+    cleanup_legacy_manga_clean_dirs(&dir);
 
     if clean_mode == "full_reset" {
         clean_clean_browser_profiles(&dir);
@@ -2014,7 +2046,9 @@ async fn cmd_clear_webview_cache(
     clean_clean_browser_profiles(&dir);
 
     let after_bytes = measure_chromium_user_data_cache_bytes(&webview_dir)
-        .saturating_add(measure_clean_browser_profiles_cache_bytes(&dir));
+        .saturating_add(measure_clean_browser_profiles_cache_bytes(&dir))
+        .saturating_add(dir_size_bytes(&dir.join("MangaCleanWebView2Data")))
+        .saturating_add(dir_size_bytes(&dir.join("MangaCleanExtensions")));
     let freed_bytes = before_bytes.saturating_sub(after_bytes);
     let needs_restart = will_restart || after_bytes > 0;
 
@@ -2488,12 +2522,21 @@ fn manga_clean_collect_script(adblock_enabled: bool) -> String {
       } catch (_) {}
     }
 
+    var sweepTimer = null;
+    function scheduleSweep() {
+      if (sweepTimer) return;
+      sweepTimer = setTimeout(function() {
+        sweepTimer = null;
+        sweepAdOverlays();
+      }, 180);
+    }
+
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', sweepAdOverlays, { once: true });
     } else {
       sweepAdOverlays();
     }
-    setInterval(sweepAdOverlays, 900);
+    setInterval(sweepAdOverlays, 1200);
     try {
       var adMo = new MutationObserver(function(muts) {
         for (var i = 0; i < muts.length; i++) {
@@ -2506,7 +2549,7 @@ fn manga_clean_collect_script(adblock_enabled: bool) -> String {
             }
           }
         }
-        sweepAdOverlays();
+        scheduleSweep();
       });
       adMo.observe(document.documentElement, { childList: true, subtree: true });
     } catch (_) {}
@@ -2968,17 +3011,6 @@ pub struct SyncedCookieDomainSummary {
     pub updated_at: u64,
 }
 
-fn resolve_manga_clean_webview_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let dir = resolve_storage_dir(app)?.join("MangaCleanWebView2Data");
-    fs::create_dir_all(&dir).map_err(|e| format!("无法创建漫画纯净窗数据目录: {e}"))?;
-    Ok(dir)
-}
-
-fn resolve_manga_clean_ext_stage_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let dir = resolve_storage_dir(app)?.join("MangaCleanExtensions");
-    fs::create_dir_all(&dir).map_err(|e| format!("无法创建纯净窗扩展暂存目录: {e}"))?;
-    Ok(dir)
-}
 
 fn read_manga_clean_ext_cfg(app: &tauri::AppHandle) -> MangaCleanExtensionConfig {
     let Ok(dir) = resolve_storage_dir(app) else {
@@ -2993,328 +3025,21 @@ fn read_manga_clean_ext_cfg(app: &tauri::AppHandle) -> MangaCleanExtensionConfig
     MangaCleanExtensionConfig::default()
 }
 
-fn is_skipped_chromium_builtin_ext_id(id: &str) -> bool {
-    matches!(
-        id,
-        "ghbmnnjooekpmoecnnnilnnbdlolhkhi"
-            | "pkedcjkdefgpdelpbcmbmeomcjbeemfm"
-            | "nmmhkkegccagdldgiimedpiccmgmieda"
-            | "apdfllckaahabafndbhieahigkjlhalf"
-            | "aapocclcgogkmnckokdopfmhonfmgoek"
-            | "aohghmighlieiainnegkcijnfilokake"
-            | "felcaaldnbdncclmgdcncolpebgiejap"
-            | "pjkljhegncpnkpknbcohdijeoejaedia"
-            | "blpcfgokakmgnkcojhhkbfbldkacnbeo"
-            | "kmendfapggjehodndflmmgagdbamhnfd"
-            | "ahfgeienlihckogmohjhadlkjgocpleb"
-            | "mhjfbmdgcfjbbpaeojofohoefgiehjai"
-            | "neajdppkdcdipfabeoofebfddakdcjhd"
-    )
-}
-
-fn resolve_extension_localized_name(ext_root: &Path, raw_name: &str) -> String {
-    let trimmed = raw_name.trim();
-    if let Some(inner) = trimmed
-        .strip_prefix("__MSG_")
-        .and_then(|s| s.strip_suffix("__"))
-    {
-        let key_lower = inner.to_ascii_lowercase();
-        let locale_candidates = ["zh_CN", "zh-CN", "zh", "en", "en_US"];
-        for loc in locale_candidates {
-            let msg_path = ext_root.join("_locales").join(loc).join("messages.json");
-            if let Ok(bytes) = fs::read(&msg_path) {
-                if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&bytes) {
-                    for (k, v) in map {
-                        if k.to_ascii_lowercase() == key_lower {
-                            if let Some(msg) = v.get("message").and_then(|m| m.as_str()) {
-                                let clean = msg.trim();
-                                if !clean.is_empty() {
-                                    return clean.to_string();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    trimmed.to_string()
-}
-
-struct ParsedExtManifestMeta {
-    name: String,
-    version: String,
-    manifest_version: u32,
-    compatible: bool,
-    compat_note: String,
-}
-
-fn parse_extension_manifest_meta(ext_root: &Path, fallback_id: &str) -> Option<ParsedExtManifestMeta> {
-    let manifest_path = ext_root.join("manifest.json");
-    let bytes = fs::read(&manifest_path).ok()?;
-    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    // Skip browser theme packs, legacy apps, or browser newtab/override extensions that WebView2 cannot load
-    if val.get("theme").is_some()
-        || val.get("app").is_some()
-        || val.get("chrome_url_overrides").is_some()
-        || val.get("nacl_modules").is_some()
-    {
-        return None;
-    }
-    let raw_name = val.get("name").and_then(|v| v.as_str()).unwrap_or(fallback_id);
-    let name = resolve_extension_localized_name(ext_root, raw_name);
-    let version = val
-        .get("version")
-        .and_then(|v| v.as_str())
-        .unwrap_or("1.0")
-        .trim()
-        .to_string();
-    let manifest_version = val
-        .get("manifest_version")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(2) as u32;
-
-    let mut has_blocking_web_request = false;
-    if let Some(perms) = val.get("permissions").and_then(|p| p.as_array()) {
-        for p in perms {
-            if let Some(ps) = p.as_str() {
-                if ps == "webRequestBlocking" {
-                    has_blocking_web_request = true;
-                }
-            }
-        }
-    }
-
-    let (compatible, compat_note) = if manifest_version >= 3 {
-        (true, "MV3 · WebView2 兼容".to_string())
-    } else if has_blocking_web_request {
-        (
-            false,
-            "MV2 阻塞扩展 · Edge WebView2 已限制老版去广告接口，推荐改用 uBlock Origin Lite (MV3) 或使用内置去广告".to_string(),
-        )
-    } else {
-        (
-            false,
-            "MV2 扩展 · 新版 WebView2 可能不兼容，默认不自动加载（可手动勾选尝试）".to_string(),
-        )
-    };
-
-    Some(ParsedExtManifestMeta {
-        name: if name.is_empty() {
-            fallback_id.to_string()
-        } else {
-            name
-        },
-        version,
-        manifest_version,
-        compatible,
-        compat_note,
-    })
-}
-
-fn version_sort_key(ver: &str) -> Vec<u32> {
-    ver.split('.')
-        .map(|seg| seg.parse::<u32>().unwrap_or(0))
-        .collect()
-}
-
-fn discover_installed_browser_extensions() -> Vec<DetectedBrowserExtension> {
-    let mut out = Vec::new();
-    let mut seen_ids = std::collections::HashSet::new();
-
-    #[cfg(target_os = "windows")]
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        let base = PathBuf::from(local_app_data);
-        let browsers: &[(&str, &[&str])] = &[
-            ("Microsoft Edge", &["Microsoft", "Edge", "User Data"]),
-            ("Brave 浏览器", &["BraveSoftware", "Brave-Browser", "User Data"]),
-            ("Google Chrome", &["Google", "Chrome", "User Data"]),
-        ];
-        let profiles = ["Default", "Profile 1", "Profile 2", "Profile 3", "Profile 4"];
-
-        for (browser_name, rel_parts) in browsers {
-            let mut user_data = base.clone();
-            for p in *rel_parts {
-                user_data.push(p);
-            }
-            if !user_data.is_dir() {
-                continue;
-            }
-            for prof in profiles {
-                let ext_root = user_data.join(prof).join("Extensions");
-                if !ext_root.is_dir() {
-                    continue;
-                }
-                let Ok(ext_entries) = fs::read_dir(&ext_root) else {
-                    continue;
-                };
-                for entry in ext_entries.flatten() {
-                    let ext_id_path = entry.path();
-                    if !ext_id_path.is_dir() {
-                        continue;
-                    }
-                    let ext_id = entry.file_name().to_string_lossy().to_string();
-                    if ext_id.is_empty()
-                        || is_skipped_chromium_builtin_ext_id(&ext_id)
-                        || seen_ids.contains(&ext_id)
-                    {
-                        continue;
-                    }
-                    let Ok(ver_entries) = fs::read_dir(&ext_id_path) else {
-                        continue;
-                    };
-                    let mut best_ver: Option<(Vec<u32>, PathBuf)> = None;
-                    for ve in ver_entries.flatten() {
-                        let vp = ve.path();
-                        if vp.is_dir() && vp.join("manifest.json").is_file() {
-                            let vstr = ve.file_name().to_string_lossy().to_string();
-                            let vkey = version_sort_key(&vstr);
-                            if best_ver
-                                .as_ref()
-                                .map(|(cur, _)| vkey > *cur)
-                                .unwrap_or(true)
-                            {
-                                best_ver = Some((vkey, vp));
-                            }
-                        }
-                    }
-                    if let Some((_, ver_dir)) = best_ver {
-                        if let Some(meta) = parse_extension_manifest_meta(&ver_dir, &ext_id) {
-                            seen_ids.insert(ext_id.clone());
-                            out.push(DetectedBrowserExtension {
-                                id: ext_id,
-                                name: meta.name,
-                                version: meta.version,
-                                manifest_version: meta.manifest_version,
-                                compatible: meta.compatible,
-                                compat_note: meta.compat_note,
-                                source_browser: (*browser_name).to_string(),
-                                source_path: ver_dir.to_string_lossy().to_string(),
-                                enabled: meta.compatible,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    out
-}
-
-fn copy_dir_recursive_clean(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst).map_err(|e| format!("创建目录失败 {}: {e}", dst.display()))?;
-    let entries = fs::read_dir(src).map_err(|e| format!("读取扩展目录失败 {}: {e}", src.display()))?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str == "_metadata" {
-            continue;
-        }
-        let sp = entry.path();
-        let dp = dst.join(&name);
-        if sp.is_dir() {
-            copy_dir_recursive_clean(&sp, &dp)?;
-        } else if sp.is_file() {
-            let _ = fs::copy(&sp, &dp);
-        }
-    }
-    Ok(())
-}
-
 fn sync_manga_clean_extensions_stage_dir(
     app: &tauri::AppHandle,
 ) -> (Option<PathBuf>, Vec<DetectedBrowserExtension>, MangaCleanExtensionConfig) {
     let cfg = read_manga_clean_ext_cfg(app);
-    let mut detected = discover_installed_browser_extensions();
-    for item in &mut detected {
-        item.enabled = if !cfg.auto_sync_browser_exts {
-            false
-        } else if item.compatible {
-            !cfg.disabled_ids.contains(&item.id)
-        } else {
-            cfg.force_enabled_ids.contains(&item.id)
-        };
-    }
-
-    for extra in &cfg.extra_dirs {
-        let ep = PathBuf::from(extra.trim());
-        if ep.is_dir() && ep.join("manifest.json").is_file() {
-            let folder_id = format!(
-                "custom_{}",
-                sanitize_asmr_segment(
-                    &ep.file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "ext".to_string()),
-                    "ext"
-                )
-            );
-            if let Some(meta) = parse_extension_manifest_meta(&ep, &folder_id) {
-                let enabled = !cfg.disabled_ids.contains(&folder_id);
-                detected.push(DetectedBrowserExtension {
-                    id: folder_id,
-                    name: meta.name,
-                    version: meta.version,
-                    manifest_version: meta.manifest_version,
-                    compatible: meta.compatible,
-                    compat_note: meta.compat_note,
-                    source_browser: "自定义目录".to_string(),
-                    source_path: ep.to_string_lossy().to_string(),
-                    enabled,
-                });
-            }
+    // Clean up any previously copied extensions or duplicate WebView2 folder to prevent data/ bloat
+    if let Ok(storage_dir) = resolve_storage_dir(app) {
+        let legacy_wv = storage_dir.join("MangaCleanWebView2Data");
+        let legacy_ext = storage_dir.join("MangaCleanExtensions");
+        if legacy_wv.exists() || legacy_ext.exists() {
+            std::thread::spawn(move || {
+                cleanup_legacy_manga_clean_dirs(&storage_dir);
+            });
         }
     }
-
-    let Ok(stage_dir) = resolve_manga_clean_ext_stage_dir(app) else {
-        return (None, detected, cfg);
-    };
-
-    let mut active_folders = std::collections::HashSet::new();
-    for ext in &detected {
-        if !ext.enabled {
-            continue;
-        }
-        let sub_name = sanitize_asmr_segment(&ext.id, "ext");
-        active_folders.insert(sub_name.clone());
-        let dst = stage_dir.join(&sub_name);
-        let marker = dst.join(".atp_ext_ver");
-        let cur_ver = fs::read_to_string(&marker).unwrap_or_default();
-        if cur_ver.trim() != ext.version || !dst.join("manifest.json").is_file() {
-            let _ = remove_dir_best_effort(&dst);
-            if copy_dir_recursive_clean(Path::new(&ext.source_path), &dst).is_ok() {
-                let _ = fs::write(&marker, ext.version.as_bytes());
-            }
-        }
-    }
-
-    if let Ok(entries) = fs::read_dir(&stage_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                let fname = entry.file_name().to_string_lossy().to_string();
-                let keep_manual = !detected.iter().any(|d| sanitize_asmr_segment(&d.id, "ext") == fname)
-                    && p.join("manifest.json").is_file()
-                    && !p.join(".atp_ext_ver").exists();
-                if !active_folders.contains(&fname) && !keep_manual {
-                    let _ = remove_dir_best_effort(&p);
-                }
-            }
-        }
-    }
-
-    let mut has_any = false;
-    if let Ok(entries) = fs::read_dir(&stage_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() && p.join("manifest.json").is_file() {
-                has_any = true;
-                break;
-            }
-        }
-    }
-
-    (if has_any { Some(stage_dir) } else { None }, detected, cfg)
+    (None, Vec::new(), cfg)
 }
 
 fn load_synced_manga_cookies(app: &tauri::AppHandle) -> Vec<SyncedMangaCookie> {
@@ -3428,18 +3153,14 @@ fn apply_synced_cookies_to_webview_window(
 
 #[tauri::command]
 fn cmd_list_manga_clean_extensions(app: tauri::AppHandle) -> MangaCleanExtensionsOverview {
-    let (staged, detected, cfg) = sync_manga_clean_extensions_stage_dir(&app);
-    let stage_dir_str = staged
-        .or_else(|| resolve_manga_clean_ext_stage_dir(&app).ok())
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let (_, detected, cfg) = sync_manga_clean_extensions_stage_dir(&app);
     MangaCleanExtensionsOverview {
-        auto_sync_browser_exts: cfg.auto_sync_browser_exts,
+        auto_sync_browser_exts: false,
         adblock_enabled: cfg.adblock_enabled,
         disabled_ids: cfg.disabled_ids,
         force_enabled_ids: cfg.force_enabled_ids,
         extra_dirs: cfg.extra_dirs,
-        stage_dir: stage_dir_str,
+        stage_dir: String::new(),
         ext_load_warning: get_manga_clean_ext_warning(),
         extensions: detected,
     }
@@ -3471,8 +3192,7 @@ fn cmd_save_manga_clean_extensions_cfg(
 
 #[tauri::command]
 fn cmd_open_manga_clean_extensions_dir(app: tauri::AppHandle) -> Result<String, String> {
-    let (_, _, _) = sync_manga_clean_extensions_stage_dir(&app);
-    let dir = resolve_manga_clean_ext_stage_dir(&app)?;
+    let dir = resolve_storage_dir(&app)?;
     open_path_with_os(&dir)?;
     Ok(dir.to_string_lossy().to_string())
 }
@@ -3647,100 +3367,92 @@ async fn cmd_open_manga_clean_window(
         return Ok(());
     }
 
-    let (staged_ext_dir, _, ext_cfg) = sync_manga_clean_extensions_stage_dir(&app);
+    let ext_cfg = read_manga_clean_ext_cfg(&app);
+    // Clean any legacy duplicated MangaCleanWebView2Data / MangaCleanExtensions folders in background
+    if let Ok(storage_dir) = resolve_storage_dir(&app) {
+        let legacy_wv = storage_dir.join("MangaCleanWebView2Data");
+        let legacy_ext = storage_dir.join("MangaCleanExtensions");
+        if legacy_wv.exists() || legacy_ext.exists() {
+            std::thread::spawn(move || {
+                cleanup_legacy_manga_clean_dirs(&storage_dir);
+            });
+        }
+    }
+
     let adblock_enabled = ext_cfg.adblock_enabled;
     let clean_script = manga_clean_collect_script(adblock_enabled);
-    let clean_webview_dir = resolve_manga_clean_webview_data_dir(&app)
-        .or_else(|_| resolve_webview_data_dir(&app))
-        .ok();
+    // Share the main app's WebView2Data environment so opening manga-clean-browser never allocates
+    // a second 400MB+ WebView2 userDataFolder and never hangs on extensions_path initialization.
+    let shared_webview_dir = resolve_webview_data_dir(&app).ok();
 
-    let build_clean_win = |with_exts: bool| -> Result<tauri::WebviewWindow, tauri::Error> {
-        let app_for_nav = app.clone();
-        let app_for_new_win = app.clone();
-        let label_for_new_win = label.to_string();
+    let app_for_nav = app.clone();
+    let app_for_new_win = app.clone();
+    let label_for_new_win = label.to_string();
 
-        let mut builder = tauri::WebviewWindowBuilder::new(
-            &app,
-            label,
-            tauri::WebviewUrl::External(parsed_url.clone()),
-        )
-        .title(&win_title)
-        .inner_size(1240.0, 820.0)
-        .min_inner_size(640.0, 480.0)
-        .center()
-        .initialization_script(&clean_script)
-        .on_navigation(move |nav_url| {
-            if nav_url.host_str() == Some("animeshelf-collect.invalid") {
-                if let Some(query) = nav_url.query() {
-                    let is_pack = nav_url.path().contains("pack-cbz");
-                    for pair in query.split('&') {
-                        if let Some(raw_data) = pair.strip_prefix("data=") {
-                            let decoded = percent_decode_utf8(raw_data);
-                            if is_pack {
-                                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&decoded) {
-                                    let _ = app_for_nav.emit_to("main", "manga-clean-window-pack", &val);
-                                }
-                            } else if let Ok(payload) = serde_json::from_str::<MangaCleanWindowCollect>(&decoded) {
-                                if let Ok(mut guard) = pending_manga_collects_queue().lock() {
-                                    guard.push(payload.clone());
-                                }
-                                let _ = app_for_nav.emit_to("main", "manga-clean-window-collect", &payload);
+    let mut builder = tauri::WebviewWindowBuilder::new(
+        &app,
+        label,
+        tauri::WebviewUrl::External(parsed_url.clone()),
+    )
+    .title(&win_title)
+    .inner_size(1240.0, 820.0)
+    .min_inner_size(640.0, 480.0)
+    .center()
+    .initialization_script(&clean_script)
+    .on_navigation(move |nav_url| {
+        if nav_url.host_str() == Some("animeshelf-collect.invalid") {
+            if let Some(query) = nav_url.query() {
+                let is_pack = nav_url.path().contains("pack-cbz");
+                for pair in query.split('&') {
+                    if let Some(raw_data) = pair.strip_prefix("data=") {
+                        let decoded = percent_decode_utf8(raw_data);
+                        if is_pack {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&decoded) {
+                                let _ = app_for_nav.emit_to("main", "manga-clean-window-pack", &val);
                             }
-                            break;
+                        } else if let Ok(payload) = serde_json::from_str::<MangaCleanWindowCollect>(&decoded) {
+                            if let Ok(mut guard) = pending_manga_collects_queue().lock() {
+                                guard.push(payload.clone());
+                            }
+                            let _ = app_for_nav.emit_to("main", "manga-clean-window-collect", &payload);
                         }
+                        break;
                     }
                 }
-                return false;
             }
-            if adblock_enabled && is_manga_ad_url(nav_url.as_str()) {
-                return false;
-            }
-            true
-        })
-        .on_new_window(move |new_url, _features| {
-            let s = new_url.as_str();
-            if (s.starts_with("http://") || s.starts_with("https://"))
-                && !(adblock_enabled && is_manga_ad_url(s))
-            {
-                let app_c = app_for_new_win.clone();
-                let lbl = label_for_new_win.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Some(win) = app_c.get_webview_window(&lbl) {
-                        let _ = win.navigate(new_url);
-                    }
-                });
-            }
-            tauri::webview::NewWindowResponse::Deny
-        })
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0")
-        .browser_extensions_enabled(with_exts);
+            return false;
+        }
+        if adblock_enabled && is_manga_ad_url(nav_url.as_str()) {
+            return false;
+        }
+        true
+    })
+    .on_new_window(move |new_url, _features| {
+        let s = new_url.as_str();
+        if (s.starts_with("http://") || s.starts_with("https://"))
+            && !(adblock_enabled && is_manga_ad_url(s))
+        {
+            let app_c = app_for_new_win.clone();
+            let lbl = label_for_new_win.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(win) = app_c.get_webview_window(&lbl) {
+                    let _ = win.navigate(new_url);
+                }
+            });
+        }
+        tauri::webview::NewWindowResponse::Deny
+    })
+    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0")
+    .browser_extensions_enabled(false);
 
-        if with_exts {
-            if let Some(ext_dir) = &staged_ext_dir {
-                builder = builder.extensions_path(ext_dir);
-            }
-        }
-        if let Some(wdir) = &clean_webview_dir {
-            builder = builder.data_directory(wdir.clone());
-        }
-        builder.build()
-    };
+    if let Some(wdir) = shared_webview_dir {
+        builder = builder.data_directory(wdir);
+    }
 
-    let want_exts = ext_cfg.auto_sync_browser_exts || staged_ext_dir.is_some();
-    let win = match build_clean_win(want_exts) {
-        Ok(w) => {
-            set_manga_clean_ext_warning(None);
-            w
-        }
-        Err(err) => {
-            if want_exts {
-                set_manga_clean_ext_warning(Some(format!(
-                    "部分勾选的浏览器扩展与 WebView2 不兼容，本次已安全降级为无外挂扩展模式（{err}）；可取消勾选不兼容扩展后重开纯净窗。"
-                )));
-            }
-            build_clean_win(false).map_err(|e| format!("创建纯漫画纯净窗口失败: {e}"))?
-        }
-    };
+    let win = builder
+        .build()
+        .map_err(|e| format!("创建纯漫画纯净窗口失败: {e}"))?;
+    set_manga_clean_ext_warning(None);
 
     let injected = apply_synced_cookies_to_webview_window(&app, &win, trimmed);
     if injected > 0 {
@@ -4271,6 +3983,7 @@ mod win32_topmost {
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
 
     #[link(name = "user32")]
     extern "system" {
@@ -4393,7 +4106,7 @@ mod win32_topmost {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
             );
         }
     }
@@ -6030,6 +5743,9 @@ async fn cmd_open_in_browser(
     let _ = (&app, use_isolated);
 
     let mut cmd = Command::new(exe_trimmed);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     #[cfg(target_os = "windows")]
     let mut spawn_cdp_guard: Option<(u16, std::sync::Arc<std::sync::atomic::AtomicBool>)> = None;
 
@@ -6060,6 +5776,14 @@ async fn cmd_open_in_browser(
                     cmd.arg("--no-first-run");
                     cmd.arg("--no-default-browser-check");
                     cmd.arg("--autoplay-policy=no-user-gesture-required");
+                    cmd.arg("--disk-cache-size=33554432");
+                    cmd.arg("--media-cache-size=33554432");
+                    cmd.arg("--disable-component-update");
+                    cmd.arg("--disable-background-networking");
+                    cmd.arg("--disable-sync");
+                    cmd.arg("--disable-breakpad");
+                    cmd.arg("--no-pings");
+                    cmd.arg("--disable-domain-reliability");
                     let net_cfg = read_network_config_from_path(&base_dir.join(NETWORK_CFG_NAME))
                         .unwrap_or_else(find_startup_network_config);
                     for a in collect_network_browser_args(&net_cfg, false) {

@@ -20,7 +20,6 @@ import {
   Package,
   Pencil,
   Plus,
-  Puzzle,
   RefreshCw,
   RotateCcw,
   Search,
@@ -163,18 +162,6 @@ interface MangaDownloadSaveResult {
   failedCount: number;
 }
 
-interface DetectedBrowserExtension {
-  id: string;
-  name: string;
-  version: string;
-  manifestVersion: number;
-  compatible: boolean;
-  compatNote: string;
-  sourceBrowser: string;
-  sourcePath: string;
-  enabled: boolean;
-}
-
 interface MangaCleanExtensionsOverview {
   autoSyncBrowserExts: boolean;
   adblockEnabled: boolean;
@@ -183,7 +170,6 @@ interface MangaCleanExtensionsOverview {
   extraDirs: string[];
   stageDir: string;
   extLoadWarning?: string | null;
-  extensions: DetectedBrowserExtension[];
 }
 
 interface SyncedCookieDomainSummary {
@@ -1996,99 +1982,9 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
       setExtOverview(ov);
       onToast('已更新纯漫画纯净浏览设置（新开纯漫画纯净窗立即生效，不影响设置里的浏览器纯净窗）');
     } catch (err) {
-      onToast(`保存扩展配置失败：${String(err)}`);
+      onToast(`保存设置失败：${String(err)}`);
     } finally {
       setExtSaving(false);
-    }
-  };
-
-  const handleToggleBrowserExt = (ext: DetectedBrowserExtension) => {
-    if (!extOverview || extSaving) return;
-    if (ext.sourceBrowser === '自定义目录' || ext.compatible) {
-      const isDisabled = extOverview.disabledIds.includes(ext.id);
-      const nextDisabled = isDisabled
-        ? extOverview.disabledIds.filter((id) => id !== ext.id)
-        : [...extOverview.disabledIds, ext.id];
-      void handleSaveCleanExtensionsConfig(
-        extOverview.autoSyncBrowserExts,
-        extOverview.adblockEnabled,
-        nextDisabled,
-        extOverview.forceEnabledIds,
-        extOverview.extraDirs
-      );
-    } else {
-      const isForced = extOverview.forceEnabledIds.includes(ext.id);
-      const nextForced = isForced
-        ? extOverview.forceEnabledIds.filter((id) => id !== ext.id)
-        : [...extOverview.forceEnabledIds, ext.id];
-      void handleSaveCleanExtensionsConfig(
-        extOverview.autoSyncBrowserExts,
-        extOverview.adblockEnabled,
-        extOverview.disabledIds,
-        nextForced,
-        extOverview.extraDirs
-      );
-    }
-  };
-
-  const handleAddCustomExtDir = async () => {
-    if (!extOverview) return;
-    const win = window as unknown as {
-      __TAURI__?: {
-        dialog?: {
-          open?: (opts: { directory?: boolean; multiple?: boolean; title?: string }) => Promise<string | string[] | null>;
-        };
-      };
-    };
-    const openDlg = win.__TAURI__?.dialog?.open;
-    if (!openDlg) {
-      onToast('当前环境不支持目录选择对话框');
-      return;
-    }
-    try {
-      const picked = await openDlg({
-        directory: true,
-        multiple: false,
-        title: '选择已解压浏览器扩展目录（包含 manifest.json）',
-      });
-      if (typeof picked === 'string' && picked.trim()) {
-        const cleanDir = picked.trim();
-        if (extOverview.extraDirs.includes(cleanDir)) {
-          onToast('该扩展目录已在列表中');
-          return;
-        }
-        await handleSaveCleanExtensionsConfig(
-          extOverview.autoSyncBrowserExts,
-          extOverview.adblockEnabled,
-          extOverview.disabledIds,
-          extOverview.forceEnabledIds,
-          [...extOverview.extraDirs, cleanDir]
-        );
-      }
-    } catch (err) {
-      onToast(`选择扩展目录失败：${String(err)}`);
-    }
-  };
-
-  const handleRemoveCustomExtDir = (sourcePath: string) => {
-    if (!extOverview || extSaving) return;
-    const nextExtras = extOverview.extraDirs.filter((d) => d.trim() !== sourcePath.trim());
-    void handleSaveCleanExtensionsConfig(
-      extOverview.autoSyncBrowserExts,
-      extOverview.adblockEnabled,
-      extOverview.disabledIds,
-      extOverview.forceEnabledIds,
-      nextExtras
-    );
-  };
-
-  const handleOpenExtStageDir = async () => {
-    const invoke = getTauriInvoke();
-    if (!invoke) return;
-    try {
-      await invoke('cmd_open_manga_clean_extensions_dir');
-    } catch (err) {
-      onToast(`打开扩展暂存目录失败：${String(err)}`);
     }
   };
 
@@ -2233,7 +2129,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
         setDlSelectedChapterIds([data.chapters[0].id]);
       } else if (data.images.length === 0) {
         setDlInspectError(
-          '当前页面未直接检测到章节目录或正片图片，可在下方粘贴图片链接、打包仅封面资料，或在浏览器纯净窗打开后使用浮窗「打包CBZ」。'
+          '当前页面未直接检测到章节目录或正片图片，可在下方粘贴图片链接、打包仅封面资料，或在纯漫画纯净窗打开后使用浮窗「打包CBZ」。'
         );
       }
     } catch (err) {
@@ -2562,7 +2458,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
       }
 
       if (tasks.length > 0 && savedCount === 0 && !metadataOnly) {
-        onToast('未能抓取到有效图片（站点可能限制访问，可尝试浏览器纯净窗悬浮栏「打包CBZ」）');
+        onToast('未能抓取到有效图片（站点可能限制访问，可尝试纯漫画纯净窗悬浮栏「打包CBZ」）');
         return;
       }
 
@@ -3054,7 +2950,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
         <div className="flex items-center gap-1.5 flex-wrap pt-0.5 text-xs">
           <span className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 mr-0.5">
             <Compass className="w-3.5 h-3.5 text-pink-600" />
-            <span>常用网站{isTauriEnv ? '（纯净窗 · 自动沿用插件与登录态）' : ''}:</span>
+            <span>常用网站{isTauriEnv ? '（纯净窗 · 内置去广告与登录态）' : ''}:</span>
           </span>
 
           {savedSites.map((site) => (
@@ -3068,7 +2964,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                 className="inline-flex items-center gap-1.5 pl-2.5 pr-2 py-1 text-[11px] font-medium text-zinc-700 hover:text-pink-700"
                 title={
                   isTauriEnv
-                    ? `在软件漫画纯净窗口打开 ${site.name}（${site.url}），自动加载浏览器插件与同步登录态，支持一键收录与打包CBZ`
+                    ? `在纯漫画纯净浏览窗口打开 ${site.name}（${site.url}），内置去广告与同步登录态，支持一键收录与打包CBZ`
                     : `站内打开 ${site.name}（${site.url}）浏览作品`
                 }
               >
@@ -3104,13 +3000,13 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                 void handlePrepareCleanWindowExtension(false);
               }}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 bg-white hover:border-pink-300 hover:bg-pink-50/50 text-[11px] font-medium text-zinc-600 hover:text-pink-700 transition-colors"
-              title="管理软件漫画纯净窗的浏览器插件继承与 Cookie 登录态同步"
+              title="管理纯漫画纯净窗的内置去广告与 Cookie 登录态同步（与设置里的浏览器纯净窗完全独立）"
             >
-              <Puzzle className="w-3 h-3 text-pink-600" />
-              <span>插件与登录态同步</span>
+              <ShieldCheck className="w-3 h-3 text-pink-600" />
+              <span>去广告与登录态</span>
               {(extOverview || syncedCookiesSummary.length > 0) && (
                 <span className="font-mono-num text-[10px] text-zinc-400">
-                  ({extOverview ? extOverview.extensions.filter((e) => e.enabled).length : 0}插件/{syncedCookiesSummary.length}站点)
+                  ({extOverview?.adblockEnabled !== false ? '去广告开' : '去广告关'}/{syncedCookiesSummary.length}站点)
                 </span>
               )}
             </button>
@@ -4780,10 +4676,10 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                       );
                     }}
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-xs font-medium shrink-0"
-                    title="在软件内置漫画纯净窗口打开（自动沿用浏览器插件与同步登录态）"
+                    title="在纯漫画纯净浏览窗口打开（内置去广告与同步登录态，轻量不占额外缓存）"
                   >
                     <Globe className="w-3.5 h-3.5" />
-                    <span>纯净窗打开</span>
+                    <span>纯漫画纯净窗打开</span>
                   </button>
                 )}
 
@@ -5080,8 +4976,8 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
           >
             <div className="px-5 py-3.5 border-b border-zinc-200 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2 font-semibold text-sm text-zinc-900">
-                <Puzzle className="w-4 h-4 text-pink-600" />
-                <span>纯漫画纯净浏览 · 去广告、扩展与登录态管理</span>
+                <ShieldCheck className="w-4 h-4 text-pink-600" />
+                <span>纯漫画纯净浏览 · 内置去广告与登录态管理</span>
               </div>
               <button
                 type="button"
@@ -5103,10 +4999,8 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                     : 'border-transparent text-zinc-500 hover:text-zinc-800'
                 }`}
               >
-                <Puzzle className="w-3.5 h-3.5" />
-                <span>
-                  去广告与浏览器插件 ({extOverview ? extOverview.extensions.filter((e) => e.enabled).length : 0})
-                </span>
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>内置去广告与防弹窗</span>
               </button>
               <button
                 type="button"
@@ -5132,28 +5026,22 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                         <strong>纯漫画纯净浏览独立运行（与「设置 → 浏览器纯净窗」完全隔离互不影响）：</strong>
                       </div>
                       <div className="text-[11px] text-emerald-800/90">
-                        ① 现已内置去广告与防弹窗跳转引擎，直接拦截 Hitomi 等站点右下角/右上角「Ad」悬浮弹窗与恶意跳转；② Edge WebView2 仅兼容 <strong>Manifest V3</strong> 扩展（经典 MV2 版 uBlock Origin 因底层 API 被淘汰会无法加载，Brave 自带去广告则是浏览器内置模块而非扩展），建议保持内置去广告开启，或安装 <strong>uBlock Origin Lite (MV3)</strong>。
+                        为避免加载外部浏览器扩展文件夹导致 WebView2 卡死与 <code className="font-mono bg-emerald-100/80 px-1 rounded">data</code> 目录暴涨数百 MB～1 GB，纯漫画纯净窗现直接复用主程序轻量 WebView2 缓存，并通过内置去广告与防弹窗引擎拦截广告，打开即用、零额外磁盘拷贝。
                       </div>
                     </div>
                   </div>
 
-                  {extOverview?.extLoadWarning && (
-                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] leading-relaxed">
-                      <strong>扩展加载提示：</strong> {extOverview.extLoadWarning}
-                    </div>
-                  )}
-
                   {/* Built-in Adblock Toggle */}
-                  <div className="border border-pink-200 rounded-xl p-3 bg-pink-50/50 flex items-center justify-between gap-2 flex-wrap">
+                  <div className="border border-pink-200 rounded-xl p-3.5 bg-pink-50/50 flex items-center justify-between gap-2 flex-wrap">
                     <label className="inline-flex items-center gap-2 cursor-pointer font-medium text-zinc-900">
                       <input
                         type="checkbox"
                         checked={extOverview?.adblockEnabled ?? true}
-                        disabled={extSaving || !extOverview}
+                        disabled={extSaving || extLoading || !extOverview}
                         onChange={(e) => {
                           if (!extOverview) return;
                           void handleSaveCleanExtensionsConfig(
-                            extOverview.autoSyncBrowserExts,
+                            false,
                             e.target.checked,
                             extOverview.disabledIds,
                             extOverview.forceEnabledIds,
@@ -5169,126 +5057,14 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                     </span>
                   </div>
 
-                  {/* Master toggle & action bar */}
-                  <div className="flex items-center justify-between gap-2 flex-wrap border border-zinc-200 rounded-xl p-3 bg-zinc-50/60">
-                    <label className="inline-flex items-center gap-2 cursor-pointer font-medium text-zinc-900">
-                      <input
-                        type="checkbox"
-                        checked={extOverview?.autoSyncBrowserExts ?? true}
-                        disabled={extSaving || !extOverview}
-                        onChange={(e) => {
-                          if (!extOverview) return;
-                          void handleSaveCleanExtensionsConfig(
-                            e.target.checked,
-                            extOverview.adblockEnabled,
-                            extOverview.disabledIds,
-                            extOverview.forceEnabledIds,
-                            extOverview.extraDirs
-                          );
-                        }}
-                        className="accent-pink-600 w-3.5 h-3.5"
-                      />
-                      <span>自动沿用本机 Edge / Brave / Chrome 兼容扩展</span>
-                    </label>
-
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <button
-                        type="button"
-                        disabled={extLoading}
-                        onClick={() => void loadCleanWindowEnvStatus()}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 text-[11px] font-medium text-zinc-700 disabled:opacity-50"
-                      >
-                        <RefreshCw className={`w-3 h-3 ${extLoading ? 'animate-spin text-pink-600' : ''}`} />
-                        <span>重新扫描</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleAddCustomExtDir()}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 bg-white hover:border-pink-300 text-[11px] font-medium text-zinc-700 hover:text-pink-700"
-                      >
-                        <Plus className="w-3 h-3" />
-                        <span>添加扩展目录</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleOpenExtStageDir()}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 text-[11px] font-medium text-zinc-700"
-                        title="查看纯漫画纯净窗实际加载的扩展暂存目录，也可直接放入 MV3 扩展文件夹"
-                      >
-                        <FolderOpen className="w-3 h-3 text-amber-600" />
-                        <span>暂存目录</span>
-                      </button>
-                    </div>
+                  <div className="border border-zinc-200 rounded-xl p-3.5 bg-zinc-50/70 space-y-2">
+                    <div className="font-semibold text-zinc-900">内置防护能力说明</div>
+                    <ul className="list-disc list-inside space-y-1 text-[11px] text-zinc-600 leading-relaxed">
+                      <li>自动拦截常见漫画站广告联盟脚本、广告 iframe 与恶意跳出弹窗（Hitomi 等站点右下角/右上角「Ad」悬浮框）。</li>
+                      <li>清理透明全屏防误触遮罩层，并将普通内页跳转保留在当前纯漫画纯净窗内打开。</li>
+                      <li>需要保留网站登录状态时，请切换到上方「登录态 / Cookie 同步」标签页一键同步或粘贴导入。</li>
+                    </ul>
                   </div>
-
-                  {/* Detected extensions list */}
-                  {extLoading && !extOverview ? (
-                    <div className="py-8 flex items-center justify-center gap-2 text-zinc-500">
-                      <Loader2 className="w-4 h-4 animate-spin text-pink-600" />
-                      <span>正在扫描 Edge / Brave / Chrome 已安装扩展…</span>
-                    </div>
-                  ) : !extOverview || extOverview.extensions.length === 0 ? (
-                    <div className="p-5 rounded-xl border border-dashed border-zinc-300 text-center text-zinc-500 space-y-1.5">
-                      <div>暂未自动检测到 Edge / Brave / Chrome 用户目录中的第三方扩展</div>
-                      <div className="text-[11px] text-zinc-400">
-                        你可点击上方「添加扩展目录」手动指定 MV3 扩展文件夹，或直接开启上方内置去广告。
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="border border-zinc-200 rounded-xl overflow-hidden">
-                      <div className="px-3.5 py-2 bg-zinc-50 border-b border-zinc-200 flex items-center justify-between text-[11px] text-zinc-500">
-                        <span>
-                          已发现 {extOverview.extensions.length} 个扩展（已启用 {extOverview.extensions.filter((e) => e.enabled).length} 个 · 不兼容的 MV2 扩展已自动跳过以防加载失败）
-                        </span>
-                      </div>
-                      <div className="max-h-60 overflow-y-auto divide-y divide-zinc-100">
-                        {extOverview.extensions.map((ext) => (
-                          <div
-                            key={`${ext.sourceBrowser}-${ext.id}`}
-                            className="px-3.5 py-2 flex items-center justify-between gap-2 hover:bg-zinc-50/80"
-                          >
-                            <label className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={ext.enabled}
-                                disabled={extSaving || (!extOverview.autoSyncBrowserExts && ext.sourceBrowser !== '自定义目录')}
-                                onChange={() => handleToggleBrowserExt(ext)}
-                                className="accent-pink-600 shrink-0"
-                              />
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                  <span className="font-medium text-zinc-900 truncate">{ext.name}</span>
-                                  <span className="font-mono-num text-[10px] text-zinc-400">v{ext.version}</span>
-                                  <span
-                                    className={`text-[10px] px-1.5 py-0.5 rounded border font-medium ${
-                                      ext.compatible
-                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                        : 'bg-amber-50 text-amber-700 border-amber-200'
-                                    }`}
-                                  >
-                                    {ext.compatible ? `MV${ext.manifestVersion} 兼容` : `MV${ext.manifestVersion} 受限`}
-                                  </span>
-                                </div>
-                                <div className="text-[10px] text-zinc-500 truncate">
-                                  来源：{ext.sourceBrowser} · {ext.compatNote}
-                                </div>
-                              </div>
-                            </label>
-                            {ext.sourceBrowser === '自定义目录' && (
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveCustomExtDir(ext.sourcePath)}
-                                className="p-1 text-zinc-400 hover:text-rose-600 shrink-0"
-                                title="移除该自定义扩展目录"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
                 </>
               ) : (
                 <>
@@ -5649,7 +5425,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                           className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-amber-300 text-amber-900 font-medium hover:bg-amber-100 shrink-0"
                         >
                           <ExternalLink className="w-3 h-3" />
-                          <span>浏览器纯净窗打开</span>
+                          <span>纯漫画纯净窗打开</span>
                         </button>
                       )}
                     </div>
