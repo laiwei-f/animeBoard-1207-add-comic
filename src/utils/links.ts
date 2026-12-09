@@ -536,10 +536,10 @@ export function downloadTextFile(filename: string, text: string, mime = 'applica
 
 export function buildCleanWindowUserscript(): string {
   return `// ==UserScript==
-// @name         追番看板纯净窗助手（防跳出+一键收录）
+// @name         追番看板纯净窗防跳出助手
 // @namespace    anime-tracker-pro
-// @version      1.2.0
-// @description  使用主浏览器（保留全部插件与登录态）以 --app 纯净窗打开网页时，将外跳链接留在当前纯净窗内打开，并在纯漫画窗右下角提供一键收录浮窗，不影响普通标签页。
+// @version      1.1.0
+// @description  使用主浏览器（保留全部插件与登录态）以 --app 纯净窗打开网页时，将外跳链接留在当前纯净窗内打开，不影响普通标签页与内嵌播放器。
 // @match        http://*/*
 // @match        https://*/*
 // @run-at       document-start
@@ -662,70 +662,7 @@ export function buildCleanWindowUserscript(): string {
       }
     }
   }, true);
-
-  function cleanTxt(s) {
-    return String(s || '').replace(/\\s+/g, ' ').trim();
-  }
-  function metaVal(sel) {
-    var el = document.querySelector(sel);
-    return el ? cleanTxt(el.getAttribute('content') || '') : '';
-  }
-  function extractWork() {
-    var h1 = document.querySelector('h1[class*="title"], h1[class*="name"], main h1, h1');
-    var title = (h1 && cleanTxt(h1.textContent)) || metaVal('meta[property="og:title"]') || cleanTxt(document.title);
-    var ogImg = metaVal('meta[property="og:image"]') || metaVal('meta[name="twitter:image"]');
-    return {
-      url: location.href,
-      title: title.slice(0, 160),
-      author: metaVal('meta[name="author"]').slice(0, 60),
-      coverUrl: ogImg,
-      coverDataUrl: '',
-      description: (metaVal('meta[property="og:description"]') || metaVal('meta[name="description"]')).slice(0, 400),
-      siteName: metaVal('meta[property="og:site_name"]') || location.hostname.replace(/^www\\./i, ''),
-      tags: [],
-      statusLabel: ''
-    };
-  }
-  function mountDock() {
-    if (!isAppWinActive() || document.getElementById('__atp_manga_clean_host')) return;
-    if (!(document.body || document.documentElement)) return;
-    var host = document.createElement('div');
-    host.id = '__atp_manga_clean_host';
-    host.style.cssText = 'position:fixed!important;right:16px!important;bottom:16px!important;z-index:2147483647!important;font-family:sans-serif!important;';
-    var shadow = host.attachShadow ? host.attachShadow({ mode: 'open' }) : host;
-    var wrap = document.createElement('div');
-    wrap.style.cssText = 'display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:14px;background:rgba(24,24,27,0.92);color:#fff;font-size:12px;border:1px solid rgba(255,255,255,0.14);box-shadow:0 8px 28px rgba(0,0,0,0.35);';
-    var btn = document.createElement('button');
-    btn.type = 'button';
-    btn.textContent = '★ 一键收录到纯漫画';
-    btn.style.cssText = 'height:26px;padding:0 11px;border-radius:8px;border:none;background:linear-gradient(135deg,#ec4899,#f43f5e);color:#fff;font-weight:600;font-size:12px;cursor:pointer;';
-    btn.onclick = async function () {
-      var payload = JSON.stringify(extractWork());
-      var ok = false;
-      for (var p = 47921; p <= 47925; p++) {
-        try {
-          var r = await fetch('http://127.0.0.1:' + p + '/collect-manga', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: payload
-          });
-          if (r.ok) { ok = true; break; }
-        } catch (_) {}
-      }
-      btn.textContent = ok ? '✓ 已收录到软件' : '需安装浏览器扩展版';
-      setTimeout(function () { btn.textContent = '★ 一键收录到纯漫画'; }, 2400);
-    };
-    wrap.appendChild(btn);
-    shadow.appendChild(wrap);
-    (document.body || document.documentElement).appendChild(host);
-  }
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', mountDock, { once: true });
-  } else {
-    mountDock();
-  }
 })();
 `;
 }
-
 
