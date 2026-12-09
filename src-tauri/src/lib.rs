@@ -2566,6 +2566,44 @@ fn manga_clean_collect_script() -> String {
       window.location.href = 'https://animeshelf-collect.invalid/manga?data=' + encodeURIComponent(jsonStr);
     };
 
+    var packBtn = document.createElement('button');
+    packBtn.type = 'button';
+    packBtn.textContent = '打包CBZ';
+    packBtn.title = '提取当前漫画页图片并打包下载为本地 .cbz';
+    packBtn.style.cssText = 'height:28px;padding:0 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.12);color:#fff;font-weight:500;font-size:11px;cursor:pointer;white-space:nowrap;';
+    packBtn.onmouseenter = function() { packBtn.style.background = 'rgba(255,255,255,0.24)'; };
+    packBtn.onmouseleave = function() { packBtn.style.background = 'rgba(255,255,255,0.12)'; };
+    packBtn.onclick = function() {
+      var imgs = Array.from(document.querySelectorAll('img'));
+      var urls = [];
+      var seen = {};
+      for (var i = 0; i < imgs.length && urls.length < 220; i++) {
+        var img = imgs[i];
+        var src = img.currentSrc || img.getAttribute('data-src') || img.getAttribute('data-original') || img.src || '';
+        if (!/^https?:\/\//i.test(src) || seen[src]) continue;
+        if (/avatar|logo|icon|emoji|spinner|loading|banner|\.svg(\?|$)/i.test(src)) continue;
+        var rect = img.getBoundingClientRect();
+        var w = Math.max(rect.width || 0, img.naturalWidth || 0);
+        var h = Math.max(rect.height || 0, img.naturalHeight || 0);
+        if (w < 240 || h < 240) continue;
+        seen[src] = true;
+        urls.push(src);
+      }
+      var packPayload = {
+        url: location.href,
+        title: pickTitle(),
+        urls: urls
+      };
+      var jsonStr = JSON.stringify(packPayload);
+      if (jsonStr.length > 29000) {
+        packPayload.urls = urls.slice(0, 80);
+        jsonStr = JSON.stringify(packPayload);
+      }
+      packBtn.textContent = urls.length ? ('✓ 已传 ' + urls.length + ' 页') : '✓ 已传网址';
+      setTimeout(function() { packBtn.textContent = '打包CBZ'; }, 2200);
+      window.location.href = 'https://animeshelf-collect.invalid/pack-cbz?data=' + encodeURIComponent(jsonStr);
+    };
+
     var toggleBtn = mkIconBtn('—', '收起浮窗', function() {
       collapsed = !collapsed;
       if (collapsed) {
@@ -2573,6 +2611,7 @@ fn manga_clean_collect_script() -> String {
         fwdBtn.style.display = 'none';
         refBtn.style.display = 'none';
         collectBtn.style.display = 'none';
+        packBtn.style.display = 'none';
         toggleBtn.textContent = '★ 收录';
         toggleBtn.style.width = 'auto';
         toggleBtn.style.padding = '0 10px';
@@ -2582,6 +2621,7 @@ fn manga_clean_collect_script() -> String {
         fwdBtn.style.display = 'inline-flex';
         refBtn.style.display = 'inline-flex';
         collectBtn.style.display = 'inline-flex';
+        packBtn.style.display = 'inline-flex';
         toggleBtn.textContent = '—';
         toggleBtn.style.width = '28px';
         toggleBtn.style.padding = '0';
@@ -2593,6 +2633,7 @@ fn manga_clean_collect_script() -> String {
     wrap.appendChild(fwdBtn);
     wrap.appendChild(refBtn);
     wrap.appendChild(collectBtn);
+    wrap.appendChild(packBtn);
     wrap.appendChild(toggleBtn);
     shadow.appendChild(wrap);
     (document.body || document.documentElement).appendChild(rootHost);
@@ -2610,6 +2651,653 @@ fn manga_clean_collect_script() -> String {
   }, 1500);
 })();
 "#.to_string()
+}
+
+const MANGA_CLEAN_EXT_CFG_NAME: &str = "manga_clean_ext_config.json";
+const MANGA_SYNCED_COOKIES_NAME: &str = "manga_synced_cookies.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MangaCleanExtensionConfig {
+    pub auto_sync_browser_exts: bool,
+    pub disabled_ids: Vec<String>,
+    pub extra_dirs: Vec<String>,
+}
+
+impl Default for MangaCleanExtensionConfig {
+    fn default() -> Self {
+        Self {
+            auto_sync_browser_exts: true,
+            disabled_ids: Vec::new(),
+            extra_dirs: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedBrowserExtension {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub source_browser: String,
+    pub source_path: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MangaCleanExtensionsOverview {
+    pub auto_sync_browser_exts: bool,
+    pub disabled_ids: Vec<String>,
+    pub extra_dirs: Vec<String>,
+    pub stage_dir: String,
+    pub extensions: Vec<DetectedBrowserExtension>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedMangaCookie {
+    pub name: String,
+    pub value: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub http_only: bool,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedCookieDomainSummary {
+    pub domain: String,
+    pub count: usize,
+    pub updated_at: u64,
+}
+
+fn resolve_manga_clean_webview_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = resolve_storage_dir(app)?.join("MangaCleanWebView2Data");
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建漫画纯净窗数据目录: {e}"))?;
+    Ok(dir)
+}
+
+fn resolve_manga_clean_ext_stage_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = resolve_storage_dir(app)?.join("MangaCleanExtensions");
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建纯净窗扩展暂存目录: {e}"))?;
+    Ok(dir)
+}
+
+fn read_manga_clean_ext_cfg(app: &tauri::AppHandle) -> MangaCleanExtensionConfig {
+    let Ok(dir) = resolve_storage_dir(app) else {
+        return MangaCleanExtensionConfig::default();
+    };
+    let path = dir.join(MANGA_CLEAN_EXT_CFG_NAME);
+    if let Ok(raw) = fs::read_to_string(path) {
+        if let Ok(cfg) = serde_json::from_str::<MangaCleanExtensionConfig>(&raw) {
+            return cfg;
+        }
+    }
+    MangaCleanExtensionConfig::default()
+}
+
+fn is_skipped_chromium_builtin_ext_id(id: &str) -> bool {
+    matches!(
+        id,
+        "ghbmnnjooekpmoecnnnilnnbdlolhkhi"
+            | "pkedcjkdefgpdelpbcmbmeomcjbeemfm"
+            | "nmmhkkegccagdldgiimedpiccmgmieda"
+            | "apdfllckaahabafndbhieahigkjlhalf"
+            | "aapocclcgogkmnckokdopfmhonfmgoek"
+            | "aohghmighlieiainnegkcijnfilokake"
+            | "felcaaldnbdncclmgdcncolpebgiejap"
+            | "pjkljhegncpnkpknbcohdijeoejaedia"
+            | "blpcfgokakmgnkcojhhkbfbldkacnbeo"
+            | "kmendfapggjehodndflmmgagdbamhnfd"
+            | "ahfgeienlihckogmohjhadlkjgocpleb"
+            | "mhjfbmdgcfjbbpaeojofohoefgiehjai"
+            | "neajdppkdcdipfabeoofebfddakdcjhd"
+    )
+}
+
+fn resolve_extension_localized_name(ext_root: &Path, raw_name: &str) -> String {
+    let trimmed = raw_name.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("__MSG_")
+        .and_then(|s| s.strip_suffix("__"))
+    {
+        let key_lower = inner.to_ascii_lowercase();
+        let locale_candidates = ["zh_CN", "zh-CN", "zh", "en", "en_US"];
+        for loc in locale_candidates {
+            let msg_path = ext_root.join("_locales").join(loc).join("messages.json");
+            if let Ok(bytes) = fs::read(&msg_path) {
+                if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&bytes) {
+                    for (k, v) in map {
+                        if k.to_ascii_lowercase() == key_lower {
+                            if let Some(msg) = v.get("message").and_then(|m| m.as_str()) {
+                                let clean = msg.trim();
+                                if !clean.is_empty() {
+                                    return clean.to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn parse_extension_manifest_meta(ext_root: &Path, fallback_id: &str) -> Option<(String, String)> {
+    let manifest_path = ext_root.join("manifest.json");
+    let bytes = fs::read(&manifest_path).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    // Skip browser theme packs (not code extensions)
+    if val.get("theme").is_some() {
+        return None;
+    }
+    let raw_name = val.get("name").and_then(|v| v.as_str()).unwrap_or(fallback_id);
+    let name = resolve_extension_localized_name(ext_root, raw_name);
+    let version = val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("1.0")
+        .trim()
+        .to_string();
+    Some((
+        if name.is_empty() {
+            fallback_id.to_string()
+        } else {
+            name
+        },
+        version,
+    ))
+}
+
+fn version_sort_key(ver: &str) -> Vec<u32> {
+    ver.split('.')
+        .map(|seg| seg.parse::<u32>().unwrap_or(0))
+        .collect()
+}
+
+fn discover_installed_browser_extensions() -> Vec<DetectedBrowserExtension> {
+    let mut out = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    #[cfg(target_os = "windows")]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let base = PathBuf::from(local_app_data);
+        let browsers: &[(&str, &[&str])] = &[
+            ("Microsoft Edge", &["Microsoft", "Edge", "User Data"]),
+            ("Brave 浏览器", &["BraveSoftware", "Brave-Browser", "User Data"]),
+            ("Google Chrome", &["Google", "Chrome", "User Data"]),
+        ];
+        let profiles = ["Default", "Profile 1", "Profile 2", "Profile 3", "Profile 4"];
+
+        for (browser_name, rel_parts) in browsers {
+            let mut user_data = base.clone();
+            for p in *rel_parts {
+                user_data.push(p);
+            }
+            if !user_data.is_dir() {
+                continue;
+            }
+            for prof in profiles {
+                let ext_root = user_data.join(prof).join("Extensions");
+                if !ext_root.is_dir() {
+                    continue;
+                }
+                let Ok(ext_entries) = fs::read_dir(&ext_root) else {
+                    continue;
+                };
+                for entry in ext_entries.flatten() {
+                    let ext_id_path = entry.path();
+                    if !ext_id_path.is_dir() {
+                        continue;
+                    }
+                    let ext_id = entry.file_name().to_string_lossy().to_string();
+                    if ext_id.is_empty()
+                        || is_skipped_chromium_builtin_ext_id(&ext_id)
+                        || seen_ids.contains(&ext_id)
+                    {
+                        continue;
+                    }
+                    let Ok(ver_entries) = fs::read_dir(&ext_id_path) else {
+                        continue;
+                    };
+                    let mut best_ver: Option<(Vec<u32>, PathBuf)> = None;
+                    for ve in ver_entries.flatten() {
+                        let vp = ve.path();
+                        if vp.is_dir() && vp.join("manifest.json").is_file() {
+                            let vstr = ve.file_name().to_string_lossy().to_string();
+                            let vkey = version_sort_key(&vstr);
+                            if best_ver
+                                .as_ref()
+                                .map(|(cur, _)| vkey > *cur)
+                                .unwrap_or(true)
+                            {
+                                best_ver = Some((vkey, vp));
+                            }
+                        }
+                    }
+                    if let Some((_, ver_dir)) = best_ver {
+                        if let Some((name, version)) = parse_extension_manifest_meta(&ver_dir, &ext_id) {
+                            seen_ids.insert(ext_id.clone());
+                            out.push(DetectedBrowserExtension {
+                                id: ext_id,
+                                name,
+                                version,
+                                source_browser: (*browser_name).to_string(),
+                                source_path: ver_dir.to_string_lossy().to_string(),
+                                enabled: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn copy_dir_recursive_clean(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("创建目录失败 {}: {e}", dst.display()))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("读取扩展目录失败 {}: {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == "_metadata" {
+            continue;
+        }
+        let sp = entry.path();
+        let dp = dst.join(&name);
+        if sp.is_dir() {
+            copy_dir_recursive_clean(&sp, &dp)?;
+        } else if sp.is_file() {
+            let _ = fs::copy(&sp, &dp);
+        }
+    }
+    Ok(())
+}
+
+fn sync_manga_clean_extensions_stage_dir(
+    app: &tauri::AppHandle,
+) -> (Option<PathBuf>, Vec<DetectedBrowserExtension>, MangaCleanExtensionConfig) {
+    let cfg = read_manga_clean_ext_cfg(app);
+    let mut detected = discover_installed_browser_extensions();
+    for item in &mut detected {
+        item.enabled = cfg.auto_sync_browser_exts && !cfg.disabled_ids.contains(&item.id);
+    }
+
+    for extra in &cfg.extra_dirs {
+        let ep = PathBuf::from(extra.trim());
+        if ep.is_dir() && ep.join("manifest.json").is_file() {
+            let folder_id = format!(
+                "custom_{}",
+                sanitize_asmr_segment(
+                    &ep.file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "ext".to_string()),
+                    "ext"
+                )
+            );
+            if let Some((name, version)) = parse_extension_manifest_meta(&ep, &folder_id) {
+                let enabled = !cfg.disabled_ids.contains(&folder_id);
+                detected.push(DetectedBrowserExtension {
+                    id: folder_id,
+                    name,
+                    version,
+                    source_browser: "自定义目录".to_string(),
+                    source_path: ep.to_string_lossy().to_string(),
+                    enabled,
+                });
+            }
+        }
+    }
+
+    let Ok(stage_dir) = resolve_manga_clean_ext_stage_dir(app) else {
+        return (None, detected, cfg);
+    };
+
+    let mut active_folders = std::collections::HashSet::new();
+    for ext in &detected {
+        if !ext.enabled {
+            continue;
+        }
+        let sub_name = sanitize_asmr_segment(&ext.id, "ext");
+        active_folders.insert(sub_name.clone());
+        let dst = stage_dir.join(&sub_name);
+        let marker = dst.join(".atp_ext_ver");
+        let cur_ver = fs::read_to_string(&marker).unwrap_or_default();
+        if cur_ver.trim() != ext.version || !dst.join("manifest.json").is_file() {
+            let _ = remove_dir_best_effort(&dst);
+            if copy_dir_recursive_clean(Path::new(&ext.source_path), &dst).is_ok() {
+                let _ = fs::write(&marker, ext.version.as_bytes());
+            }
+        }
+    }
+
+    if let Ok(entries) = fs::read_dir(&stage_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let fname = entry.file_name().to_string_lossy().to_string();
+                let keep_manual = !detected.iter().any(|d| sanitize_asmr_segment(&d.id, "ext") == fname)
+                    && p.join("manifest.json").is_file()
+                    && !p.join(".atp_ext_ver").exists();
+                if !active_folders.contains(&fname) && !keep_manual {
+                    let _ = remove_dir_best_effort(&p);
+                }
+            }
+        }
+    }
+
+    let mut has_any = false;
+    if let Ok(entries) = fs::read_dir(&stage_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.join("manifest.json").is_file() {
+                has_any = true;
+                break;
+            }
+        }
+    }
+
+    (if has_any { Some(stage_dir) } else { None }, detected, cfg)
+}
+
+fn load_synced_manga_cookies(app: &tauri::AppHandle) -> Vec<SyncedMangaCookie> {
+    let Ok(dir) = resolve_storage_dir(app) else {
+        return Vec::new();
+    };
+    let path = dir.join(MANGA_SYNCED_COOKIES_NAME);
+    if let Ok(raw) = fs::read_to_string(path) {
+        if let Ok(list) = serde_json::from_str::<Vec<SyncedMangaCookie>>(&raw) {
+            return list;
+        }
+    }
+    Vec::new()
+}
+
+fn save_synced_manga_cookies(app: &tauri::AppHandle, cookies: &[SyncedMangaCookie]) -> Result<(), String> {
+    let dir = resolve_storage_dir(app)?;
+    let path = dir.join(MANGA_SYNCED_COOKIES_NAME);
+    let raw = serde_json::to_string_pretty(cookies).map_err(|e| format!("序列化 Cookie 失败: {e}"))?;
+    fs::write(&path, raw.as_bytes()).map_err(|e| format!("写入 Cookie 缓存失败: {e}"))?;
+    Ok(())
+}
+
+fn merge_synced_manga_cookies(
+    app: &tauri::AppHandle,
+    incoming: Vec<SyncedMangaCookie>,
+) -> Result<usize, String> {
+    if incoming.is_empty() {
+        return Ok(0);
+    }
+    let mut existing = load_synced_manga_cookies(app);
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut added = 0usize;
+    for mut item in incoming {
+        let name = item.name.trim().to_string();
+        let domain = item.domain.trim().to_ascii_lowercase();
+        if name.is_empty() || domain.is_empty() {
+            continue;
+        }
+        item.name = name;
+        item.domain = domain;
+        if item.path.trim().is_empty() {
+            item.path = "/".to_string();
+        }
+        if item.updated_at == 0 {
+            item.updated_at = now_ts;
+        }
+        existing.retain(|c| {
+            !(c.name == item.name
+                && c.domain.trim_start_matches('.') == item.domain.trim_start_matches('.')
+                && c.path == item.path)
+        });
+        existing.push(item);
+        added += 1;
+    }
+    if added > 0 {
+        save_synced_manga_cookies(app, &existing)?;
+    }
+    Ok(added)
+}
+
+fn cookie_matches_host(cookie_domain: &str, host: &str) -> bool {
+    let d = cookie_domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    let h = host.trim().to_ascii_lowercase();
+    if d.is_empty() || h.is_empty() {
+        return false;
+    }
+    h == d || h.ends_with(&format!(".{d}")) || d.ends_with(&format!(".{h}"))
+}
+
+fn apply_synced_cookies_to_webview_window(
+    app: &tauri::AppHandle,
+    win: &tauri::WebviewWindow,
+    target_url: &str,
+) -> usize {
+    let cookies = load_synced_manga_cookies(app);
+    if cookies.is_empty() {
+        return 0;
+    }
+    let target_host = tauri::Url::parse(target_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+        .unwrap_or_default();
+
+    let mut applied = 0usize;
+    for c in cookies {
+        if c.name.trim().is_empty() {
+            continue;
+        }
+        if !target_host.is_empty() && !cookie_matches_host(&c.domain, &target_host) {
+            continue;
+        }
+        let mut ck = tauri::webview::cookie::Cookie::new(c.name, c.value);
+        let dom = c.domain.trim();
+        if !dom.is_empty() {
+            ck.set_domain(dom.to_string());
+        }
+        let path = if c.path.trim().is_empty() { "/" } else { c.path.trim() };
+        ck.set_path(path.to_string());
+        ck.set_secure(Some(c.secure));
+        ck.set_http_only(Some(c.http_only));
+        if win.set_cookie(ck).is_ok() {
+            applied += 1;
+        }
+    }
+    applied
+}
+
+#[tauri::command]
+fn cmd_list_manga_clean_extensions(app: tauri::AppHandle) -> MangaCleanExtensionsOverview {
+    let (staged, detected, cfg) = sync_manga_clean_extensions_stage_dir(&app);
+    let stage_dir_str = staged
+        .or_else(|| resolve_manga_clean_ext_stage_dir(&app).ok())
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    MangaCleanExtensionsOverview {
+        auto_sync_browser_exts: cfg.auto_sync_browser_exts,
+        disabled_ids: cfg.disabled_ids,
+        extra_dirs: cfg.extra_dirs,
+        stage_dir: stage_dir_str,
+        extensions: detected,
+    }
+}
+
+#[tauri::command]
+fn cmd_save_manga_clean_extensions_cfg(
+    app: tauri::AppHandle,
+    auto_sync_browser_exts: bool,
+    disabled_ids: Vec<String>,
+    extra_dirs: Vec<String>,
+) -> Result<MangaCleanExtensionsOverview, String> {
+    let dir = resolve_storage_dir(&app)?;
+    let cfg = MangaCleanExtensionConfig {
+        auto_sync_browser_exts,
+        disabled_ids,
+        extra_dirs,
+    };
+    let raw = serde_json::to_string_pretty(&cfg).map_err(|e| format!("保存扩展配置失败: {e}"))?;
+    fs::write(dir.join(MANGA_CLEAN_EXT_CFG_NAME), raw.as_bytes())
+        .map_err(|e| format!("写入扩展配置失败: {e}"))?;
+    Ok(cmd_list_manga_clean_extensions(app))
+}
+
+#[tauri::command]
+fn cmd_open_manga_clean_extensions_dir(app: tauri::AppHandle) -> Result<String, String> {
+    let (_, _, _) = sync_manga_clean_extensions_stage_dir(&app);
+    let dir = resolve_manga_clean_ext_stage_dir(&app)?;
+    open_path_with_os(&dir)?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn cmd_get_manga_synced_cookies_summary(app: tauri::AppHandle) -> Vec<SyncedCookieDomainSummary> {
+    let cookies = load_synced_manga_cookies(&app);
+    let mut map: std::collections::BTreeMap<String, (usize, u64)> = std::collections::BTreeMap::new();
+    for c in cookies {
+        let dom = c.domain.trim().trim_start_matches('.').to_string();
+        if dom.is_empty() {
+            continue;
+        }
+        let entry = map.entry(dom).or_insert((0, 0));
+        entry.0 += 1;
+        if c.updated_at > entry.1 {
+            entry.1 = c.updated_at;
+        }
+    }
+    map.into_iter()
+        .map(|(domain, (count, updated_at))| SyncedCookieDomainSummary {
+            domain,
+            count,
+            updated_at,
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn cmd_import_manga_cookies(
+    app: tauri::AppHandle,
+    url: String,
+    raw_cookies: String,
+) -> Result<usize, String> {
+    let parsed_url = tauri::Url::parse(url.trim()).map_err(|_| "请先填写有效的网站网址（如 https://mangadex.org）".to_string())?;
+    let host = parsed_url
+        .host_str()
+        .ok_or_else(|| "无法解析目标网站域名".to_string())?
+        .to_ascii_lowercase();
+    let trimmed = raw_cookies.trim();
+    if trimmed.is_empty() {
+        return Err("请粘贴浏览器导出的 Cookie JSON 或 Cookie 请求头字符串".to_string());
+    }
+
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let mut parsed_list: Vec<SyncedMangaCookie> = Vec::new();
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        let val: serde_json::Value =
+            serde_json::from_str(trimmed).map_err(|_| "Cookie JSON 格式无法解析".to_string())?;
+        let arr = if let Some(a) = val.as_array() {
+            a.clone()
+        } else if let Some(a) = val.get("cookies").and_then(|v| v.as_array()) {
+            a.clone()
+        } else {
+            vec![val]
+        };
+        for item in arr {
+            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let value = item.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let domain = item
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&host)
+                .to_string();
+            let path = item
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("/")
+                .to_string();
+            let secure = item.get("secure").and_then(|v| v.as_bool()).unwrap_or(true);
+            let http_only = item
+                .get("httpOnly")
+                .or_else(|| item.get("http_only"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            parsed_list.push(SyncedMangaCookie {
+                name,
+                value,
+                domain,
+                path,
+                secure,
+                http_only,
+                updated_at: now_ts,
+            });
+        }
+    } else {
+        let clean_header = trimmed
+            .strip_prefix("Cookie:")
+            .or_else(|| trimmed.strip_prefix("cookie:"))
+            .unwrap_or(trimmed);
+        for part in clean_header.split(';') {
+            let seg = part.trim();
+            if let Some((k, v)) = seg.split_once('=') {
+                let name = k.trim().to_string();
+                if !name.is_empty() {
+                    parsed_list.push(SyncedMangaCookie {
+                        name,
+                        value: v.trim().to_string(),
+                        domain: host.clone(),
+                        path: "/".to_string(),
+                        secure: true,
+                        http_only: false,
+                        updated_at: now_ts,
+                    });
+                }
+            }
+        }
+    }
+
+    if parsed_list.is_empty() {
+        return Err("未在输入内容中识别到有效的 Cookie 键值".to_string());
+    }
+
+    let saved = merge_synced_manga_cookies(&app, parsed_list)?;
+    if let Some(win) = app.get_webview_window("manga-clean-browser") {
+        let _ = apply_synced_cookies_to_webview_window(&app, &win, url.trim());
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+fn cmd_clear_manga_synced_cookies(app: tauri::AppHandle, domain: Option<String>) -> Result<(), String> {
+    let Some(dom) = domain.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return save_synced_manga_cookies(&app, &[]);
+    };
+    let clean_dom = dom.trim_start_matches('.').to_ascii_lowercase();
+    let mut cookies = load_synced_manga_cookies(&app);
+    cookies.retain(|c| c.domain.trim_start_matches('.').to_ascii_lowercase() != clean_dom);
+    save_synced_manga_cookies(&app, &cookies)
 }
 
 #[tauri::command]
@@ -2635,6 +3323,7 @@ async fn cmd_open_manga_clean_window(
 
     let label = "manga-clean-browser";
     if let Some(existing) = app.get_webview_window(label) {
+        let _ = apply_synced_cookies_to_webview_window(&app, &existing, trimmed);
         existing
             .navigate(parsed_url)
             .map_err(|e| format!("跳转漫画页面失败: {e}"))?;
@@ -2646,62 +3335,88 @@ async fn cmd_open_manga_clean_window(
     }
 
     let clean_script = manga_clean_collect_script();
-    let app_for_nav = app.clone();
-    let app_for_new_win = app.clone();
-    let label_for_new_win = label.to_string();
+    let (staged_ext_dir, _, ext_cfg) = sync_manga_clean_extensions_stage_dir(&app);
+    let clean_webview_dir = resolve_manga_clean_webview_data_dir(&app)
+        .or_else(|_| resolve_webview_data_dir(&app))
+        .ok();
 
-    let mut builder = tauri::WebviewWindowBuilder::new(
-        &app,
-        label,
-        tauri::WebviewUrl::External(parsed_url),
-    )
-    .title(&win_title)
-    .inner_size(1240.0, 820.0)
-    .min_inner_size(640.0, 480.0)
-    .center()
-    .initialization_script(&clean_script)
-    .on_navigation(move |nav_url| {
-        if nav_url.host_str() == Some("animeshelf-collect.invalid") {
-            if let Some(query) = nav_url.query() {
-                for pair in query.split('&') {
-                    if let Some(raw_data) = pair.strip_prefix("data=") {
-                        let decoded = percent_decode_utf8(raw_data);
-                        if let Ok(payload) = serde_json::from_str::<MangaCleanWindowCollect>(&decoded) {
-                            if let Ok(mut guard) = pending_manga_collects_queue().lock() {
-                                guard.push(payload.clone());
+    let build_clean_win = |with_exts: bool| -> Result<tauri::WebviewWindow, tauri::Error> {
+        let app_for_nav = app.clone();
+        let app_for_new_win = app.clone();
+        let label_for_new_win = label.to_string();
+
+        let mut builder = tauri::WebviewWindowBuilder::new(
+            &app,
+            label,
+            tauri::WebviewUrl::External(parsed_url.clone()),
+        )
+        .title(&win_title)
+        .inner_size(1240.0, 820.0)
+        .min_inner_size(640.0, 480.0)
+        .center()
+        .initialization_script(&clean_script)
+        .on_navigation(move |nav_url| {
+            if nav_url.host_str() == Some("animeshelf-collect.invalid") {
+                if let Some(query) = nav_url.query() {
+                    let is_pack = nav_url.path().contains("pack-cbz");
+                    for pair in query.split('&') {
+                        if let Some(raw_data) = pair.strip_prefix("data=") {
+                            let decoded = percent_decode_utf8(raw_data);
+                            if is_pack {
+                                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&decoded) {
+                                    let _ = app_for_nav.emit_to("main", "manga-clean-window-pack", &val);
+                                }
+                            } else if let Ok(payload) = serde_json::from_str::<MangaCleanWindowCollect>(&decoded) {
+                                if let Ok(mut guard) = pending_manga_collects_queue().lock() {
+                                    guard.push(payload.clone());
+                                }
+                                let _ = app_for_nav.emit_to("main", "manga-clean-window-collect", &payload);
                             }
-                            let _ = app_for_nav.emit_to("main", "manga-clean-window-collect", &payload);
+                            break;
                         }
-                        break;
                     }
                 }
+                return false;
             }
-            return false;
-        }
-        true
-    })
-    .on_new_window(move |new_url, _features| {
-        let s = new_url.as_str();
-        if s.starts_with("http://") || s.starts_with("https://") {
-            let app_c = app_for_new_win.clone();
-            let lbl = label_for_new_win.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Some(win) = app_c.get_webview_window(&lbl) {
-                    let _ = win.navigate(new_url);
-                }
-            });
-        }
-        tauri::webview::NewWindowResponse::Deny
-    })
-    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0");
+            true
+        })
+        .on_new_window(move |new_url, _features| {
+            let s = new_url.as_str();
+            if s.starts_with("http://") || s.starts_with("https://") {
+                let app_c = app_for_new_win.clone();
+                let lbl = label_for_new_win.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(win) = app_c.get_webview_window(&lbl) {
+                        let _ = win.navigate(new_url);
+                    }
+                });
+            }
+            tauri::webview::NewWindowResponse::Deny
+        })
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0")
+        .browser_extensions_enabled(with_exts);
 
-    if let Ok(webview_dir) = resolve_webview_data_dir(&app) {
-        builder = builder.data_directory(webview_dir);
+        if with_exts {
+            if let Some(ext_dir) = &staged_ext_dir {
+                builder = builder.extensions_path(ext_dir);
+            }
+        }
+        if let Some(wdir) = &clean_webview_dir {
+            builder = builder.data_directory(wdir.clone());
+        }
+        builder.build()
+    };
+
+    let want_exts = ext_cfg.auto_sync_browser_exts || staged_ext_dir.is_some();
+    let win = match build_clean_win(want_exts) {
+        Ok(w) => w,
+        Err(_) => build_clean_win(false).map_err(|e| format!("创建纯漫画纯净窗口失败: {e}"))?,
+    };
+
+    let injected = apply_synced_cookies_to_webview_window(&app, &win, trimmed);
+    if injected > 0 {
+        let _ = win.navigate(parsed_url);
     }
-
-    builder
-        .build()
-        .map_err(|e| format!("创建纯漫画纯净窗口失败: {e}"))?;
 
     Ok(())
 }
@@ -2856,6 +3571,86 @@ mod manga_collect_bridge {
                 "200 OK",
                 "application/json; charset=utf-8",
                 br#"{"ok":true}"#,
+            );
+            return;
+        }
+
+        if method == "POST" && path_only == "/sync-cookies" {
+            if content_len == 0 || content_len > 1024 * 1024 {
+                write_cors_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"ok":false,"error":"invalid cookie payload size"}"#,
+                );
+                return;
+            }
+            let mut buf = vec![0u8; content_len];
+            if reader.read_exact(&mut buf).is_err() {
+                write_cors_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"ok":false,"error":"incomplete body"}"#,
+                );
+                return;
+            }
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf) else {
+                write_cors_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"ok":false,"error":"invalid json"}"#,
+                );
+                return;
+            };
+            let target_url = val.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let raw_arr = val
+                .get("cookies")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let now_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut parsed: Vec<super::SyncedMangaCookie> = Vec::new();
+            for item in raw_arr {
+                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let value = item.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let domain = item.get("domain").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                if name.is_empty() || domain.is_empty() {
+                    continue;
+                }
+                parsed.push(super::SyncedMangaCookie {
+                    name,
+                    value,
+                    domain,
+                    path: item.get("path").and_then(|v| v.as_str()).unwrap_or("/").to_string(),
+                    secure: item.get("secure").and_then(|v| v.as_bool()).unwrap_or(false),
+                    http_only: item
+                        .get("httpOnly")
+                        .or_else(|| item.get("http_only"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    updated_at: now_ts,
+                });
+            }
+            let saved = super::merge_synced_manga_cookies(app, parsed).unwrap_or(0);
+            if let Some(win) = tauri::Manager::get_webview_window(app, "manga-clean-browser") {
+                let _ = super::apply_synced_cookies_to_webview_window(app, &win, &target_url);
+            }
+            let _ = app.emit_to(
+                "main",
+                "manga-clean-cookies-synced",
+                serde_json::json!({ "url": target_url, "saved": saved }),
+            );
+            let body = format!(r#"{{"ok":true,"saved":{saved}}}"#);
+            write_cors_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
             );
             return;
         }
@@ -3944,16 +4739,20 @@ async fn cmd_prepare_clean_window_extension(
 
     let manifest_json = r##"{
   "manifest_version": 3,
-  "name": "追番看板纯净窗助手（防跳出+一键收录打包）",
-  "version": "1.2.0",
-  "description": "在使用主浏览器插件和登录态打开纯净播放/阅读窗时，将外跳链接留在当前纯净窗内，并在纯漫画窗右下角提供「一键收录」与「打包本页为CBZ」悬浮栏（不影响普通标签页）。",
-  "permissions": ["tabs", "webNavigation"],
+  "name": "追番看板纯净窗助手（防跳出+一键收录+登录态同步）",
+  "version": "1.3.0",
+  "description": "可将浏览器的网站登录态 (Cookies) 一键同步到追番看板漫画纯净窗，并在浏览器纯净窗中防跳出、一键收录及打包CBZ。",
+  "permissions": ["tabs", "webNavigation", "cookies"],
   "host_permissions": [
     "http://127.0.0.1/*",
     "http://localhost/*",
     "http://*/*",
     "https://*/*"
   ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "追番看板纯净窗 · 同步登录态与收录"
+  },
   "background": {
     "service_worker": "background.js"
   },
@@ -4073,6 +4872,60 @@ async function fetchImageAsBase64(url) {{
   }}
 }}
 
+async function collectTabCookiesForApp(url) {{
+  if (!isHttpUrl(url) || !chrome.cookies) return [];
+  const all = [];
+  const seen = new Set();
+  const pushList = (list) => {{
+    if (!Array.isArray(list)) return;
+    for (const c of list) {{
+      if (!c || !c.name) continue;
+      const key = `${{c.domain}}|${{c.path}}|${{c.name}}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      all.push({{
+        name: c.name,
+        value: c.value || '',
+        domain: c.domain || '',
+        path: c.path || '/',
+        secure: Boolean(c.secure),
+        httpOnly: Boolean(c.httpOnly)
+      }});
+    }}
+  }};
+  try {{
+    pushList(await chrome.cookies.getAll({{ url }}));
+    const host = new URL(url).hostname;
+    const parts = host.split('.');
+    const rootDomain = parts.length >= 2 ? parts.slice(-2).join('.') : host;
+    pushList(await chrome.cookies.getAll({{ domain: rootDomain }}));
+  }} catch (_) {{}}
+  return all;
+}}
+
+async function syncCookiesToApp(url) {{
+  const cookies = await collectTabCookiesForApp(url);
+  if (!cookies.length) return {{ ok: false, saved: 0, error: '当前网站无可读 Cookie' }};
+  let lastErr = '未连接到追番养肥看板桌面端';
+  for (const port of BRIDGE_PORTS) {{
+    try {{
+      const res = await fetch(`http://127.0.0.1:${{port}}/sync-cookies`, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ url, cookies }}),
+      }});
+      if (res.ok) {{
+        const data = await res.json().catch(() => ({{ ok: true, saved: cookies.length }}));
+        if (data && data.ok !== false) return {{ ok: true, saved: data.saved || cookies.length }};
+      }}
+      lastErr = `HTTP ${{res.status}}`;
+    }} catch (e) {{
+      lastErr = String(e || lastErr);
+    }}
+  }}
+  return {{ ok: false, saved: 0, error: lastErr }};
+}}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {{
   if (msg && msg.type === 'CHECK_APP_WINDOW') {{
     const winId = sender && sender.tab ? sender.tab.windowId : undefined;
@@ -4087,9 +4940,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {{
     return true;
   }}
   if (msg && msg.type === 'COLLECT_MANGA_WORK' && msg.payload) {{
+    const targetUrl = msg.payload.url || (sender && sender.tab ? sender.tab.url : '');
+    if (targetUrl) syncCookiesToApp(targetUrl).catch(() => {{}});
     postCollectToApp(msg.payload)
       .then((r) => sendResponse(r))
       .catch((e) => sendResponse({{ ok: false, error: String(e) }}));
+    return true;
+  }}
+  if (msg && msg.type === 'SYNC_TAB_COOKIES' && msg.url) {{
+    syncCookiesToApp(msg.url)
+      .then((r) => sendResponse(r))
+      .catch((e) => sendResponse({{ ok: false, saved: 0, error: String(e) }}));
     return true;
   }}
   if (msg && msg.type === 'FETCH_IMAGE_BASE64' && msg.url) {{
@@ -4670,6 +5531,80 @@ chrome.tabs.onRemoved.addListener((tabId) => {{
 })();
 "##;
 
+    let popup_html = r##"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<style>
+  body { width: 290px; margin: 0; padding: 12px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 12px; color: #18181b; background: #fff; }
+  h3 { margin: 0 0 8px; font-size: 13px; display: flex; align-items: center; gap: 6px; }
+  .host { font-size: 11px; color: #71717a; margin-bottom: 10px; word-break: break-all; background: #f4f4f5; padding: 6px 8px; border-radius: 8px; }
+  button { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid #e4e4e7; background: #fff; color: #18181b; font-weight: 600; font-size: 12px; cursor: pointer; margin-bottom: 6px; }
+  button.primary { background: linear-gradient(135deg, #ec4899, #f43f5e); color: #fff; border: none; }
+  button:hover { opacity: 0.92; }
+  #status { font-size: 11px; min-height: 16px; color: #059669; margin-top: 4px; }
+</style>
+</head>
+<body>
+  <h3>追番看板 · 纯净窗助手</h3>
+  <div id="site" class="host">正在读取当前标签页…</div>
+  <button id="syncBtn" class="primary">同步当前网站登录态到软件纯净窗</button>
+  <button id="collectBtn">★ 一键收录当前网页到纯漫画</button>
+  <div id="status"></div>
+  <script src="popup.js"></script>
+</body>
+</html>
+"##;
+
+    let popup_js = r##"(async function() {
+  const siteEl = document.getElementById('site');
+  const syncBtn = document.getElementById('syncBtn');
+  const collectBtn = document.getElementById('collectBtn');
+  const statusEl = document.getElementById('status');
+
+  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  const tab = tabs && tabs[0];
+  if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+    siteEl.textContent = '请先切换到已登录的 http/https 漫画网页标签页';
+    syncBtn.disabled = true;
+    collectBtn.disabled = true;
+    return;
+  }
+  siteEl.textContent = tab.url;
+
+  syncBtn.onclick = function() {
+    statusEl.style.color = '#52525b';
+    statusEl.textContent = '正在同步登录 Cookie…';
+    chrome.runtime.sendMessage({ type: 'SYNC_TAB_COOKIES', url: tab.url }, function(res) {
+      if (res && res.ok) {
+        statusEl.style.color = '#059669';
+        statusEl.textContent = '✓ 已同步 ' + (res.saved || 0) + ' 条登录态到软件纯净窗！';
+      } else {
+        statusEl.style.color = '#e11d48';
+        statusEl.textContent = '同步失败：' + ((res && res.error) || '请确认桌面端已启动');
+      }
+    });
+  };
+
+  collectBtn.onclick = function() {
+    statusEl.style.color = '#52525b';
+    statusEl.textContent = '正在收录…';
+    chrome.runtime.sendMessage({
+      type: 'COLLECT_MANGA_WORK',
+      payload: { url: tab.url, title: tab.title || '' }
+    }, function(res) {
+      if (res && res.ok) {
+        statusEl.style.color = '#059669';
+        statusEl.textContent = '✓ 已收录到软件纯漫画板块！';
+      } else {
+        statusEl.style.color = '#e11d48';
+        statusEl.textContent = '收录失败：' + ((res && res.error) || '请确认桌面端已启动');
+      }
+    });
+  };
+})();
+"##;
+
     fs::write(ext_dir.join("manifest.json"), manifest_json.as_bytes())
         .map_err(|e| format!("写入 manifest.json 失败: {e}"))?;
     fs::write(ext_dir.join("background.js"), background_js.as_bytes())
@@ -4678,6 +5613,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {{
         .map_err(|e| format!("写入 content_bridge.js 失败: {e}"))?;
     fs::write(ext_dir.join("content.js"), content_js.as_bytes())
         .map_err(|e| format!("写入 content.js 失败: {e}"))?;
+    fs::write(ext_dir.join("popup.html"), popup_html.as_bytes())
+        .map_err(|e| format!("写入 popup.html 失败: {e}"))?;
+    fs::write(ext_dir.join("popup.js"), popup_js.as_bytes())
+        .map_err(|e| format!("写入 popup.js 失败: {e}"))?;
 
     if open_dir.unwrap_or(true) {
         open_path_with_os(&ext_dir)?;
@@ -9089,6 +10028,12 @@ pub fn run() {
             cmd_open_manga_clean_window,
             cmd_take_pending_manga_clean_collects,
             cmd_get_manga_collect_bridge_port,
+            cmd_list_manga_clean_extensions,
+            cmd_save_manga_clean_extensions_cfg,
+            cmd_open_manga_clean_extensions_dir,
+            cmd_get_manga_synced_cookies_summary,
+            cmd_import_manga_cookies,
+            cmd_clear_manga_synced_cookies,
             cmd_open_in_browser,
             cmd_prepare_clean_window_extension,
             cmd_open_local_target,

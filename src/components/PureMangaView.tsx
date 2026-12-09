@@ -13,6 +13,7 @@ import {
   FolderOpen,
   Globe,
   Image as ImageIcon,
+  KeyRound,
   Link2,
   Loader2,
   MoveVertical,
@@ -23,6 +24,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Star,
@@ -46,9 +48,7 @@ import {
   saveLocalCoverFromDataUrl,
 } from '../utils/coverStorage';
 import {
-  buildCleanWindowUserscript,
   downloadBlobFile,
-  downloadTextFile,
   getTauriInvoke,
   isLocalPath,
   openExternalOrLocalLink,
@@ -162,6 +162,35 @@ interface MangaDownloadSaveResult {
   bytes: number;
   savedCount: number;
   failedCount: number;
+}
+
+interface DetectedBrowserExtension {
+  id: string;
+  name: string;
+  version: string;
+  sourceBrowser: string;
+  sourcePath: string;
+  enabled: boolean;
+}
+
+interface MangaCleanExtensionsOverview {
+  autoSyncBrowserExts: boolean;
+  disabledIds: string[];
+  extraDirs: string[];
+  stageDir: string;
+  extensions: DetectedBrowserExtension[];
+}
+
+interface SyncedCookieDomainSummary {
+  domain: string;
+  count: number;
+  updatedAt: number;
+}
+
+interface MangaCleanPackPayload {
+  url?: string;
+  title?: string;
+  urls?: string[];
 }
 
 const STATUS_OPTIONS: PureMangaStatus[] = ['想看', '追更中', '养肥中', '已看完', '搁置'];
@@ -1040,14 +1069,26 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
   const [siteHistory, setSiteHistory] = useState<
     Array<{ url: string; page: number; keyword: string; order: string }>
   >([]);
-  const [collectingWorkKeys, setCollectingWorkKeys] = useState<Set<string>>(() => new Set());
+  const collectingWorkKeysState = useState<Set<string>>(() => new Set());
+  const collectingWorkKeys = collectingWorkKeysState[0];
+  const setCollectingWorkKeys = collectingWorkKeysState[1];
   const siteBrowseSeqRef = useRef(0);
   const cleanCollectHandlerRef = useRef<(payload: MangaCleanWindowCollectPayload) => Promise<void>>(async () => {});
+  const cleanPackHandlerRef = useRef<(payload: MangaCleanPackPayload) => void>(() => {});
+  const refreshCookiesHandlerRef = useRef<(savedCount?: number) => Promise<void>>(async () => {});
 
-  // Browser-profile clean window extension helper modal
+  // Built-in manga clean window: browser extensions & synced login state (cookies)
   const [cleanExtHelperOpen, setCleanExtHelperOpen] = useState(false);
   const [cleanExtDir, setCleanExtDir] = useState('');
   const [cleanExtPreparing, setCleanExtPreparing] = useState(false);
+  const [cleanHelperTab, setCleanHelperTab] = useState<'extensions' | 'cookies'>('extensions');
+  const [extOverview, setExtOverview] = useState<MangaCleanExtensionsOverview | null>(null);
+  const [extLoading, setExtLoading] = useState(false);
+  const [extSaving, setExtSaving] = useState(false);
+  const [syncedCookiesSummary, setSyncedCookiesSummary] = useState<SyncedCookieDomainSummary[]>([]);
+  const [cookieImportUrl, setCookieImportUrl] = useState('');
+  const [cookieImportRaw, setCookieImportRaw] = useState('');
+  const [cookieImporting, setCookieImporting] = useState(false);
 
   // Local manga CBZ/ZIP package downloader modal
   const [downloadTarget, setDownloadTarget] = useState<PureMangaItem | null>(null);
@@ -1075,9 +1116,81 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
   const isTauriEnv = Boolean(getTauriInvoke());
 
   useEffect(() => {
-    return subscribeMangaCleanWindowCollect(async (payload) => {
+    const unsubCollect = subscribeMangaCleanWindowCollect(async (payload) => {
       await cleanCollectHandlerRef.current(payload);
     });
+
+    const invoke = getTauriInvoke();
+    const win = window as unknown as {
+      __TAURI__?: {
+        event?: {
+          listen?: (event: string, cb: (ev: { payload?: unknown }) => void) => Promise<() => void>;
+        };
+      };
+    };
+    const listenApi = win.__TAURI__?.event?.listen;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+
+    if (invoke && listenApi) {
+      void listenApi('manga-clean-window-pack', (ev) => {
+        if (!disposed && ev.payload && typeof ev.payload === 'object') {
+          cleanPackHandlerRef.current(ev.payload as MangaCleanPackPayload);
+        }
+      })
+        .then((u) => {
+          if (disposed) u();
+          else unlisteners.push(u);
+        })
+        .catch(() => {});
+
+      void listenApi('manga-clean-cookies-synced', (ev) => {
+        if (!disposed) {
+          const p = (ev.payload || {}) as { saved?: number };
+          void refreshCookiesHandlerRef.current(p.saved);
+        }
+      })
+        .then((u) => {
+          if (disposed) u();
+          else unlisteners.push(u);
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      disposed = true;
+      unsubCollect();
+      for (const u of unlisteners) {
+        try {
+          u();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [ov, cookies] = await Promise.all([
+          invoke('cmd_list_manga_clean_extensions') as Promise<MangaCleanExtensionsOverview>,
+          invoke('cmd_get_manga_synced_cookies_summary') as Promise<SyncedCookieDomainSummary[]>,
+        ]);
+        if (!cancelled) {
+          if (ov) setExtOverview(ov);
+          if (Array.isArray(cookies)) setSyncedCookiesSummary(cookies);
+        }
+      } catch {
+        // ignore startup check failure
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const refreshCachedCoverIds = async () => {
@@ -1685,12 +1798,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
       return;
     }
     if (getTauriInvoke()) {
-      void openTauriBrowserWindow(
-        href,
-        onToast,
-        { appMode: true, isolateCleanProfile: false },
-        '阅读'
-      ).then((ok) => {
+      void openTauriMangaCleanWindow(href, getHostLabel(href) || '漫画阅读', onToast).then((ok) => {
         if (!ok) {
           openExternalOrLocalLink(href, localOpenMode, openerCfg, onToast);
         }
@@ -1827,6 +1935,176 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
     }
   };
 
+  const loadCleanWindowEnvStatus = async () => {
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    setExtLoading(true);
+    try {
+      const [ov, cookies] = await Promise.all([
+        invoke('cmd_list_manga_clean_extensions') as Promise<MangaCleanExtensionsOverview>,
+        invoke('cmd_get_manga_synced_cookies_summary') as Promise<SyncedCookieDomainSummary[]>,
+      ]);
+      if (ov) setExtOverview(ov);
+      if (Array.isArray(cookies)) setSyncedCookiesSummary(cookies);
+      if (!cookieImportUrl.trim()) {
+        setCookieImportUrl(savedSites[0]?.url || 'https://mangadex.org');
+      }
+    } catch (err) {
+      onToast(`读取纯净窗扩展与登录态失败：${String(err)}`);
+    } finally {
+      setExtLoading(false);
+    }
+  };
+
+  refreshCookiesHandlerRef.current = async (savedCount?: number) => {
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    try {
+      const cookies = (await invoke('cmd_get_manga_synced_cookies_summary')) as SyncedCookieDomainSummary[];
+      if (Array.isArray(cookies)) setSyncedCookiesSummary(cookies);
+      if (typeof savedCount === 'number' && savedCount > 0) {
+        onToast(`已从浏览器同步 ${savedCount} 条网站登录态 Cookie 到软件纯净窗`);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSaveCleanExtensionsConfig = async (
+    autoSyncBrowserExts: boolean,
+    disabledIds: string[],
+    extraDirs: string[]
+  ) => {
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    setExtSaving(true);
+    try {
+      const ov = (await invoke('cmd_save_manga_clean_extensions_cfg', {
+        autoSyncBrowserExts,
+        disabledIds,
+        extraDirs,
+      })) as MangaCleanExtensionsOverview;
+      setExtOverview(ov);
+      onToast('已更新纯净窗浏览器插件同步设置（新开纯净窗立即生效）');
+    } catch (err) {
+      onToast(`保存扩展配置失败：${String(err)}`);
+    } finally {
+      setExtSaving(false);
+    }
+  };
+
+  const handleToggleBrowserExt = (extId: string) => {
+    if (!extOverview || extSaving) return;
+    const isDisabled = extOverview.disabledIds.includes(extId);
+    const nextDisabled = isDisabled
+      ? extOverview.disabledIds.filter((id) => id !== extId)
+      : [...extOverview.disabledIds, extId];
+    void handleSaveCleanExtensionsConfig(
+      extOverview.autoSyncBrowserExts,
+      nextDisabled,
+      extOverview.extraDirs
+    );
+  };
+
+  const handleAddCustomExtDir = async () => {
+    if (!extOverview) return;
+    const win = window as unknown as {
+      __TAURI__?: {
+        dialog?: {
+          open?: (opts: { directory?: boolean; multiple?: boolean; title?: string }) => Promise<string | string[] | null>;
+        };
+      };
+    };
+    const openDlg = win.__TAURI__?.dialog?.open;
+    if (!openDlg) {
+      onToast('当前环境不支持目录选择对话框');
+      return;
+    }
+    try {
+      const picked = await openDlg({
+        directory: true,
+        multiple: false,
+        title: '选择已解压浏览器扩展目录（包含 manifest.json）',
+      });
+      if (typeof picked === 'string' && picked.trim()) {
+        const cleanDir = picked.trim();
+        if (extOverview.extraDirs.includes(cleanDir)) {
+          onToast('该扩展目录已在列表中');
+          return;
+        }
+        await handleSaveCleanExtensionsConfig(
+          extOverview.autoSyncBrowserExts,
+          extOverview.disabledIds,
+          [...extOverview.extraDirs, cleanDir]
+        );
+      }
+    } catch (err) {
+      onToast(`选择扩展目录失败：${String(err)}`);
+    }
+  };
+
+  const handleRemoveCustomExtDir = (sourcePath: string) => {
+    if (!extOverview || extSaving) return;
+    const nextExtras = extOverview.extraDirs.filter((d) => d.trim() !== sourcePath.trim());
+    void handleSaveCleanExtensionsConfig(
+      extOverview.autoSyncBrowserExts,
+      extOverview.disabledIds,
+      nextExtras
+    );
+  };
+
+  const handleOpenExtStageDir = async () => {
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    try {
+      await invoke('cmd_open_manga_clean_extensions_dir');
+    } catch (err) {
+      onToast(`打开扩展暂存目录失败：${String(err)}`);
+    }
+  };
+
+  const handleImportMangaCookies = async () => {
+    const invoke = getTauriInvoke();
+    if (!invoke || cookieImporting) return;
+    const targetUrl = normalizeInputHttpUrl(cookieImportUrl);
+    if (!targetUrl) {
+      onToast('请先填写目标网站网址（如 https://mangadex.org）');
+      return;
+    }
+    if (!cookieImportRaw.trim()) {
+      onToast('请粘贴浏览器导出的 Cookie JSON 或 Cookie 请求头');
+      return;
+    }
+    setCookieImporting(true);
+    try {
+      const count = (await invoke('cmd_import_manga_cookies', {
+        url: targetUrl,
+        rawCookies: cookieImportRaw.trim(),
+      })) as number;
+      setCookieImportRaw('');
+      const cookies = (await invoke('cmd_get_manga_synced_cookies_summary')) as SyncedCookieDomainSummary[];
+      if (Array.isArray(cookies)) setSyncedCookiesSummary(cookies);
+      onToast(`已写入 ${count} 条登录 Cookie，将在漫画纯净窗自动生效`);
+    } catch (err) {
+      onToast(`导入登录 Cookie 失败：${String(err)}`);
+    } finally {
+      setCookieImporting(false);
+    }
+  };
+
+  const handleClearSyncedCookies = async (domain?: string) => {
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    try {
+      await invoke('cmd_clear_manga_synced_cookies', { domain: domain || null });
+      const cookies = (await invoke('cmd_get_manga_synced_cookies_summary')) as SyncedCookieDomainSummary[];
+      if (Array.isArray(cookies)) setSyncedCookiesSummary(cookies);
+      onToast(domain ? `已清除 ${domain} 的同步登录态` : '已清空所有已同步的浏览器登录 Cookie');
+    } catch (err) {
+      onToast(`清除登录态失败：${String(err)}`);
+    }
+  };
+
   const handlePrepareCleanWindowExtension = async (openDir = true) => {
     const invoke = getTauriInvoke();
     if (!invoke) return;
@@ -1834,13 +2112,11 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
     try {
       const dir = (await invoke('cmd_prepare_clean_window_extension', { openDir })) as string;
       setCleanExtDir(dir || '');
-      onToast(
-        openDir
-          ? '已生成纯净窗扩展（含一键收录与打包CBZ）并打开文件夹'
-          : '已更新本地纯净窗扩展目录'
-      );
+      if (openDir) {
+        onToast('已生成同步扩展文件夹并打开目录，可拖入 Edge / Chrome 开发者模式一键同步登录态');
+      }
     } catch (err) {
-      onToast(`生成纯净窗扩展失败：${String(err)}`);
+      onToast(`生成同步扩展失败：${String(err)}`);
     } finally {
       setCleanExtPreparing(false);
     }
@@ -1857,17 +2133,21 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
 
   const handleOpenSavedSite = (site: MangaSiteBookmark) => {
     if (isTauriEnv) {
-      void openTauriBrowserWindow(
-        site.url,
-        onToast,
-        { appMode: true, isolateCleanProfile: false },
-        `「${site.name}」纯净窗`
-      ).then((ok) => {
+      void openTauriMangaCleanWindow(site.url, site.name, onToast).then((ok) => {
         if (ok) return;
-        void openTauriMangaCleanWindow(site.url, site.name, onToast).then((fallbackOk) => {
-          if (fallbackOk) return;
-          setActiveSiteId(site.id);
-          setSiteBrowserOpen(true);
+        setActiveSiteId(site.id);
+        setSiteBrowserOpen(true);
+        setSiteHistory([]);
+        setSiteKeywordInput('');
+        setSiteAppliedKeyword('');
+        setSiteOrder('latestUploadedChapter');
+        setSiteData(null);
+        void fetchMangaSiteBrowse({
+          url: site.url,
+          page: 1,
+          keyword: '',
+          order: 'latestUploadedChapter',
+          pushHistory: false,
         });
       });
       return;
@@ -2530,6 +2810,60 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
     }
   };
 
+  cleanPackHandlerRef.current = (payload: MangaCleanPackPayload) => {
+    const rawUrl = normalizeInputHttpUrl(payload.url || '');
+    if (!rawUrl) return;
+    const urlKey = normalizeMangaSiteCompareKey(rawUrl);
+    const titleLower = (payload.title || '').trim().toLowerCase();
+    const matched = items.find((it) => {
+      if (urlKey && it.url && normalizeMangaSiteCompareKey(it.url) === urlKey) return true;
+      if (urlKey && (it.links || []).some((lk) => lk.url && normalizeMangaSiteCompareKey(lk.url) === urlKey)) {
+        return true;
+      }
+      if (titleLower && it.title.trim().toLowerCase() === titleLower) return true;
+      return false;
+    });
+
+    const targetItem: PureMangaItem = matched || {
+      id: `pm-pack-${Date.now()}`,
+      url: rawUrl,
+      links: [],
+      title: (payload.title || '').trim() || getHostLabel(rawUrl) || '未命名漫画',
+      coverUrl: '',
+      siteName: getHostLabel(rawUrl),
+      description: '',
+      status: '想看',
+      unit: '话',
+      watched: 0,
+      total: 1,
+      tags: [],
+      note: '',
+      favorite: false,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    const imgUrls = Array.isArray(payload.urls)
+      ? payload.urls.filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u))
+      : [];
+
+    setDownloadTarget(targetItem);
+    setDlUrl(rawUrl);
+    setDlTitle((payload.title || targetItem.title || '未命名漫画').trim());
+    setDlInspectData(null);
+    setDlInspectError(null);
+    setDlSelectedChapterIds([]);
+    setDlManualUrlsText(imgUrls.join('\n'));
+    setDlProgress(null);
+    setDlResult(null);
+
+    if (imgUrls.length > 0) {
+      onToast(`已从纯净窗提取 ${imgUrls.length} 张漫画页图，可直接点击「开始打包下载」`);
+    } else {
+      void inspectMangaForDownload(rawUrl);
+    }
+  };
+
   const handleFillDraftFromSiteWork = (work: MangaSiteWorkPreview) => {
     setSiteBrowserOpen(false);
     setUrlInput(work.url || '');
@@ -2691,7 +3025,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
         <div className="flex items-center gap-1.5 flex-wrap pt-0.5 text-xs">
           <span className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 mr-0.5">
             <Compass className="w-3.5 h-3.5 text-pink-600" />
-            <span>常用网站{isTauriEnv ? '（浏览器纯净窗 · 沿用插件与登录态）' : ''}:</span>
+            <span>常用网站{isTauriEnv ? '（纯净窗 · 自动沿用插件与登录态）' : ''}:</span>
           </span>
 
           {savedSites.map((site) => (
@@ -2705,7 +3039,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                 className="inline-flex items-center gap-1.5 pl-2.5 pr-2 py-1 text-[11px] font-medium text-zinc-700 hover:text-pink-700"
                 title={
                   isTauriEnv
-                    ? `用主浏览器纯净窗打开 ${site.name}（${site.url}），保留浏览器插件与登录状态`
+                    ? `在软件漫画纯净窗口打开 ${site.name}（${site.url}），自动加载浏览器插件与同步登录态，支持一键收录与打包CBZ`
                     : `站内打开 ${site.name}（${site.url}）浏览作品`
                 }
               >
@@ -2737,13 +3071,19 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
               type="button"
               onClick={() => {
                 setCleanExtHelperOpen(true);
+                void loadCleanWindowEnvStatus();
                 void handlePrepareCleanWindowExtension(false);
               }}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 bg-white hover:border-pink-300 hover:bg-pink-50/50 text-[11px] font-medium text-zinc-600 hover:text-pink-700 transition-colors"
-              title="配置主浏览器纯净窗扩展：防新标签跳出 + 一键收录到纯漫画 + 打包本页为CBZ"
+              title="管理软件漫画纯净窗的浏览器插件继承与 Cookie 登录态同步"
             >
               <Puzzle className="w-3 h-3 text-pink-600" />
-              <span>纯净窗插件助手</span>
+              <span>插件与登录态同步</span>
+              {(extOverview || syncedCookiesSummary.length > 0) && (
+                <span className="font-mono-num text-[10px] text-zinc-400">
+                  ({extOverview ? extOverview.extensions.filter((e) => e.enabled).length : 0}插件/{syncedCookiesSummary.length}站点)
+                </span>
+              )}
             </button>
           )}
         </div>
@@ -4404,18 +4744,17 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                     type="button"
                     onClick={() => {
                       setSiteBrowserOpen(false);
-                      void openTauriBrowserWindow(
+                      void openTauriMangaCleanWindow(
                         siteAddressInput,
-                        onToast,
-                        { appMode: true, isolateCleanProfile: false },
-                        '纯净窗'
+                        siteData?.siteName || '漫画站点',
+                        onToast
                       );
                     }}
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-xs font-medium shrink-0"
-                    title="使用主浏览器纯净窗打开当前网站（沿用浏览器插件与登录态）"
+                    title="在软件内置漫画纯净窗口打开（自动沿用浏览器插件与同步登录态）"
                   >
                     <Globe className="w-3.5 h-3.5" />
-                    <span>浏览器纯净窗</span>
+                    <span>纯净窗打开</span>
                   </button>
                 )}
 
@@ -4700,21 +5039,21 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
         </div>
       )}
 
-      {/* Browser-Profile Clean Window Extension Helper Modal */}
+      {/* Built-in Manga Clean Window: Browser Extensions & Login State Sync Modal */}
       {cleanExtHelperOpen && (
         <div
           className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[1px] flex items-center justify-center p-4"
           onClick={() => setCleanExtHelperOpen(false)}
         >
           <div
-            className="bg-white border border-zinc-200 rounded-2xl w-full max-w-xl shadow-2xl overflow-hidden"
+            className="bg-white border border-zinc-200 rounded-2xl w-full max-w-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-3.5 border-b border-zinc-200 flex items-center justify-between">
-              <span className="inline-flex items-center gap-2 font-semibold text-sm text-zinc-900">
+            <div className="px-5 py-3.5 border-b border-zinc-200 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 font-semibold text-sm text-zinc-900">
                 <Puzzle className="w-4 h-4 text-pink-600" />
-                <span>浏览器纯净窗插件助手（保留插件与登录态）</span>
-              </span>
+                <span>漫画纯净窗 · 浏览器插件与登录态同步</span>
+              </div>
               <button
                 type="button"
                 onClick={() => setCleanExtHelperOpen(false)}
@@ -4724,113 +5063,358 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
               </button>
             </div>
 
-            <div className="p-5 space-y-4 text-xs text-zinc-700 max-h-[80vh] overflow-y-auto">
-              <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 text-emerald-900 leading-relaxed">
-                <strong>已默认启用浏览器原生纯净窗：</strong> 点击常用网站或漫画卡片链接时，会直接以你主浏览器的{' '}
-                <code className="px-1 py-0.5 rounded bg-white/80 font-mono text-[11px]">--app</code>{' '}
-                无边框纯净窗打开，完整沿用浏览器的广告屏蔽、翻译、代理、油猴等插件及网站登录状态（Cookie），且绝不会干扰日常普通标签页。
-              </div>
+            {/* Sub-tab Switcher */}
+            <div className="px-5 pt-3 border-b border-zinc-200 bg-zinc-50/70 flex items-center gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => setCleanHelperTab('extensions')}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 border-b-2 font-medium transition-colors ${
+                  cleanHelperTab === 'extensions'
+                    ? 'border-pink-600 text-pink-700 bg-white rounded-t-lg'
+                    : 'border-transparent text-zinc-500 hover:text-zinc-800'
+                }`}
+              >
+                <Puzzle className="w-3.5 h-3.5" />
+                <span>
+                  沿用浏览器插件 ({extOverview ? extOverview.extensions.filter((e) => e.enabled).length : 0})
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setCleanHelperTab('cookies')}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 border-b-2 font-medium transition-colors ${
+                  cleanHelperTab === 'cookies'
+                    ? 'border-pink-600 text-pink-700 bg-white rounded-t-lg'
+                    : 'border-transparent text-zinc-500 hover:text-zinc-800'
+                }`}
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                <span>登录态 / Cookie 同步 ({syncedCookiesSummary.length})</span>
+              </button>
+            </div>
 
-              <div className="border border-zinc-200 rounded-xl p-3.5 space-y-2.5 bg-zinc-50/50">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-zinc-900">
-                    方式一：加载本地扩展（推荐 · 防跳出 + 一键收录 + 打包当前页CBZ）
-                  </span>
-                  <button
-                    type="button"
-                    disabled={cleanExtPreparing}
-                    onClick={() => void handlePrepareCleanWindowExtension(true)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-pink-600 text-white font-medium text-[11px] transition-colors disabled:opacity-60 shrink-0"
-                  >
-                    {cleanExtPreparing ? (
-                      <Loader2 className="w-3 h-3 animate-spin" />
+            <div className="p-5 space-y-4 text-xs text-zinc-700 overflow-y-auto flex-1">
+              {cleanHelperTab === 'extensions' ? (
+                <>
+                  <div className="p-3 rounded-xl bg-emerald-50/80 border border-emerald-200 text-emerald-900 leading-relaxed flex items-start gap-2.5">
+                    <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                    <div>
+                      <strong>自动沿用本机浏览器扩展：</strong> 打开软件漫画纯净窗时，会自动扫描并加载你电脑{' '}
+                      <strong>Edge / Brave / Chrome</strong> 中的扩展程序（广告屏蔽、翻译、脚本管理器等），并在独立持久化数据目录中运行，纯净窗内登录状态也会持久保留。
+                    </div>
+                  </div>
+
+                  {/* Master toggle & action bar */}
+                  <div className="flex items-center justify-between gap-2 flex-wrap border border-zinc-200 rounded-xl p-3 bg-zinc-50/60">
+                    <label className="inline-flex items-center gap-2 cursor-pointer font-medium text-zinc-900">
+                      <input
+                        type="checkbox"
+                        checked={extOverview?.autoSyncBrowserExts ?? true}
+                        disabled={extSaving || !extOverview}
+                        onChange={(e) => {
+                          if (!extOverview) return;
+                          void handleSaveCleanExtensionsConfig(
+                            e.target.checked,
+                            extOverview.disabledIds,
+                            extOverview.extraDirs
+                          );
+                        }}
+                        className="accent-pink-600 w-3.5 h-3.5"
+                      />
+                      <span>打开漫画纯净窗时自动加载本机浏览器扩展</span>
+                    </label>
+
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <button
+                        type="button"
+                        disabled={extLoading}
+                        onClick={() => void loadCleanWindowEnvStatus()}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 text-[11px] font-medium text-zinc-700 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${extLoading ? 'animate-spin text-pink-600' : ''}`} />
+                        <span>重新扫描</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleAddCustomExtDir()}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 bg-white hover:border-pink-300 text-[11px] font-medium text-zinc-700 hover:text-pink-700"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>添加扩展目录</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenExtStageDir()}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 text-[11px] font-medium text-zinc-700"
+                        title="查看纯净窗实际加载的扩展暂存目录，也可直接放入未打包扩展文件夹"
+                      >
+                        <FolderOpen className="w-3 h-3 text-amber-600" />
+                        <span>暂存目录</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Detected extensions list */}
+                  {extLoading && !extOverview ? (
+                    <div className="py-8 flex items-center justify-center gap-2 text-zinc-500">
+                      <Loader2 className="w-4 h-4 animate-spin text-pink-600" />
+                      <span>正在扫描 Edge / Brave / Chrome 已安装扩展…</span>
+                    </div>
+                  ) : !extOverview || extOverview.extensions.length === 0 ? (
+                    <div className="p-5 rounded-xl border border-dashed border-zinc-300 text-center text-zinc-500 space-y-1.5">
+                      <div>暂未自动检测到 Edge / Brave / Chrome 用户目录中的第三方扩展</div>
+                      <div className="text-[11px] text-zinc-400">
+                        你可点击上方「添加扩展目录」手动指定扩展文件夹，或将扩展放到「暂存目录」中。
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="border border-zinc-200 rounded-xl overflow-hidden">
+                      <div className="px-3.5 py-2 bg-zinc-50 border-b border-zinc-200 flex items-center justify-between text-[11px] text-zinc-500">
+                        <span>
+                          已发现 {extOverview.extensions.length} 个扩展（已启用 {extOverview.extensions.filter((e) => e.enabled).length} 个 · 如遇个别扩展不兼容可取消勾选）
+                        </span>
+                      </div>
+                      <div className="max-h-60 overflow-y-auto divide-y divide-zinc-100">
+                        {extOverview.extensions.map((ext) => (
+                          <div
+                            key={`${ext.sourceBrowser}-${ext.id}`}
+                            className="px-3.5 py-2 flex items-center justify-between gap-2 hover:bg-zinc-50/80"
+                          >
+                            <label className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={ext.enabled}
+                                disabled={extSaving || (!extOverview.autoSyncBrowserExts && ext.sourceBrowser !== '自定义目录')}
+                                onChange={() => handleToggleBrowserExt(ext.id)}
+                                className="accent-pink-600 shrink-0"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-medium text-zinc-900 truncate">{ext.name}</span>
+                                  <span className="font-mono-num text-[10px] text-zinc-400">v{ext.version}</span>
+                                </div>
+                                <div className="text-[10px] text-zinc-400 truncate">
+                                  来源：{ext.sourceBrowser} · {ext.id}
+                                </div>
+                              </div>
+                            </label>
+                            {ext.sourceBrowser === '自定义目录' && (
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveCustomExtDir(ext.sourcePath)}
+                                className="p-1 text-zinc-400 hover:text-rose-600 shrink-0"
+                                title="移除该自定义扩展目录"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="p-3 rounded-xl bg-sky-50/70 border border-sky-200 text-sky-900 leading-relaxed">
+                    <strong>双模式保持登录状态：</strong> ① 直接在软件漫画纯净窗中登录过的网站，账号会话会永久保存在独立数据目录，下次无需重登；② 如需直接继承 Edge / Chrome 里<strong>已经登录好的账号（含 HttpOnly 加密 Cookie）</strong>，可使用下方扩展一键同步或直接粘贴 Cookie 导入。
+                  </div>
+
+                  {/* Currently Synced Cookie Domains */}
+                  <div className="border border-zinc-200 rounded-xl p-3.5 space-y-2.5 bg-white">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-zinc-900">
+                        已同步到软件纯净窗的网站登录态 ({syncedCookiesSummary.length})
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void loadCleanWindowEnvStatus()}
+                          className="px-2 py-0.5 rounded border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-[11px] text-zinc-600"
+                        >
+                          刷新
+                        </button>
+                        {syncedCookiesSummary.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void handleClearSyncedCookies()}
+                            className="px-2 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-[11px] text-rose-700"
+                          >
+                            全部清空
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {syncedCookiesSummary.length === 0 ? (
+                      <div className="text-[11px] text-zinc-400 py-1">
+                        暂未导入外部浏览器 Cookie（可直接在纯净窗登录，或通过下方两种方式同步过来）
+                      </div>
                     ) : (
-                      <FolderOpen className="w-3 h-3" />
+                      <div className="flex flex-wrap gap-1.5">
+                        {syncedCookiesSummary.map((item) => (
+                          <div
+                            key={item.domain}
+                            className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900"
+                          >
+                            <span className="font-medium">{item.domain}</span>
+                            <span className="font-mono-num text-[10px] text-emerald-700">({item.count}条)</span>
+                            <button
+                              type="button"
+                              onClick={() => void handleClearSyncedCookies(item.domain)}
+                              className="text-emerald-700/70 hover:text-rose-600 p-0.5"
+                              title={`删除 ${item.domain} 的同步登录态`}
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
                     )}
-                    <span>生成并打开文件夹</span>
-                  </button>
-                </div>
-
-                {cleanExtDir && (
-                  <div className="flex items-center gap-2 bg-white border border-zinc-200 rounded-lg px-2.5 py-1.5">
-                    <span className="font-mono text-[11px] text-zinc-600 truncate flex-1">{cleanExtDir}</span>
-                    <button
-                      type="button"
-                      onClick={() => handleCopyText(cleanExtDir, '扩展路径')}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-100 hover:bg-zinc-200 text-zinc-700 shrink-0"
-                    >
-                      <Copy className="w-3 h-3" />
-                      <span>复制</span>
-                    </button>
                   </div>
-                )}
 
-                <ol className="list-decimal list-inside space-y-1 text-[11px] text-zinc-600 leading-relaxed">
-                  <li>
-                    在浏览器地址栏打开扩展页：
-                    <button
-                      type="button"
-                      onClick={() => handleCopyText('edge://extensions', 'Edge 扩展页地址')}
-                      className="mx-1 px-1.5 py-0.5 rounded bg-white border border-zinc-200 hover:border-pink-300 font-mono text-zinc-800"
-                    >
-                      edge://extensions
-                    </button>
-                    或
-                    <button
-                      type="button"
-                      onClick={() => handleCopyText('chrome://extensions', 'Chrome 扩展页地址')}
-                      className="mx-1 px-1.5 py-0.5 rounded bg-white border border-zinc-200 hover:border-pink-300 font-mono text-zinc-800"
-                    >
-                      chrome://extensions
-                    </button>
-                    （点击即可复制）
-                  </li>
-                  <li>打开右上角「开发人员模式 / 开发者模式」，将上面的扩展文件夹直接拖入浏览器页面即可。</li>
-                  <li>此后在漫画纯净窗右下角会悬浮「★ 一键收录到纯漫画」与「打包CBZ」按钮。</li>
-                </ol>
-              </div>
+                  {/* Option A: One-click Chrome/Edge extension cookie bridge */}
+                  <div className="border border-zinc-200 rounded-xl p-3.5 space-y-2.5 bg-zinc-50/50">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-zinc-900">
+                        方式一：安装同步助手扩展（推荐 · 支持一键读取加密登录 Cookie）
+                      </span>
+                      <button
+                        type="button"
+                        disabled={cleanExtPreparing}
+                        onClick={() => void handlePrepareCleanWindowExtension(true)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-pink-600 text-white font-medium text-[11px] transition-colors disabled:opacity-60 shrink-0"
+                      >
+                        {cleanExtPreparing ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <FolderOpen className="w-3 h-3" />
+                        )}
+                        <span>生成并打开文件夹</span>
+                      </button>
+                    </div>
 
-              <div className="border border-zinc-200 rounded-xl p-3.5 flex items-center justify-between gap-3 bg-white">
-                <div className="space-y-0.5">
-                  <div className="font-semibold text-zinc-900">方式二：油猴 Tampermonkey / Violentmonkey 脚本</div>
-                  <div className="text-[11px] text-zinc-500">
-                    若浏览器已安装油猴扩展，可下载安装纯净窗脚本（支持防跳出 + 一键收录到纯漫画）
+                    {cleanExtDir && (
+                      <div className="flex items-center gap-2 bg-white border border-zinc-200 rounded-lg px-2.5 py-1.5">
+                        <span className="font-mono text-[11px] text-zinc-600 truncate flex-1">{cleanExtDir}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyText(cleanExtDir, '扩展路径')}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-100 hover:bg-zinc-200 text-zinc-700 shrink-0"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>复制</span>
+                        </button>
+                      </div>
+                    )}
+
+                    <ol className="list-decimal list-inside space-y-1 text-[11px] text-zinc-600 leading-relaxed">
+                      <li>
+                        在浏览器打开
+                        <button
+                          type="button"
+                          onClick={() => handleCopyText('edge://extensions', 'Edge 扩展页地址')}
+                          className="mx-1 px-1.5 py-0.5 rounded bg-white border border-zinc-200 hover:border-pink-300 font-mono text-zinc-800"
+                        >
+                          edge://extensions
+                        </button>
+                        或
+                        <button
+                          type="button"
+                          onClick={() => handleCopyText('chrome://extensions', 'Chrome 扩展页地址')}
+                          className="mx-1 px-1.5 py-0.5 rounded bg-white border border-zinc-200 hover:border-pink-300 font-mono text-zinc-800"
+                        >
+                          chrome://extensions
+                        </button>
+                        ，开启「开发者模式」后将上方文件夹拖入。
+                      </li>
+                      <li>在浏览器打开已登录的漫画网站标签页，点击工具栏「追番看板纯净窗助手」图标 → 点击「一键同步当前网站登录态到软件纯净窗」即可！</li>
+                    </ol>
                   </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    downloadTextFile(
-                      'anime-shelf-clean-window.user.js',
-                      buildCleanWindowUserscript(),
-                      'application/javascript;charset=utf-8'
-                    );
-                    onToast('已导出油猴脚本，可拖入 Tampermonkey 管理面板安装');
-                  }}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-zinc-200 bg-zinc-50 hover:bg-pink-50 hover:border-pink-300 hover:text-pink-700 font-medium text-[11px] shrink-0 transition-colors"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>下载脚本</span>
-                </button>
-              </div>
 
+                  {/* Option B: Direct Cookie JSON / Header paste */}
+                  <div className="border border-zinc-200 rounded-xl p-3.5 space-y-2.5 bg-white">
+                    <div className="font-semibold text-zinc-900">
+                      方式二：免装扩展，直接粘贴 Cookie 导入
+                    </div>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <input
+                        type="url"
+                        value={cookieImportUrl}
+                        onChange={(e) => setCookieImportUrl(e.target.value)}
+                        placeholder="https://mangadex.org"
+                        className="flex-1 min-w-[200px] px-2.5 py-1.5 bg-zinc-50 border border-zinc-200 rounded-lg text-xs focus:outline-none focus:border-pink-400"
+                      />
+                      {savedSites.slice(0, 4).map((s) => (
+                        <button
+                          key={`ck-site-${s.id}`}
+                          type="button"
+                          onClick={() => setCookieImportUrl(s.url)}
+                          className="px-2 py-1 rounded-md border border-zinc-200 bg-zinc-50 hover:border-pink-300 text-[11px] text-zinc-600"
+                        >
+                          {s.name}
+                        </button>
+                      ))}
+                    </div>
+                    <textarea
+                      rows={3}
+                      value={cookieImportRaw}
+                      onChange={(e) => setCookieImportRaw(e.target.value)}
+                      placeholder="粘贴 Cookie-Editor 导出的 JSON 数组，或请求头里的 Cookie 字符串（如 session=xxx; uid=123）"
+                      className="w-full px-2.5 py-1.5 bg-zinc-50 border border-zinc-200 rounded-lg font-mono text-[11px] focus:outline-none focus:border-pink-400"
+                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-zinc-400">写入后会自动注入到已开启或新打开的软件漫画纯净窗</span>
+                      <button
+                        type="button"
+                        disabled={cookieImporting}
+                        onClick={() => void handleImportMangaCookies()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white font-medium text-[11px] disabled:opacity-50"
+                      >
+                        {cookieImporting && <Loader2 className="w-3 h-3 animate-spin" />}
+                        <span>写入纯净窗登录态</span>
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* Quick Launch Footer */}
               {savedSites.length > 0 && (
                 <div className="border-t border-zinc-100 pt-3 flex items-center justify-between gap-2 flex-wrap">
-                  <span className="text-[11px] text-zinc-500">若临时需要软件内置纯净窗（无浏览器插件），可点右侧快速启动：</span>
+                  <span className="text-[11px] text-zinc-500">立即测试打开软件纯净窗（或可选主浏览器原生窗口）：</span>
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    {savedSites.slice(0, 4).map((s) => (
+                    {savedSites.slice(0, 3).map((s) => (
                       <button
-                        key={`builtin-${s.id}`}
+                        key={`clean-test-${s.id}`}
                         type="button"
                         onClick={() => {
                           setCleanExtHelperOpen(false);
                           void openTauriMangaCleanWindow(s.url, s.name, onToast);
                         }}
-                        className="px-2 py-1 rounded-md border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-[11px] text-zinc-700"
+                        className="px-2 py-1 rounded-md border border-pink-200 bg-pink-50 hover:bg-pink-100 text-[11px] text-pink-700 font-medium"
                       >
-                        内置窗：{s.name}
+                        纯净窗：{s.name}
                       </button>
                     ))}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = savedSites[0];
+                        if (!target) return;
+                        setCleanExtHelperOpen(false);
+                        void openTauriBrowserWindow(
+                          target.url,
+                          onToast,
+                          { appMode: true, isolateCleanProfile: false },
+                          `「${target.name}」`
+                        );
+                      }}
+                      className="px-2 py-1 rounded-md border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-[11px] text-zinc-600"
+                      title="直接拉起本机 Edge/Brave 原生无边框 --app 窗口"
+                    >
+                      主浏览器原生窗
+                    </button>
                   </div>
                 </div>
               )}
