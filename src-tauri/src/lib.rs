@@ -2715,6 +2715,188 @@ fn cmd_take_pending_manga_clean_collects() -> Vec<MangaCleanWindowCollect> {
     }
 }
 
+mod manga_collect_bridge {
+    use super::{pending_manga_collects_queue, MangaCleanWindowCollect};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::OnceLock;
+    use tauri::{AppHandle, Emitter};
+
+    static BRIDGE_PORT: OnceLock<u16> = OnceLock::new();
+
+    pub fn current_port() -> u16 {
+        *BRIDGE_PORT.get().unwrap_or(&47921)
+    }
+
+    fn write_cors_response(
+        stream: &mut std::net::TcpStream,
+        status: &str,
+        content_type: &str,
+        body: &[u8],
+    ) {
+        let header = format!(
+            "HTTP/1.1 {status}\r\n\
+             Content-Type: {content_type}\r\n\
+             Content-Length: {}\r\n\
+             Access-Control-Allow-Origin: *\r\n\
+             Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+             Access-Control-Allow-Headers: Content-Type\r\n\
+             Access-Control-Allow-Private-Network: true\r\n\
+             Access-Control-Max-Age: 86400\r\n\
+             Cache-Control: no-store\r\n\
+             Connection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        if !body.is_empty() {
+            let _ = stream.write_all(body);
+        }
+    }
+
+    fn handle_client(mut stream: std::net::TcpStream, app: &AppHandle, active_port: u16) {
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+
+        let mut reader = match stream.try_clone() {
+            Ok(cloned) => BufReader::new(cloned),
+            Err(_) => return,
+        };
+
+        let mut req_line = String::new();
+        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut parts = req_line.trim().split_whitespace();
+        let method = parts.next().unwrap_or("").to_ascii_uppercase();
+        let path_raw = parts.next().unwrap_or("/");
+        let path_only = path_raw.split('?').next().unwrap_or("/");
+
+        let mut content_len: usize = 0;
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+
+        if method == "OPTIONS" {
+            write_cors_response(&mut stream, "204 No Content", "text/plain; charset=utf-8", b"");
+            return;
+        }
+
+        if method == "GET" && path_only == "/ping" {
+            let body = format!(r#"{{"ok":true,"port":{active_port}}}"#);
+            write_cors_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            );
+            return;
+        }
+
+        if method == "POST" && path_only == "/collect-manga" {
+            if content_len == 0 || content_len > 768 * 1024 {
+                write_cors_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"ok":false,"error":"invalid payload size"}"#,
+                );
+                return;
+            }
+            let mut buf = vec![0u8; content_len];
+            if reader.read_exact(&mut buf).is_err() {
+                write_cors_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"ok":false,"error":"incomplete body"}"#,
+                );
+                return;
+            }
+            let Ok(payload) = serde_json::from_slice::<MangaCleanWindowCollect>(&buf) else {
+                write_cors_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"ok":false,"error":"invalid json"}"#,
+                );
+                return;
+            };
+            let url_lower = payload.url.trim().to_ascii_lowercase();
+            if !url_lower.starts_with("http://") && !url_lower.starts_with("https://") {
+                write_cors_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"ok":false,"error":"invalid url"}"#,
+                );
+                return;
+            }
+
+            if let Ok(mut guard) = pending_manga_collects_queue().lock() {
+                guard.push(payload.clone());
+            }
+            let _ = app.emit_to("main", "manga-clean-window-collect", &payload);
+
+            write_cors_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                br#"{"ok":true}"#,
+            );
+            return;
+        }
+
+        write_cors_response(
+            &mut stream,
+            "404 Not Found",
+            "application/json; charset=utf-8",
+            br#"{"ok":false,"error":"not found"}"#,
+        );
+    }
+
+    pub fn ensure_started(app: AppHandle) {
+        if BRIDGE_PORT.get().is_some() {
+            return;
+        }
+        let mut bound: Option<(TcpListener, u16)> = None;
+        for port in 47921..=47928 {
+            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+                bound = Some((listener, port));
+                break;
+            }
+        }
+        let Some((listener, port)) = bound else {
+            return;
+        };
+        let _ = BRIDGE_PORT.set(port);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let app_c = app.clone();
+                std::thread::spawn(move || handle_client(stream, &app_c, port));
+            }
+        });
+    }
+}
+
+#[tauri::command]
+fn cmd_get_manga_collect_bridge_port() -> u16 {
+    manga_collect_bridge::current_port()
+}
+
 fn open_path_with_os(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -3758,13 +3940,20 @@ async fn cmd_prepare_clean_window_extension(
     let base_dir = resolve_storage_dir(&app)?;
     let ext_dir = base_dir.join("CleanWindowExtension");
     fs::create_dir_all(&ext_dir).map_err(|e| format!("创建扩展目录失败: {e}"))?;
+    let active_bridge_port = manga_collect_bridge::current_port();
 
     let manifest_json = r##"{
   "manifest_version": 3,
-  "name": "追番看板纯净窗防跳出助手",
-  "version": "1.1.0",
-  "description": "在使用主浏览器插件和登录态打开纯净播放/阅读窗时，自动将窗内外跳链接与新标签页留在当前纯净窗内打开（不影响普通标签页与内嵌播放器）。",
+  "name": "追番看板纯净窗助手（防跳出+一键收录打包）",
+  "version": "1.2.0",
+  "description": "在使用主浏览器插件和登录态打开纯净播放/阅读窗时，将外跳链接留在当前纯净窗内，并在纯漫画窗右下角提供「一键收录」与「打包本页为CBZ」悬浮栏（不影响普通标签页）。",
   "permissions": ["tabs", "webNavigation"],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "http://*/*",
+    "https://*/*"
+  ],
   "background": {
     "service_worker": "background.js"
   },
@@ -3786,38 +3975,40 @@ async fn cmd_prepare_clean_window_extension(
 }
 "##;
 
-    let background_js = r##"const pendingByTabId = new Map();
+    let background_js = format!(
+        r##"const pendingByTabId = new Map();
 const handledTabIds = new Set();
+const BRIDGE_PORTS = Array.from(new Set([{active_bridge_port}, 47921, 47922, 47923, 47924, 47925]));
 
-function isHttpUrl(url) {
+function isHttpUrl(url) {{
   return typeof url === 'string' && /^https?:\/\//i.test(url);
-}
+}}
 
-async function isAppWindowByTabId(tabId) {
+async function isAppWindowByTabId(tabId) {{
   if (typeof tabId !== 'number' || tabId < 0) return null;
-  try {
+  try {{
     const tab = await chrome.tabs.get(tabId);
     if (!tab || typeof tab.windowId !== 'number') return null;
     const win = await chrome.windows.get(tab.windowId);
-    if (win && win.type === 'app') {
-      return { tab, win };
-    }
-  } catch (_) {}
+    if (win && win.type === 'app') {{
+      return {{ tab, win }};
+    }}
+  }} catch (_) {{}}
   return null;
-}
+}}
 
-async function isIntentionalPopupTab(tabId) {
-  try {
+async function isIntentionalPopupTab(tabId) {{
+  try {{
     const tab = await chrome.tabs.get(tabId);
     if (!tab || typeof tab.windowId !== 'number') return false;
     const win = await chrome.windows.get(tab.windowId);
     return Boolean(win && win.type === 'popup');
-  } catch (_) {
+  }} catch (_) {{
     return false;
-  }
-}
+  }}
+}}
 
-async function redirectNewTabToSource(newTabId, sourceTabId, sourceWindowId, url) {
+async function redirectNewTabToSource(newTabId, sourceTabId, sourceWindowId, url) {{
   if (!isHttpUrl(url)) return false;
   if (handledTabIds.has(newTabId)) return true;
   if (await isIntentionalPopupTab(newTabId)) return false;
@@ -3826,54 +4017,108 @@ async function redirectNewTabToSource(newTabId, sourceTabId, sourceWindowId, url
   pendingByTabId.delete(newTabId);
   setTimeout(() => handledTabIds.delete(newTabId), 10000);
 
-  try {
-    await chrome.tabs.update(sourceTabId, { url });
-  } catch (_) {
+  try {{
+    await chrome.tabs.update(sourceTabId, {{ url }});
+  }} catch (_) {{
     return false;
-  }
-  try {
+  }}
+  try {{
     await chrome.tabs.remove(newTabId);
-  } catch (_) {}
-  try {
-    await chrome.windows.update(sourceWindowId, { focused: true });
-  } catch (_) {}
+  }} catch (_) {{}}
+  try {{
+    await chrome.windows.update(sourceWindowId, {{ focused: true }});
+  }} catch (_) {{}}
   return true;
-}
+}}
 
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg && msg.type === 'CHECK_APP_WINDOW') {
+async function postCollectToApp(payload) {{
+  let lastErr = '未连接到追番养肥看板桌面端';
+  for (const port of BRIDGE_PORTS) {{
+    try {{
+      const res = await fetch(`http://127.0.0.1:${{port}}/collect-manga`, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify(payload),
+      }});
+      if (res.ok) {{
+        const data = await res.json().catch(() => ({{ ok: true }}));
+        if (data && data.ok !== false) return {{ ok: true }};
+      }}
+      lastErr = `HTTP ${{res.status}}`;
+    }} catch (e) {{
+      lastErr = String(e || lastErr);
+    }}
+  }}
+  return {{ ok: false, error: lastErr }};
+}}
+
+async function fetchImageAsBase64(url) {{
+  if (!isHttpUrl(url)) return {{ ok: false }};
+  try {{
+    const res = await fetch(url, {{ credentials: 'include' }});
+    if (!res.ok) return {{ ok: false }};
+    const buf = await res.arrayBuffer();
+    if (!buf || buf.byteLength < 1024 || buf.byteLength > 25 * 1024 * 1024) {{
+      return {{ ok: false }};
+    }}
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {{
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }}
+    return {{ ok: true, base64: btoa(bin), mime: res.headers.get('content-type') || '' }};
+  }} catch (_) {{
+    return {{ ok: false }};
+  }}
+}}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {{
+  if (msg && msg.type === 'CHECK_APP_WINDOW') {{
     const winId = sender && sender.tab ? sender.tab.windowId : undefined;
-    if (typeof winId !== 'number') {
-      sendResponse({ isApp: false });
+    if (typeof winId !== 'number') {{
+      sendResponse({{ isApp: false }});
       return;
-    }
+    }}
     chrome.windows
       .get(winId)
-      .then((win) => sendResponse({ isApp: Boolean(win && win.type === 'app') }))
-      .catch(() => sendResponse({ isApp: false }));
+      .then((win) => sendResponse({{ isApp: Boolean(win && win.type === 'app') }}))
+      .catch(() => sendResponse({{ isApp: false }}));
     return true;
-  }
-});
+  }}
+  if (msg && msg.type === 'COLLECT_MANGA_WORK' && msg.payload) {{
+    postCollectToApp(msg.payload)
+      .then((r) => sendResponse(r))
+      .catch((e) => sendResponse({{ ok: false, error: String(e) }}));
+    return true;
+  }}
+  if (msg && msg.type === 'FETCH_IMAGE_BASE64' && msg.url) {{
+    fetchImageAsBase64(msg.url)
+      .then((r) => sendResponse(r))
+      .catch(() => sendResponse({{ ok: false }}));
+    return true;
+  }}
+}});
 
-chrome.webNavigation.onCreatedNavigationTarget.addListener(async (details) => {
+chrome.webNavigation.onCreatedNavigationTarget.addListener(async (details) => {{
   if (handledTabIds.has(details.tabId)) return;
   if (typeof details.sourceFrameId === 'number' && details.sourceFrameId !== 0) return;
   const ctx = await isAppWindowByTabId(details.sourceTabId);
   if (!ctx) return;
   if (await isIntentionalPopupTab(details.tabId)) return;
 
-  if (isHttpUrl(details.url)) {
+  if (isHttpUrl(details.url)) {{
     await redirectNewTabToSource(details.tabId, details.sourceTabId, ctx.win.id, details.url);
-  } else {
-    pendingByTabId.set(details.tabId, {
+  }} else {{
+    pendingByTabId.set(details.tabId, {{
       sourceTabId: details.sourceTabId,
       sourceWindowId: ctx.win.id,
       ts: Date.now(),
-    });
-  }
-});
+    }});
+  }}
+}});
 
-chrome.tabs.onCreated.addListener(async (tab) => {
+chrome.tabs.onCreated.addListener(async (tab) => {{
   if (typeof tab.id !== 'number' || typeof tab.openerTabId !== 'number') return;
   if (handledTabIds.has(tab.id)) return;
   const ctx = await isAppWindowByTabId(tab.openerTabId);
@@ -3881,37 +4126,400 @@ chrome.tabs.onCreated.addListener(async (tab) => {
   if (await isIntentionalPopupTab(tab.id)) return;
 
   const targetUrl = tab.pendingUrl || tab.url || '';
-  if (isHttpUrl(targetUrl)) {
+  if (isHttpUrl(targetUrl)) {{
     await redirectNewTabToSource(tab.id, tab.openerTabId, ctx.win.id, targetUrl);
-  } else {
-    pendingByTabId.set(tab.id, {
+  }} else {{
+    pendingByTabId.set(tab.id, {{
       sourceTabId: tab.openerTabId,
       sourceWindowId: ctx.win.id,
       ts: Date.now(),
-    });
-  }
-});
+    }});
+  }}
+}});
 
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {{
   const entry = pendingByTabId.get(tabId);
   if (!entry) return;
-  if (Date.now() - entry.ts > 6000) {
+  if (Date.now() - entry.ts > 6000) {{
     pendingByTabId.delete(tabId);
     return;
-  }
+  }}
   const nextUrl = changeInfo.url || tab.pendingUrl || tab.url || '';
-  if (isHttpUrl(nextUrl)) {
+  if (isHttpUrl(nextUrl)) {{
     await redirectNewTabToSource(tabId, entry.sourceTabId, entry.sourceWindowId, nextUrl);
-  }
-});
+  }}
+}});
 
-chrome.tabs.onRemoved.addListener((tabId) => {
+chrome.tabs.onRemoved.addListener((tabId) => {{
   pendingByTabId.delete(tabId);
-});
-"##;
+}});
+"##
+    );
 
     let content_bridge_js = r##"(function() {
   if (window !== window.top) return;
+
+  function cleanText(s) {
+    return String(s || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function metaContent(sel) {
+    var el = document.querySelector(sel);
+    return el ? cleanText(el.getAttribute('content') || '') : '';
+  }
+
+  function pickTitle() {
+    var og = metaContent('meta[property="og:title"]');
+    var sels = [
+      'h1[class*="title"]', 'h1[class*="name"]', '[class*="comic-title"]',
+      '[class*="manga-title"]', '[class*="book-title"]', '[class*="detail-title"]',
+      'main h1', 'h1'
+    ];
+    for (var i = 0; i < sels.length; i++) {
+      var el = document.querySelector(sels[i]);
+      if (el) {
+        var t = cleanText(el.textContent);
+        if (t && t.length >= 2 && t.length <= 160) return t;
+      }
+    }
+    if (og && og.length >= 2) return og.slice(0, 160);
+    return cleanText(document.title).slice(0, 160);
+  }
+
+  function pickAuthor() {
+    var metaA = metaContent('meta[name="author"]') || metaContent('meta[property="article:author"]');
+    if (metaA && metaA.length <= 80) return metaA;
+    var sels = ['[class*="author"] a', '[class*="author"]', '[class*="artist"] a', '[class*="creator"] a', '[data-author]'];
+    for (var i = 0; i < sels.length; i++) {
+      var el = document.querySelector(sels[i]);
+      if (el) {
+        var txt = cleanText(el.textContent).replace(/^(作者|Author|Artist|原作者|画师)[：:\s]*/i, '');
+        if (txt && txt.length >= 1 && txt.length <= 60) return txt;
+      }
+    }
+    return '';
+  }
+
+  function isBadSig(src, cls, alt) {
+    var sig = (src + ' ' + cls + ' ' + alt).toLowerCase();
+    return /avatar|logo|icon|favicon|spinner|loading|placeholder|1x1|pixel|emoji|badge|banner|ad[_-]|\\.svg(\?|$)/.test(sig);
+  }
+
+  function pickCoverInfo() {
+    var bestEl = null;
+    var bestUrl = '';
+    var ogImg = metaContent('meta[property="og:image"]') || metaContent('meta[name="twitter:image"]');
+    var sels = ['img[class*="cover"]', '[class*="cover"] img', '[class*="poster"] img', '[class*="thumb"] img', '[class*="detail"] img', '[class*="info"] img', 'main img', 'img'];
+    var bestScore = -1;
+    for (var i = 0; i < sels.length; i++) {
+      var list = document.querySelectorAll(sels[i]);
+      for (var j = 0; j < list.length && j < 40; j++) {
+        var img = list[j];
+        var src = img.currentSrc || img.getAttribute('data-src') || img.getAttribute('data-original') || img.getAttribute('src') || '';
+        if (!src || /^data:image\/svg/i.test(src)) continue;
+        if (isBadSig(src, img.className || '', img.alt || '')) continue;
+        var w = img.naturalWidth || img.clientWidth || 0;
+        var h = img.naturalHeight || img.clientHeight || 0;
+        if (w < 80 || h < 100) continue;
+        var bonus = i < 4 ? 50000 : 0;
+        var portrait = h >= w ? 20000 : 0;
+        var score = bonus + portrait + Math.min(w * h, 400000);
+        if (score > bestScore) {
+          bestScore = score;
+          bestEl = img;
+          bestUrl = src;
+        }
+      }
+      if (bestEl && i < 4) break;
+    }
+    var finalUrl = ogImg || bestUrl;
+    if (finalUrl && !/^https?:\/\//i.test(finalUrl) && !/^data:/i.test(finalUrl)) {
+      try { finalUrl = new URL(finalUrl, location.href).href; } catch (_) {}
+    }
+    var dataUrl = '';
+    if (bestEl && bestEl.complete && bestEl.naturalWidth > 0 && bestEl.naturalHeight > 0) {
+      try {
+        var scale = Math.min(220 / bestEl.naturalWidth, 320 / bestEl.naturalHeight, 1);
+        var cw = Math.max(1, Math.round(bestEl.naturalWidth * scale));
+        var ch = Math.max(1, Math.round(bestEl.naturalHeight * scale));
+        var canvas = document.createElement('canvas');
+        canvas.width = cw;
+        canvas.height = ch;
+        var ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(bestEl, 0, 0, cw, ch);
+          var encoded = canvas.toDataURL('image/webp', 0.76);
+          if (encoded && encoded.length <= 26000) dataUrl = encoded;
+        }
+      } catch (_) {}
+    }
+    return { coverUrl: finalUrl || '', coverDataUrl: dataUrl };
+  }
+
+  function pickTags() {
+    var out = [];
+    var seen = {};
+    var els = document.querySelectorAll('[class*="tag"] a, .tags a, .tag, a[rel="tag"], [class*="genre"] a, [class*="category"] a');
+    for (var i = 0; i < els.length && out.length < 8; i++) {
+      var t = cleanText(els[i].textContent).replace(/^#/, '');
+      if (t && t.length >= 1 && t.length <= 24 && !seen[t] && !/更多|全部|首页|登录|注册/.test(t)) {
+        seen[t] = true;
+        out.push(t);
+      }
+    }
+    return out;
+  }
+
+  function pickStatusLabel() {
+    var nodes = document.querySelectorAll('[class*="status"], [class*="state"], .badge, .label');
+    for (var i = 0; i < nodes.length && i < 20; i++) {
+      var txt = cleanText(nodes[i].textContent);
+      if (!txt || txt.length > 24) continue;
+      if (/已完结|完结|completed/i.test(txt)) return '已完结';
+      if (/连载|更新中|ongoing/i.test(txt)) return '连载中';
+    }
+    return '';
+  }
+
+  function extractPayload() {
+    var canEl = document.querySelector('link[rel="canonical"]');
+    var canHref = canEl ? cleanText(canEl.getAttribute('href') || '') : '';
+    var pageUrl = location.href;
+    if (canHref) {
+      try {
+        var absCan = new URL(canHref, location.href).href;
+        if (/^https?:\/\//i.test(absCan)) pageUrl = absCan;
+      } catch (_) {}
+    }
+    var cover = pickCoverInfo();
+    var desc = metaContent('meta[property="og:description"]') || metaContent('meta[name="description"]');
+    if (!desc) {
+      var dEl = document.querySelector('[class*="intro"], [class*="desc"], [class*="summary"]');
+      if (dEl) desc = cleanText(dEl.textContent).slice(0, 400);
+    }
+    return {
+      url: pageUrl,
+      title: pickTitle(),
+      author: pickAuthor(),
+      coverUrl: cover.coverUrl,
+      coverDataUrl: cover.coverDataUrl,
+      description: desc.slice(0, 400),
+      siteName: metaContent('meta[property="og:site_name"]') || location.hostname.replace(/^www\./i, ''),
+      tags: pickTags(),
+      statusLabel: pickStatusLabel()
+    };
+  }
+
+  function crc32(bytes) {
+    var c = 0xffffffff;
+    for (var i = 0; i < bytes.length; i++) {
+      c ^= bytes[i];
+      for (var k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  }
+
+  function buildStoreZip(entries) {
+    var enc = new TextEncoder();
+    var localParts = [];
+    var centralParts = [];
+    var offset = 0;
+    for (var i = 0; i < entries.length; i++) {
+      var nameBytes = enc.encode(entries[i].name);
+      var data = entries[i].data;
+      var crc = crc32(data);
+      var lfh = new Uint8Array(30 + nameBytes.length);
+      var lv = new DataView(lfh.buffer);
+      lv.setUint32(0, 0x04034b50, true);
+      lv.setUint16(4, 20, true);
+      lv.setUint16(6, 0x0800, true);
+      lv.setUint16(8, 0, true);
+      lv.setUint32(14, crc, true);
+      lv.setUint32(18, data.length, true);
+      lv.setUint32(22, data.length, true);
+      lv.setUint16(26, nameBytes.length, true);
+      lfh.set(nameBytes, 30);
+      localParts.push(lfh, data);
+
+      var cdh = new Uint8Array(46 + nameBytes.length);
+      var cv = new DataView(cdh.buffer);
+      cv.setUint32(0, 0x02014b50, true);
+      cv.setUint16(4, 20, true);
+      cv.setUint16(6, 20, true);
+      cv.setUint16(8, 0x0800, true);
+      cv.setUint16(10, 0, true);
+      cv.setUint32(16, crc, true);
+      cv.setUint32(20, data.length, true);
+      cv.setUint32(24, data.length, true);
+      cv.setUint16(28, nameBytes.length, true);
+      cv.setUint32(42, offset, true);
+      cdh.set(nameBytes, 46);
+      centralParts.push(cdh);
+      offset += lfh.length + data.length;
+    }
+    var cdSize = centralParts.reduce(function(acc, p) { return acc + p.length; }, 0);
+    var eocd = new Uint8Array(22);
+    var ev = new DataView(eocd.buffer);
+    ev.setUint32(0, 0x06054b50, true);
+    ev.setUint16(8, entries.length, true);
+    ev.setUint16(10, entries.length, true);
+    ev.setUint32(12, cdSize, true);
+    ev.setUint32(16, offset, true);
+    return new Blob([].concat(localParts, centralParts, [eocd]), { type: 'application/vnd.comicbook+zip' });
+  }
+
+  function b64ToBytes(b64) {
+    var bin = atob(b64);
+    var u8 = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    return u8;
+  }
+
+  function detectExt(u8, mime) {
+    if (u8.length >= 4 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47) return 'png';
+    if (u8.length >= 12 && u8[0] === 0x52 && u8[1] === 0x49 && u8[8] === 0x57 && u8[9] === 0x45) return 'webp';
+    if (u8.length >= 3 && u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46) return 'gif';
+    if ((mime || '').indexOf('png') >= 0) return 'png';
+    if ((mime || '').indexOf('webp') >= 0) return 'webp';
+    return 'jpg';
+  }
+
+  function collectPageImageUrls() {
+    var imgs = document.querySelectorAll('img');
+    var seen = {};
+    var out = [];
+    for (var i = 0; i < imgs.length; i++) {
+      var img = imgs[i];
+      var src = img.currentSrc || img.getAttribute('data-src') || img.getAttribute('data-original') || img.getAttribute('src') || '';
+      if (!src || /^data:image\/svg/i.test(src)) continue;
+      try { src = new URL(src, location.href).href; } catch (_) {}
+      if (!/^https?:\/\//i.test(src)) continue;
+      if (isBadSig(src, img.className || '', img.alt || '')) continue;
+      var w = img.naturalWidth || img.clientWidth || 0;
+      var h = img.naturalHeight || img.clientHeight || 0;
+      if (w < 300 && h < 360) continue;
+      if (!seen[src]) {
+        seen[src] = true;
+        out.push(src);
+      }
+    }
+    return out;
+  }
+
+  function mountAppDock() {
+    if (document.getElementById('__atp_manga_clean_host')) return;
+    if (!(document.body || document.documentElement)) return;
+    var rootHost = document.createElement('div');
+    rootHost.id = '__atp_manga_clean_host';
+    rootHost.style.cssText = 'position:fixed!important;right:16px!important;bottom:16px!important;z-index:2147483647!important;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif!important;';
+    var shadow = rootHost.attachShadow ? rootHost.attachShadow({ mode: 'open' }) : rootHost;
+    var collapsed = false;
+    var wrap = document.createElement('div');
+    wrap.style.cssText = 'display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:14px;background:rgba(24,24,27,0.92);backdrop-filter:blur(10px);box-shadow:0 8px 28px rgba(0,0,0,0.35);border:1px solid rgba(255,255,255,0.14);color:#fff;font-size:12px;';
+
+    function mkBtn(label, title, onClick) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = label;
+      b.title = title;
+      b.style.cssText = 'width:26px;height:26px;border-radius:8px;border:1px solid rgba(255,255,255,0.12);background:rgba(255,255,255,0.08);color:#e4e4e7;cursor:pointer;font-size:12px;display:inline-flex;align-items:center;justify-content:center;padding:0;line-height:1;';
+      b.onclick = onClick;
+      return b;
+    }
+
+    var backBtn = mkBtn('←', '后退', function() { history.back(); });
+    var fwdBtn = mkBtn('→', '前进', function() { history.forward(); });
+    var refBtn = mkBtn('↻', '刷新', function() { location.reload(); });
+
+    var collectBtn = document.createElement('button');
+    collectBtn.type = 'button';
+    collectBtn.textContent = '★ 一键收录到纯漫画';
+    collectBtn.style.cssText = 'height:26px;padding:0 11px;border-radius:8px;border:none;background:linear-gradient(135deg,#ec4899,#f43f5e);color:#fff;font-weight:600;font-size:12px;cursor:pointer;white-space:nowrap;';
+    collectBtn.onclick = function() {
+      collectBtn.disabled = true;
+      collectBtn.textContent = '正在收录…';
+      chrome.runtime.sendMessage({ type: 'COLLECT_MANGA_WORK', payload: extractPayload() }, function(resp) {
+        collectBtn.disabled = false;
+        if (resp && resp.ok) {
+          collectBtn.textContent = '✓ 已收录到软件';
+          collectBtn.style.background = 'linear-gradient(135deg,#10b981,#059669)';
+        } else {
+          collectBtn.textContent = '请先打开软件';
+          collectBtn.style.background = '#d97706';
+        }
+        setTimeout(function() {
+          collectBtn.textContent = '★ 一键收录到纯漫画';
+          collectBtn.style.background = 'linear-gradient(135deg,#ec4899,#f43f5e)';
+        }, 2400);
+      });
+    };
+
+    var packBtn = document.createElement('button');
+    packBtn.type = 'button';
+    packBtn.textContent = '打包CBZ';
+    packBtn.title = '利用当前浏览器登录态把本页漫画大图打包下载为 .cbz';
+    packBtn.style.cssText = 'height:26px;padding:0 9px;border-radius:8px;border:1px solid rgba(255,255,255,0.16);background:rgba(59,130,246,0.85);color:#fff;font-weight:600;font-size:11px;cursor:pointer;white-space:nowrap;';
+    packBtn.onclick = async function() {
+      var urls = collectPageImageUrls();
+      if (!urls.length) {
+        packBtn.textContent = '未检测到页图';
+        setTimeout(function() { packBtn.textContent = '打包CBZ'; }, 2000);
+        return;
+      }
+      packBtn.disabled = true;
+      var entries = [];
+      for (var i = 0; i < urls.length; i++) {
+        packBtn.textContent = '下载 ' + (i + 1) + '/' + urls.length;
+        var res = await new Promise(function(resolve) {
+          chrome.runtime.sendMessage({ type: 'FETCH_IMAGE_BASE64', url: urls[i] }, function(r) {
+            resolve(r || { ok: false });
+          });
+        });
+        if (res && res.ok && res.base64) {
+          var bytes = b64ToBytes(res.base64);
+          var ext = detectExt(bytes, res.mime);
+          var num = String(entries.length + 1).padStart(3, '0');
+          entries.push({ name: num + '.' + ext, data: bytes });
+        }
+      }
+      packBtn.disabled = false;
+      if (!entries.length) {
+        packBtn.textContent = '抓图失败';
+        setTimeout(function() { packBtn.textContent = '打包CBZ'; }, 2200);
+        return;
+      }
+      var zipBlob = buildStoreZip(entries);
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(zipBlob);
+      a.download = (pickTitle() || 'manga').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60) + '.cbz';
+      a.click();
+      setTimeout(function() { URL.revokeObjectURL(a.href); }, 5000);
+      packBtn.textContent = '✓ 已导出 ' + entries.length + ' 页';
+      setTimeout(function() { packBtn.textContent = '打包CBZ'; }, 2600);
+    };
+
+    var toggleBtn = mkBtn('—', '收起浮窗', function() {
+      collapsed = !collapsed;
+      var show = collapsed ? 'none' : 'inline-flex';
+      backBtn.style.display = show;
+      fwdBtn.style.display = show;
+      refBtn.style.display = show;
+      collectBtn.style.display = show;
+      packBtn.style.display = show;
+      toggleBtn.textContent = collapsed ? '★' : '—';
+      toggleBtn.title = collapsed ? '展开助手' : '收起浮窗';
+    });
+
+    wrap.appendChild(backBtn);
+    wrap.appendChild(fwdBtn);
+    wrap.appendChild(refBtn);
+    wrap.appendChild(collectBtn);
+    wrap.appendChild(packBtn);
+    wrap.appendChild(toggleBtn);
+    shadow.appendChild(wrap);
+    (document.body || document.documentElement).appendChild(rootHost);
+  }
+
   try {
     var looksChromeless = Boolean(
       window.toolbar &&
@@ -3930,6 +4538,16 @@ chrome.tabs.onRemoved.addListener((tabId) => {
           new CustomEvent('__atp_app_win_state', { detail: { isApp: Boolean(res.isApp) } })
         );
       } catch (_) {}
+      if (res.isApp) {
+        if (document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', mountAppDock, { once: true });
+        } else {
+          mountAppDock();
+        }
+        setInterval(function() {
+          if (!document.getElementById('__atp_manga_clean_host')) mountAppDock();
+        }, 1800);
+      }
     });
   } catch (_) {}
 })();
@@ -7402,6 +8020,719 @@ async fn cmd_browse_manga_site(
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MangaDownloadChapterItem {
+    pub id: String,
+    pub title: String,
+    pub label: String,
+    pub url: String,
+    pub lang: Option<String>,
+    pub pages_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MangaDownloadInspectResult {
+    pub ok: bool,
+    pub url: String,
+    pub title: String,
+    pub engine: String,
+    pub chapters: Vec<MangaDownloadChapterItem>,
+    pub images: Vec<String>,
+    pub next_page_url: Option<String>,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MangaDownloadSaveChapter {
+    pub folder_name: String,
+    pub urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MangaDownloadSaveResult {
+    pub file_path: String,
+    pub bytes: u64,
+    pub saved_count: u32,
+    pub failed_count: u32,
+}
+
+fn crc32_ieee_bytes(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+struct ZipStoreEntryMeta {
+    name_bytes: Vec<u8>,
+    crc: u32,
+    size: u32,
+    offset: u32,
+}
+
+struct ZipStoreWriter {
+    buf: Vec<u8>,
+    entries: Vec<ZipStoreEntryMeta>,
+}
+
+impl ZipStoreWriter {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(256 * 1024),
+            entries: Vec::new(),
+        }
+    }
+
+    fn add_entry(&mut self, name: &str, data: &[u8]) {
+        let name_bytes = name.as_bytes().to_vec();
+        let size = data.len() as u32;
+        let crc = crc32_ieee_bytes(data);
+        let offset = self.buf.len() as u32;
+        let name_len = name_bytes.len() as u16;
+
+        // Local file header (30 bytes + name)
+        self.buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        self.buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        self.buf.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
+        self.buf.extend_from_slice(&0u16.to_le_bytes()); // compression 0 = store
+        self.buf.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        self.buf.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        self.buf.extend_from_slice(&crc.to_le_bytes());
+        self.buf.extend_from_slice(&size.to_le_bytes());
+        self.buf.extend_from_slice(&size.to_le_bytes());
+        self.buf.extend_from_slice(&name_len.to_le_bytes());
+        self.buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        self.buf.extend_from_slice(&name_bytes);
+        self.buf.extend_from_slice(data);
+
+        self.entries.push(ZipStoreEntryMeta {
+            name_bytes,
+            crc,
+            size,
+            offset,
+        });
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        let cd_start = self.buf.len() as u32;
+        for entry in &self.entries {
+            let name_len = entry.name_bytes.len() as u16;
+            self.buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            self.buf.extend_from_slice(&20u16.to_le_bytes());
+            self.buf.extend_from_slice(&20u16.to_le_bytes());
+            self.buf.extend_from_slice(&0x0800u16.to_le_bytes());
+            self.buf.extend_from_slice(&0u16.to_le_bytes());
+            self.buf.extend_from_slice(&0u16.to_le_bytes());
+            self.buf.extend_from_slice(&0u16.to_le_bytes());
+            self.buf.extend_from_slice(&entry.crc.to_le_bytes());
+            self.buf.extend_from_slice(&entry.size.to_le_bytes());
+            self.buf.extend_from_slice(&entry.size.to_le_bytes());
+            self.buf.extend_from_slice(&name_len.to_le_bytes());
+            self.buf.extend_from_slice(&0u16.to_le_bytes());
+            self.buf.extend_from_slice(&0u16.to_le_bytes());
+            self.buf.extend_from_slice(&0u16.to_le_bytes());
+            self.buf.extend_from_slice(&0u16.to_le_bytes());
+            self.buf.extend_from_slice(&0u32.to_le_bytes());
+            self.buf.extend_from_slice(&entry.offset.to_le_bytes());
+            self.buf.extend_from_slice(&entry.name_bytes);
+        }
+        let cd_size = (self.buf.len() as u32).saturating_sub(cd_start);
+        let count = (self.entries.len().min(u16::MAX as usize)) as u16;
+
+        // End of central directory (22 bytes)
+        self.buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        self.buf.extend_from_slice(&0u16.to_le_bytes());
+        self.buf.extend_from_slice(&0u16.to_le_bytes());
+        self.buf.extend_from_slice(&count.to_le_bytes());
+        self.buf.extend_from_slice(&count.to_le_bytes());
+        self.buf.extend_from_slice(&cd_size.to_le_bytes());
+        self.buf.extend_from_slice(&cd_start.to_le_bytes());
+        self.buf.extend_from_slice(&0u16.to_le_bytes());
+        self.buf
+    }
+}
+
+fn is_bad_manga_page_img(src: &str, sig_extra: &str) -> bool {
+    let lower = format!("{src} {sig_extra}").to_ascii_lowercase();
+    [
+        "avatar",
+        "logo",
+        "icon",
+        "favicon",
+        "spinner",
+        "loading",
+        "placeholder",
+        "1x1",
+        "pixel",
+        "emoji",
+        "badge",
+        "banner",
+        "button",
+        "thumb_small",
+        ".svg",
+        "/static/css",
+        "advertisement",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn extract_html_manga_images_and_chapters_rust(
+    html: &str,
+    page_url: &tauri::Url,
+) -> (Vec<String>, Vec<MangaDownloadChapterItem>, Option<String>) {
+    let lower = html.to_ascii_lowercase();
+    let page_url_str = page_url.as_str();
+    let mut images = Vec::new();
+    let mut seen_imgs = std::collections::HashSet::new();
+
+    let push_img = |raw: &str,
+                    extra: &str,
+                    imgs: &mut Vec<String>,
+                    seen: &mut std::collections::HashSet<String>| {
+        if imgs.len() >= 250 {
+            return;
+        }
+        let cleaned = raw.trim().trim_matches('"').trim_matches('\'').replace("\\/", "/");
+        if cleaned.is_empty() || cleaned.to_ascii_lowercase().starts_with("data:") {
+            return;
+        }
+        if let Some(resolved) = resolve_candidate_url_with_base(&cleaned, page_url) {
+            if !is_bad_manga_page_img(&resolved, extra) && !seen.contains(&resolved) {
+                seen.insert(resolved.clone());
+                imgs.push(resolved);
+            }
+        }
+    };
+
+    // 1. Scan <img> elements
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<img") {
+        let start = pos + rel;
+        let after = start + 4;
+        if after < lower.len()
+            && (lower.as_bytes()[after].is_ascii_whitespace() || lower.as_bytes()[after] == b'>')
+        {
+            if let Some(gt_rel) = lower[start..].find('>') {
+                let tag = &html[start..=start + gt_rel];
+                let attrs = parse_tag_attrs_simple(tag);
+                let extra = format!(
+                    "{} {}",
+                    attrs.get("class").map(String::as_str).unwrap_or(""),
+                    attrs.get("alt").map(String::as_str).unwrap_or("")
+                );
+                for attr_key in ["data-src", "data-original", "data-lazy-src", "data-url", "src"] {
+                    if let Some(v) = attrs.get(attr_key) {
+                        push_img(v, &extra, &mut images, &mut seen_imgs);
+                    }
+                }
+                pos = start + gt_rel + 1;
+                continue;
+            }
+        }
+        pos = after;
+    }
+
+    // 2. Scan embedded JSON/JS image URLs (common in comic reader pages)
+    let mut sp = 0;
+    let bytes = html.as_bytes();
+    while sp < bytes.len() && images.len() < 250 {
+        let Some(rel) = html[sp..].find("http") else {
+            break;
+        };
+        let s = sp + rel;
+        let mut e = s + 4;
+        while e < bytes.len() {
+            let ch = bytes[e];
+            if matches!(
+                ch,
+                b'"' | b'\'' | b'<' | b'>' | b' ' | b'\n' | b'\r' | b'\t' | b')' | b']' | b'}' | b','
+            ) {
+                break;
+            }
+            e += 1;
+        }
+        let cand = html[s..e].replace("\\/", "/");
+        let cand_l = cand.to_ascii_lowercase();
+        let path_part = cand_l.split('?').next().unwrap_or(&cand_l);
+        if path_part.ends_with(".jpg")
+            || path_part.ends_with(".jpeg")
+            || path_part.ends_with(".png")
+            || path_part.ends_with(".webp")
+        {
+            push_img(&cand, "", &mut images, &mut seen_imgs);
+        }
+        sp = e.max(s + 4);
+    }
+
+    // 3. Scan <a> for chapter links + direct image links + next page
+    let mut chapters = Vec::new();
+    let mut seen_chap = std::collections::HashSet::new();
+    let mut next_page_url: Option<String> = None;
+
+    let mut apos = 0;
+    while let Some(rel) = lower[apos..].find("<a") {
+        let start = apos + rel;
+        let after = start + 2;
+        if after < lower.len()
+            && (lower.as_bytes()[after].is_ascii_whitespace() || lower.as_bytes()[after] == b'>')
+        {
+            if let Some(gt_rel) = lower[start..].find('>') {
+                let tag_end = start + gt_rel;
+                let open_tag = &html[start..=tag_end];
+                let close_rel = lower[tag_end + 1..].find("</a>");
+                let inner = close_rel
+                    .map(|cr| &html[tag_end + 1..tag_end + 1 + cr])
+                    .unwrap_or("");
+                let attrs = parse_tag_attrs_simple(open_tag);
+                if let Some(resolved) = attrs
+                    .get("href")
+                    .and_then(|h| resolve_candidate_url_with_base(h, page_url))
+                {
+                    if !is_skippable_site_href_rust(&resolved, page_url_str) {
+                        let res_l = resolved.to_ascii_lowercase();
+                        let path_part = res_l.split('?').next().unwrap_or(&res_l);
+                        if path_part.ends_with(".jpg")
+                            || path_part.ends_with(".jpeg")
+                            || path_part.ends_with(".png")
+                            || path_part.ends_with(".webp")
+                        {
+                            push_img(&resolved, "", &mut images, &mut seen_imgs);
+                        } else {
+                            let text = strip_html_tags_to_text(inner);
+                            let rel_attr = attrs
+                                .get("rel")
+                                .map(|s| s.to_ascii_lowercase())
+                                .unwrap_or_default();
+                            if next_page_url.is_none()
+                                && (rel_attr == "next"
+                                    || matches!(
+                                        text.as_str(),
+                                        "下一页" | "下一頁" | "›" | "»"
+                                    )
+                                    || text.eq_ignore_ascii_case("next"))
+                            {
+                                next_page_url = Some(resolved);
+                            } else if chapters.len() < 200 && !seen_chap.contains(&resolved) {
+                                let text_l = text.to_ascii_lowercase();
+                                let looks_chap_url = res_l.contains("/chapter")
+                                    || res_l.contains("/ep")
+                                    || res_l.contains("/read")
+                                    || res_l.contains("/view")
+                                    || res_l.contains("/comic-");
+                                let looks_chap_txt = text.contains('话')
+                                    || text.contains('話')
+                                    || text.contains('章')
+                                    || text.contains('卷')
+                                    || text_l.contains("ch.")
+                                    || text_l.contains("chapter")
+                                    || text_l.contains("vol.")
+                                    || text_l.contains("ep.");
+                                if (looks_chap_url || looks_chap_txt)
+                                    && (1..=100).contains(&text.chars().count())
+                                {
+                                    seen_chap.insert(resolved.clone());
+                                    let idx = chapters.len() + 1;
+                                    chapters.push(MangaDownloadChapterItem {
+                                        id: format!("ch-{idx}"),
+                                        title: text.clone(),
+                                        label: text,
+                                        url: resolved,
+                                        lang: None,
+                                        pages_count: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                apos = tag_end + 1;
+                continue;
+            }
+        }
+        apos = after;
+    }
+
+    (images, chapters, next_page_url)
+}
+
+#[tauri::command]
+async fn cmd_inspect_manga_download(
+    app: tauri::AppHandle,
+    url: String,
+) -> Result<MangaDownloadInspectResult, String> {
+    let raw_input = url.trim();
+    if raw_input.is_empty() {
+        return Ok(MangaDownloadInspectResult {
+            ok: false,
+            url: String::new(),
+            title: String::new(),
+            engine: "html".to_string(),
+            chapters: Vec::new(),
+            images: Vec::new(),
+            next_page_url: None,
+            error: "请输入有效的漫画网页或章节地址".to_string(),
+        });
+    }
+    let normalized = if raw_input.to_ascii_lowercase().starts_with("http://")
+        || raw_input.to_ascii_lowercase().starts_with("https://")
+    {
+        raw_input.to_string()
+    } else {
+        format!("https://{raw_input}")
+    };
+    let parsed_target: tauri::Url = normalized.parse().map_err(|_| "网址格式无效".to_string())?;
+    let host_clean = parsed_target
+        .host_str()
+        .unwrap_or("")
+        .trim_start_matches("www.")
+        .to_ascii_lowercase();
+
+    let base_dir = resolve_storage_dir(&app).ok();
+    let tmp_dir = base_dir.clone().unwrap_or_else(std::env::temp_dir);
+    let _ = fs::create_dir_all(&tmp_dir);
+
+    // MangaDex chapter -> fetch page images via at-home server
+    if host_clean == "mangadex.org" {
+        let segs: Vec<&str> = parsed_target.path().split('/').filter(|s| !s.is_empty()).collect();
+        if segs.len() >= 2 && segs[0] == "chapter" {
+            let ch_id = segs[1];
+            let endpoint = format!("https://api.mangadex.org/at-home/server/{ch_id}");
+            if let Ok((code, _, _, bytes)) = curl_fetch_raw_with_ua(
+                &endpoint,
+                None,
+                "application/json",
+                "4194304",
+                "20",
+                &tmp_dir,
+                base_dir.as_deref(),
+                "md_chapter_img",
+                Some("AnimeBoard/1.0"),
+            ) {
+                if code < 400 {
+                    if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        let base_url = parsed
+                            .get("baseUrl")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("https://uploads.mangadex.org");
+                        let hash = parsed
+                            .get("chapter")
+                            .and_then(|c| c.get("hash"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let data_arr = parsed
+                            .get("chapter")
+                            .and_then(|c| c.get("data"))
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        if !hash.is_empty() && !data_arr.is_empty() {
+                            let images: Vec<String> = data_arr
+                                .iter()
+                                .filter_map(|v| v.as_str())
+                                .map(|fname| {
+                                    format!(
+                                        "{}/data/{}/{}",
+                                        base_url.trim_end_matches('/'),
+                                        hash,
+                                        fname
+                                    )
+                                })
+                                .collect();
+                            return Ok(MangaDownloadInspectResult {
+                                ok: true,
+                                url: normalized,
+                                title: format!("Chapter {ch_id}"),
+                                engine: "mangadex".to_string(),
+                                chapters: Vec::new(),
+                                images,
+                                next_page_url: None,
+                                error: String::new(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // MangaDex title -> list chapters
+        if segs.len() >= 2 && segs[0] == "title" {
+            let manga_id = segs[1];
+            let feed_url = format!(
+                "https://api.mangadex.org/manga/{manga_id}/feed?limit=120&order[volume]=asc&order[chapter]=asc&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica"
+            );
+            if let Ok((code, _, _, bytes)) = curl_fetch_raw_with_ua(
+                &feed_url,
+                None,
+                "application/json",
+                "6291456",
+                "20",
+                &tmp_dir,
+                base_dir.as_deref(),
+                "md_feed",
+                Some("AnimeBoard/1.0"),
+            ) {
+                if code < 400 {
+                    if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        let arr = parsed
+                            .get("data")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut chapters = Vec::new();
+                        for item in arr {
+                            let Some(cid) = item.get("id").and_then(|v| v.as_str()) else {
+                                continue;
+                            };
+                            let attr = &item["attributes"];
+                            let ch_num = attr.get("chapter").and_then(|v| v.as_str()).unwrap_or("");
+                            let vol_num = attr.get("volume").and_then(|v| v.as_str()).unwrap_or("");
+                            let ch_title = attr.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                            let lang = attr
+                                .get("translatedLanguage")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+                            let pages_count = attr
+                                .get("pages")
+                                .and_then(|v| v.as_u64())
+                                .map(|n| n as u32);
+                            let mut label_parts = Vec::new();
+                            if !vol_num.is_empty() {
+                                label_parts.push(format!("Vol.{vol_num}"));
+                            }
+                            if !ch_num.is_empty() {
+                                label_parts.push(format!("Ch.{ch_num}"));
+                            } else {
+                                label_parts.push("单篇".to_string());
+                            }
+                            if !ch_title.trim().is_empty() {
+                                label_parts.push(ch_title.trim().to_string());
+                            }
+                            let label = label_parts.join(" ");
+                            chapters.push(MangaDownloadChapterItem {
+                                id: cid.to_string(),
+                                title: label.clone(),
+                                label,
+                                url: format!("https://mangadex.org/chapter/{cid}"),
+                                lang,
+                                pages_count,
+                            });
+                        }
+                        return Ok(MangaDownloadInspectResult {
+                            ok: true,
+                            url: normalized,
+                            title: format!("MangaDex #{manga_id}"),
+                            engine: "mangadex".to_string(),
+                            chapters,
+                            images: Vec::new(),
+                            next_page_url: None,
+                            error: String::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let (code, _ct, final_url, bytes) = curl_fetch_raw(
+        &normalized,
+        None,
+        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "4194304",
+        "20",
+        &tmp_dir,
+        base_dir.as_deref(),
+        "manga_dl_html",
+    )?;
+    if code >= 400 {
+        return Ok(MangaDownloadInspectResult {
+            ok: false,
+            url: final_url,
+            title: String::new(),
+            engine: "html".to_string(),
+            chapters: Vec::new(),
+            images: Vec::new(),
+            next_page_url: None,
+            error: format!("网页返回状态码 {code}（若需要登录或验证，请点“浏览器纯净窗打开”后使用浮窗「打包CBZ」）"),
+        });
+    }
+
+    let html = String::from_utf8_lossy(&bytes).to_string();
+    let final_parsed: tauri::Url = final_url.parse().unwrap_or(parsed_target);
+    let (title, _, _, _, _) = extract_html_preview_metadata(&html, &final_parsed);
+    let (images, chapters, next_page_url) =
+        extract_html_manga_images_and_chapters_rust(&html, &final_parsed);
+
+    Ok(MangaDownloadInspectResult {
+        ok: true,
+        url: final_url,
+        title,
+        engine: "html".to_string(),
+        chapters,
+        images,
+        next_page_url,
+        error: String::new(),
+    })
+}
+
+fn escape_xml_text(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+#[tauri::command]
+async fn cmd_pack_manga_download(
+    app: tauri::AppHandle,
+    title: String,
+    format: String,
+    referer: String,
+    custom_dir: Option<String>,
+    comic_meta_json: Option<String>,
+    chapters: Vec<MangaDownloadSaveChapter>,
+    direct_urls: Vec<String>,
+) -> Result<MangaDownloadSaveResult, String> {
+    let base_dir = resolve_storage_dir(&app)?;
+    let out_dir = match custom_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => PathBuf::from(custom),
+        None => base_dir.join("MangaDownloads"),
+    };
+    fs::create_dir_all(&out_dir).map_err(|e| format!("创建漫画保存目录失败: {e}"))?;
+
+    let ext_out = if format.trim().eq_ignore_ascii_case("zip") {
+        "zip"
+    } else {
+        "cbz"
+    };
+    let safe_title = sanitize_asmr_segment(&title, "manga");
+    let mut target_path = out_dir.join(format!("{safe_title}.{ext_out}"));
+    if target_path.exists() {
+        for idx in 2..=99 {
+            let cand = out_dir.join(format!("{safe_title} ({idx}).{ext_out}"));
+            if !cand.exists() {
+                target_path = cand;
+                break;
+            }
+        }
+    }
+
+    let tmp_dir = base_dir.clone();
+    let mut tasks: Vec<(String, String)> = Vec::new();
+    for ch in chapters {
+        let folder = sanitize_asmr_segment(&ch.folder_name, "chapter");
+        for (idx, u) in ch.urls.into_iter().enumerate() {
+            let trimmed = u.trim().to_string();
+            let low = trimmed.to_ascii_lowercase();
+            if low.starts_with("http://") || low.starts_with("https://") {
+                tasks.push((format!("{folder}/{:03}", idx + 1), trimmed));
+            }
+        }
+    }
+    for (idx, u) in direct_urls.into_iter().enumerate() {
+        let trimmed = u.trim().to_string();
+        let low = trimmed.to_ascii_lowercase();
+        if low.starts_with("http://") || low.starts_with("https://") {
+            tasks.push((format!("{:03}", idx + 1), trimmed));
+        }
+    }
+
+    let total = tasks.len();
+    let mut zip = ZipStoreWriter::new();
+    let mut saved_count: u32 = 0;
+    let mut failed_count: u32 = 0;
+
+    if let Some(meta_raw) = comic_meta_json.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Ok(meta) = serde_json::from_str::<serde_json::Value>(meta_raw) {
+            let t = escape_xml_text(meta.get("title").and_then(|v| v.as_str()).unwrap_or(&title));
+            let a = escape_xml_text(meta.get("author").and_then(|v| v.as_str()).unwrap_or(""));
+            let s = escape_xml_text(meta.get("summary").and_then(|v| v.as_str()).unwrap_or(""));
+            let g = escape_xml_text(meta.get("tags").and_then(|v| v.as_str()).unwrap_or(""));
+            let w = escape_xml_text(meta.get("url").and_then(|v| v.as_str()).unwrap_or(&referer));
+            let xml = format!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+                 <ComicInfo>\n  <Title>{t}</Title>\n  <Writer>{a}</Writer>\n  <Summary>{s}</Summary>\n  <Genre>{g}</Genre>\n  <Web>{w}</Web>\n</ComicInfo>\n"
+            );
+            zip.add_entry("ComicInfo.xml", xml.as_bytes());
+        }
+    }
+
+    let ref_opt = if referer.trim().is_empty() {
+        None
+    } else {
+        Some(referer.trim())
+    };
+
+    for (i, (stem, img_url)) in tasks.into_iter().enumerate() {
+        let _ = app.emit_to(
+            "main",
+            "manga-download-progress",
+            serde_json::json!({
+                "current": i + 1,
+                "total": total,
+                "saved": saved_count,
+                "failed": failed_count,
+            }),
+        );
+        match curl_fetch_raw(
+            &img_url,
+            ref_opt,
+            "image/avif,image/webp,image/png,image/jpeg,*/*;q=0.8",
+            "20971520",
+            "30",
+            &tmp_dir,
+            Some(base_dir.as_path()),
+            "manga_pack_img",
+        ) {
+            Ok((code, ct, _, bytes)) if code < 400 && bytes.len() >= 256 => {
+                let ext = detect_image_ext_from_bytes(&bytes).unwrap_or_else(|| {
+                    let ctl = ct.to_ascii_lowercase();
+                    if ctl.contains("png") {
+                        "png"
+                    } else if ctl.contains("webp") {
+                        "webp"
+                    } else if ctl.contains("gif") {
+                        "gif"
+                    } else {
+                        "jpg"
+                    }
+                });
+                zip.add_entry(&format!("{stem}.{ext}"), &bytes);
+                saved_count += 1;
+            }
+            _ => {
+                failed_count += 1;
+            }
+        }
+    }
+
+    if total > 0 && saved_count == 0 {
+        return Err("未能成功下载任何漫画图片（目标站点可能需要登录或存在防盗链）".to_string());
+    }
+
+    let zip_bytes = zip.finish();
+    let total_bytes = zip_bytes.len() as u64;
+    fs::write(&target_path, &zip_bytes).map_err(|e| format!("写入本地压缩包失败: {e}"))?;
+
+    Ok(MangaDownloadSaveResult {
+        file_path: target_path.to_string_lossy().to_string(),
+        bytes: total_bytes,
+        saved_count,
+        failed_count,
+    })
+}
+
 #[tauri::command]
 async fn cmd_download_asmr_track(
     app: tauri::AppHandle,
@@ -7704,6 +9035,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            manga_collect_bridge::ensure_started(app.handle().clone());
             if let Some(win_cfg) = app.config().app.windows.first() {
                 let subframe_script = contained_fullscreen_script(true);
                 let mut builder = tauri::WebviewWindowBuilder::from_config(app.handle(), win_cfg)?
@@ -7726,6 +9058,8 @@ pub fn run() {
             cmd_fetch_remote_image,
             cmd_fetch_manga_preview,
             cmd_browse_manga_site,
+            cmd_inspect_manga_download,
+            cmd_pack_manga_download,
             cmd_get_asmr_download_dir,
             cmd_change_asmr_download_dir,
             cmd_open_asmr_dir,
@@ -7754,6 +9088,7 @@ pub fn run() {
             cmd_open_player_window,
             cmd_open_manga_clean_window,
             cmd_take_pending_manga_clean_collects,
+            cmd_get_manga_collect_bridge_port,
             cmd_open_in_browser,
             cmd_prepare_clean_window_extension,
             cmd_open_local_target,

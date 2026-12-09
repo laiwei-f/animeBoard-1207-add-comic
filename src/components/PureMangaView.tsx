@@ -7,6 +7,8 @@ import {
   ChevronDown,
   ClipboardPaste,
   Compass,
+  Copy,
+  Download,
   ExternalLink,
   FolderOpen,
   Globe,
@@ -14,8 +16,10 @@ import {
   Link2,
   Loader2,
   MoveVertical,
+  Package,
   Pencil,
   Plus,
+  Puzzle,
   RefreshCw,
   RotateCcw,
   Search,
@@ -28,6 +32,7 @@ import {
   User,
   X,
 } from 'lucide-react';
+import JSZip from 'jszip';
 import type { LinkItem, OpenerConfig, PureMangaItem, PureMangaStatus } from '../types';
 import {
   cacheRemoteCoverLocally,
@@ -41,9 +46,13 @@ import {
   saveLocalCoverFromDataUrl,
 } from '../utils/coverStorage';
 import {
+  buildCleanWindowUserscript,
+  downloadBlobFile,
+  downloadTextFile,
   getTauriInvoke,
   isLocalPath,
   openExternalOrLocalLink,
+  openLocalWithAction,
   openTauriBrowserWindow,
   openTauriMangaCleanWindow,
   safeHref,
@@ -118,6 +127,41 @@ interface MangaSiteBrowseResponse {
   works: MangaSiteWorkPreview[];
   navLinks: MangaSiteNavLink[];
   error?: string;
+}
+
+interface MangaDownloadChapterItem {
+  id: string;
+  title: string;
+  label: string;
+  url: string;
+  lang?: string;
+  pagesCount?: number;
+}
+
+interface MangaDownloadInspectResult {
+  ok: boolean;
+  url: string;
+  title: string;
+  engine: string;
+  chapters: MangaDownloadChapterItem[];
+  images: string[];
+  nextPageUrl?: string | null;
+  error: string;
+}
+
+interface MangaDownloadProgress {
+  current: number;
+  total: number;
+  saved: number;
+  failed: number;
+  phase?: string;
+}
+
+interface MangaDownloadSaveResult {
+  filePath: string;
+  bytes: number;
+  savedCount: number;
+  failedCount: number;
 }
 
 const STATUS_OPTIONS: PureMangaStatus[] = ['想看', '追更中', '养肥中', '已看完', '搁置'];
@@ -328,12 +372,33 @@ function sanitizeExtraLinks(links?: LinkItem[]): LinkItem[] {
   for (const lk of links) {
     const rawUrl = String(lk?.url || '').trim();
     if (!rawUrl) continue;
+    if (isLocalPath(rawUrl)) {
+      const label = String(lk?.label || '').trim() || '本地文件';
+      cleaned.push({ label, url: rawUrl });
+      continue;
+    }
     const normalized = normalizeInputHttpUrl(rawUrl);
     if (!safeHref(normalized)) continue;
     const label = String(lk?.label || '').trim() || getHostLabel(normalized);
     cleaned.push({ label, url: normalized });
   }
   return cleaned;
+}
+
+function sanitizeArchiveSegment(raw: string, fallback = 'manga'): string {
+  const cleaned = String(raw || '')
+    .replace(/[<>:"/\\|?*\x00-\x1F]+/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[.\s]+|[.\s]+$/g, '');
+  return (cleaned || fallback).slice(0, 80);
+}
+
+function escapeXmlText(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 function parseTags(raw: string): string[] {
@@ -527,6 +592,7 @@ interface PureMangaCardProps {
   onFilterByAuthor: (author: string) => void;
   onRefreshCover: (item: PureMangaItem) => void;
   onOpenQuickAddLink: (item: PureMangaItem) => void;
+  onOpenDownload: (item: PureMangaItem) => void;
   onOpenEdit: (item: PureMangaItem) => void;
   onRequestDelete: (item: PureMangaItem) => void;
 }
@@ -551,6 +617,7 @@ const PureMangaCard: React.FC<PureMangaCardProps> = ({
   onFilterByAuthor,
   onRefreshCover,
   onOpenQuickAddLink,
+  onOpenDownload,
   onOpenEdit,
   onRequestDelete,
 }) => {
@@ -596,8 +663,6 @@ const PureMangaCard: React.FC<PureMangaCardProps> = ({
   const isWidthClamped = idealWidth < minW || idealWidth > maxW;
 
   const primaryLabel = item.siteName?.trim() || getHostLabel(item.url) || '主站';
-  const visibleExtraLinks = extraLinks.slice(0, 2);
-  const overflowExtraCount = Math.max(0, extraLinks.length - visibleExtraLinks.length);
 
   return (
     <article
@@ -666,10 +731,12 @@ const PureMangaCard: React.FC<PureMangaCardProps> = ({
           )}
         </div>
 
-        {/* Bottom-right Open Link Badge */}
-        <span className="pointer-events-none absolute bottom-2 right-2 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-black/60 backdrop-blur-xs text-white text-[10px] font-medium opacity-0 group-hover:opacity-100 transition-opacity">
+        {/* Bottom-right Compact Open Link Icon Badge */}
+        <span
+          className="pointer-events-none absolute bottom-2 right-2 w-6 h-6 rounded-md bg-black/60 backdrop-blur-xs text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
+          title={`打开：${primaryLabel}`}
+        >
           <ExternalLink className="w-3 h-3" />
-          打开网页
         </span>
       </div>
 
@@ -761,38 +828,26 @@ const PureMangaCard: React.FC<PureMangaCardProps> = ({
             />
           </div>
 
-          {/* Multiple Browsing URLs & Card Actions */}
-          <div className="flex items-center justify-between gap-1.5 pt-0.5">
-            <div className="flex items-center gap-1 flex-wrap min-w-0 relative" data-manga-links-menu>
+          {/* Simplified Browsing Link Icons & Card Actions */}
+          <div className="flex items-center justify-between gap-1 pt-0.5">
+            <div className="flex items-center gap-1 min-w-0 relative" data-manga-links-menu>
               <button
                 type="button"
                 onClick={() => onOpenLink(item.url)}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-zinc-100 hover:bg-pink-50 text-[10px] font-medium text-zinc-700 hover:text-pink-700 transition-colors max-w-[84px]"
+                className="w-6 h-6 rounded-md bg-zinc-100 hover:bg-pink-50 text-zinc-700 hover:text-pink-700 inline-flex items-center justify-center transition-colors shrink-0"
+                title={`打开${extraLinks.length > 0 ? '主站' : ''}：${primaryLabel}`}
               >
-                <ExternalLink className="w-2.5 h-2.5 shrink-0" />
-                <span className="truncate">{primaryLabel}</span>
+                <ExternalLink className="w-3.5 h-3.5" />
               </button>
 
-              {visibleExtraLinks.map((lk, idx) => (
-                <button
-                  key={`${lk.url}-${idx}`}
-                  type="button"
-                  onClick={() => onOpenLink(lk.url)}
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50/80 hover:bg-sky-100 border border-sky-200/70 text-[10px] font-medium text-sky-800 transition-colors max-w-[80px]"
-                >
-                  <ExternalLink className="w-2.5 h-2.5 shrink-0" />
-                  <span className="truncate">{lk.label}</span>
-                </button>
-              ))}
-
-              {overflowExtraCount > 0 && (
+              {extraLinks.length > 0 && (
                 <button
                   type="button"
                   onClick={() => onToggleLinksMenu(item.id)}
-                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-zinc-100 hover:bg-zinc-200 text-[10px] font-medium text-zinc-700 transition-colors"
-                  title="查看全部浏览网址"
+                  className="h-6 px-1.5 rounded-md bg-sky-50/90 hover:bg-sky-100 border border-sky-200/70 text-[10px] font-medium text-sky-800 inline-flex items-center gap-0.5 transition-colors shrink-0"
+                  title={`查看全部 ${1 + extraLinks.length} 个浏览网址`}
                 >
-                  <span>+{overflowExtraCount}</span>
+                  <span>+{extraLinks.length}</span>
                   <ChevronDown className="w-2.5 h-2.5" />
                 </button>
               )}
@@ -800,7 +855,7 @@ const PureMangaCard: React.FC<PureMangaCardProps> = ({
               <button
                 type="button"
                 onClick={() => onOpenQuickAddLink(item)}
-                className="inline-flex items-center justify-center w-5 h-5 rounded border border-dashed border-zinc-300 text-zinc-400 hover:border-pink-400 hover:text-pink-600 transition-colors shrink-0"
+                className="w-5 h-5 rounded border border-dashed border-zinc-300 text-zinc-400 hover:border-pink-400 hover:text-pink-600 inline-flex items-center justify-center transition-colors shrink-0"
                 title="快速添加浏览网址"
               >
                 <Plus className="w-3 h-3" />
@@ -836,11 +891,32 @@ const PureMangaCard: React.FC<PureMangaCardProps> = ({
                       <ExternalLink className="w-3 h-3 shrink-0 text-sky-600" />
                     </button>
                   ))}
+                  <div className="pt-1 border-t border-zinc-100">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onToggleLinksMenu(item.id);
+                        onOpenQuickAddLink(item);
+                      }}
+                      className="w-full flex items-center gap-1.5 px-2 py-1 rounded-lg hover:bg-zinc-50 text-[11px] text-pink-700 font-medium text-left"
+                    >
+                      <Plus className="w-3 h-3 shrink-0" />
+                      <span>添加新浏览网址…</span>
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
 
             <div className="flex items-center gap-0.5 shrink-0 text-zinc-400">
+              <button
+                type="button"
+                onClick={() => onOpenDownload(item)}
+                className="p-1 hover:text-pink-600 transition-colors"
+                title="打包下载到本地 (.cbz/.zip)"
+              >
+                <Download className="w-3.5 h-3.5" />
+              </button>
               <button
                 type="button"
                 onClick={() => onRefreshCover(item)}
@@ -967,6 +1043,34 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
   const [collectingWorkKeys, setCollectingWorkKeys] = useState<Set<string>>(() => new Set());
   const siteBrowseSeqRef = useRef(0);
   const cleanCollectHandlerRef = useRef<(payload: MangaCleanWindowCollectPayload) => Promise<void>>(async () => {});
+
+  // Browser-profile clean window extension helper modal
+  const [cleanExtHelperOpen, setCleanExtHelperOpen] = useState(false);
+  const [cleanExtDir, setCleanExtDir] = useState('');
+  const [cleanExtPreparing, setCleanExtPreparing] = useState(false);
+
+  // Local manga CBZ/ZIP package downloader modal
+  const [downloadTarget, setDownloadTarget] = useState<PureMangaItem | null>(null);
+  const [dlUrl, setDlUrl] = useState('');
+  const [dlTitle, setDlTitle] = useState('');
+  const [dlFormat, setDlFormat] = useState<'cbz' | 'zip'>('cbz');
+  const [dlCustomDir, setDlCustomDir] = useState('');
+  const [dlFollowNextPages, setDlFollowNextPages] = useState(true);
+  const [dlAppendLinkOnSave, setDlAppendLinkOnSave] = useState(true);
+  const [dlInspecting, setDlInspecting] = useState(false);
+  const [dlInspectError, setDlInspectError] = useState<string | null>(null);
+  const [dlInspectData, setDlInspectData] = useState<MangaDownloadInspectResult | null>(null);
+  const [dlSelectedChapterIds, setDlSelectedChapterIds] = useState<string[]>([]);
+  const [dlManualUrlsText, setDlManualUrlsText] = useState('');
+  const [dlPacking, setDlPacking] = useState(false);
+  const [dlProgress, setDlProgress] = useState<MangaDownloadProgress | null>(null);
+  const [dlResult, setDlResult] = useState<{
+    fileName: string;
+    filePath?: string;
+    bytes: number;
+    savedCount: number;
+    failedCount: number;
+  } | null>(null);
 
   const isTauriEnv = Boolean(getTauriInvoke());
 
@@ -1581,7 +1685,12 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
       return;
     }
     if (getTauriInvoke()) {
-      void openTauriBrowserWindow(href, onToast, { appMode: true }, '阅读').then((ok) => {
+      void openTauriBrowserWindow(
+        href,
+        onToast,
+        { appMode: true, isolateCleanProfile: false },
+        '阅读'
+      ).then((ok) => {
         if (!ok) {
           openExternalOrLocalLink(href, localOpenMode, openerCfg, onToast);
         }
@@ -1718,15 +1827,48 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
     }
   };
 
+  const handlePrepareCleanWindowExtension = async (openDir = true) => {
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    setCleanExtPreparing(true);
+    try {
+      const dir = (await invoke('cmd_prepare_clean_window_extension', { openDir })) as string;
+      setCleanExtDir(dir || '');
+      onToast(
+        openDir
+          ? '已生成纯净窗扩展（含一键收录与打包CBZ）并打开文件夹'
+          : '已更新本地纯净窗扩展目录'
+      );
+    } catch (err) {
+      onToast(`生成纯净窗扩展失败：${String(err)}`);
+    } finally {
+      setCleanExtPreparing(false);
+    }
+  };
+
+  const handleCopyText = (val: string, label: string) => {
+    try {
+      if (navigator.clipboard) void navigator.clipboard.writeText(val);
+      onToast(`已复制${label}：${val}`);
+    } catch {
+      onToast(`${label}：${val}`);
+    }
+  };
+
   const handleOpenSavedSite = (site: MangaSiteBookmark) => {
     if (isTauriEnv) {
-      void openTauriMangaCleanWindow(site.url, site.name, onToast).then((ok) => {
-        if (ok) {
-          onToast(`已打开「${site.name}」纯净浏览窗，进入漫画页面后点击右下角「一键收录」即可加入书架`);
-          return;
-        }
-        setActiveSiteId(site.id);
-        setSiteBrowserOpen(true);
+      void openTauriBrowserWindow(
+        site.url,
+        onToast,
+        { appMode: true, isolateCleanProfile: false },
+        `「${site.name}」纯净窗`
+      ).then((ok) => {
+        if (ok) return;
+        void openTauriMangaCleanWindow(site.url, site.name, onToast).then((fallbackOk) => {
+          if (fallbackOk) return;
+          setActiveSiteId(site.id);
+          setSiteBrowserOpen(true);
+        });
       });
       return;
     }
@@ -1744,6 +1886,400 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
       order: 'latestUploadedChapter',
       pushHistory: false,
     });
+  };
+
+  const inspectMangaUrlRaw = async (targetUrl: string): Promise<MangaDownloadInspectResult> => {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      return (await invoke('cmd_inspect_manga_download', { url: targetUrl })) as MangaDownloadInspectResult;
+    }
+    const res = await fetch('/api/manga-download-inspect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: targetUrl }),
+    });
+    return (await res.json()) as MangaDownloadInspectResult;
+  };
+
+  const inspectMangaForDownload = async (rawTargetUrl: string) => {
+    const norm = normalizeInputHttpUrl(rawTargetUrl);
+    if (!norm || !safeHref(norm) || isLocalPath(rawTargetUrl)) {
+      setDlInspectError('请输入有效的 http/https 漫画网页或章节网址');
+      return;
+    }
+    setDlUrl(norm);
+    setDlInspecting(true);
+    setDlInspectError(null);
+    setDlInspectData(null);
+    setDlSelectedChapterIds([]);
+    try {
+      const data = await inspectMangaUrlRaw(norm);
+      setDlInspectData(data);
+      if (data.title && !dlTitle.trim()) {
+        setDlTitle(data.title);
+      }
+      if (!data.ok) {
+        setDlInspectError(data.error || '未能解析该网址的章节或图片');
+      } else if (data.chapters.length > 0) {
+        setDlSelectedChapterIds([data.chapters[0].id]);
+      } else if (data.images.length === 0) {
+        setDlInspectError(
+          '当前页面未直接检测到章节目录或正片图片，可在下方粘贴图片链接、打包仅封面资料，或在浏览器纯净窗打开后使用浮窗「打包CBZ」。'
+        );
+      }
+    } catch (err) {
+      setDlInspectError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDlInspecting(false);
+    }
+  };
+
+  const openDownloadModal = (item: PureMangaItem) => {
+    const candidateUrls = [item.url, ...(item.links || []).map((l) => l.url)].filter(
+      (u) => u && !isLocalPath(u) && /^https?:\/\//i.test(normalizeInputHttpUrl(u))
+    );
+    const initialUrl = candidateUrls[0] ? normalizeInputHttpUrl(candidateUrls[0]) : item.url;
+    setDownloadTarget(item);
+    setDlUrl(initialUrl);
+    setDlTitle(item.title || '未命名漫画');
+    setDlInspectData(null);
+    setDlInspectError(null);
+    setDlSelectedChapterIds([]);
+    setDlManualUrlsText('');
+    setDlProgress(null);
+    setDlResult(null);
+    if (/^https?:\/\//i.test(initialUrl)) {
+      void inspectMangaForDownload(initialUrl);
+    }
+  };
+
+  const handleBrowseCustomDownloadDir = async () => {
+    const win = window as unknown as {
+      __TAURI__?: {
+        dialog?: {
+          open?: (opts: { directory?: boolean; multiple?: boolean; title?: string }) => Promise<string | string[] | null>;
+        };
+      };
+    };
+    const openDlg = win.__TAURI__?.dialog?.open;
+    if (!openDlg) return;
+    try {
+      const picked = await openDlg({ directory: true, multiple: false, title: '选择漫画压缩包保存目录' });
+      if (typeof picked === 'string' && picked.trim()) {
+        setDlCustomDir(picked.trim());
+      }
+    } catch (err) {
+      onToast(`选择目录失败：${String(err)}`);
+    }
+  };
+
+  const handleStartPackDownload = async (metadataOnly = false) => {
+    if (!downloadTarget || dlPacking) return;
+    const baseTitle = dlTitle.trim() || downloadTarget.title || '未命名漫画';
+    const manualUrls = dlManualUrlsText
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => /^https?:\/\//i.test(s));
+
+    setDlPacking(true);
+    setDlResult(null);
+    setDlProgress({ current: 0, total: 1, saved: 0, failed: 0, phase: '正在准备资源列表…' });
+
+    try {
+      const chaptersPayload: Array<{ folderName: string; urls: string[] }> = [];
+      let directUrls: string[] = [];
+
+      if (!metadataOnly) {
+        if (manualUrls.length > 0) {
+          directUrls = Array.from(new Set(manualUrls));
+        } else if (dlInspectData?.chapters?.length && dlSelectedChapterIds.length > 0) {
+          const picked = dlInspectData.chapters.filter((ch) => dlSelectedChapterIds.includes(ch.id));
+          for (let i = 0; i < picked.length; i++) {
+            const ch = picked[i];
+            setDlProgress({
+              current: i + 1,
+              total: picked.length,
+              saved: 0,
+              failed: 0,
+              phase: `正在解析章节页图 (${i + 1}/${picked.length})：${ch.label}`,
+            });
+            try {
+              const chData = await inspectMangaUrlRaw(ch.url);
+              let imgs = [...(chData.images || [])];
+              if (dlFollowNextPages && chData.nextPageUrl) {
+                const seenPages = new Set<string>([ch.url]);
+                let nextUrl: string | null | undefined = chData.nextPageUrl;
+                let step = 0;
+                while (nextUrl && !seenPages.has(nextUrl) && step < 14) {
+                  seenPages.add(nextUrl);
+                  step += 1;
+                  const pg = await inspectMangaUrlRaw(nextUrl);
+                  for (const u of pg.images || []) {
+                    if (!imgs.includes(u)) imgs.push(u);
+                  }
+                  nextUrl = pg.nextPageUrl;
+                }
+              }
+              imgs = Array.from(new Set(imgs));
+              if (imgs.length > 0) {
+                chaptersPayload.push({
+                  folderName: `${String(i + 1).padStart(3, '0')}_${ch.label || ch.title || 'chapter'}`,
+                  urls: imgs,
+                });
+              }
+            } catch {
+              // skip failed chapter inspection
+            }
+          }
+        } else if (dlInspectData?.images?.length) {
+          const seenImg = new Set<string>(dlInspectData.images);
+          directUrls = [...dlInspectData.images];
+          if (dlFollowNextPages && dlInspectData.nextPageUrl) {
+            const seenPages = new Set<string>([dlInspectData.url || dlUrl]);
+            let nextUrl: string | null | undefined = dlInspectData.nextPageUrl;
+            let step = 0;
+            while (nextUrl && !seenPages.has(nextUrl) && step < 14) {
+              seenPages.add(nextUrl);
+              step += 1;
+              setDlProgress({
+                current: step,
+                total: 15,
+                saved: 0,
+                failed: 0,
+                phase: `正在扫描分页图片（第 ${step + 1} 页）…`,
+              });
+              try {
+                const pg = await inspectMangaUrlRaw(nextUrl);
+                for (const u of pg.images || []) {
+                  if (!seenImg.has(u)) {
+                    seenImg.add(u);
+                    directUrls.push(u);
+                  }
+                }
+                nextUrl = pg.nextPageUrl;
+              } catch {
+                break;
+              }
+            }
+          }
+        }
+
+        if (chaptersPayload.length === 0 && directUrls.length === 0) {
+          onToast('未获取到可下载的图片链接，请先勾选章节、粘贴图片地址，或点击「仅打包封面与资料」');
+          setDlProgress(null);
+          return;
+        }
+      }
+
+      const comicMeta = {
+        title: baseTitle,
+        author: downloadTarget.author || '',
+        summary: downloadTarget.description || '',
+        tags: (downloadTarget.tags || []).join(', '),
+        url: dlUrl || downloadTarget.url,
+      };
+      const comicXml = `<?xml version="1.0" encoding="utf-8"?>\n<ComicInfo>\n  <Title>${escapeXmlText(
+        comicMeta.title
+      )}</Title>\n  <Writer>${escapeXmlText(comicMeta.author)}</Writer>\n  <Summary>${escapeXmlText(
+        comicMeta.summary
+      )}</Summary>\n  <Genre>${escapeXmlText(comicMeta.tags)}</Genre>\n  <Web>${escapeXmlText(
+        comicMeta.url
+      )}</Web>\n</ComicInfo>\n`;
+
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        if (metadataOnly && downloadTarget.coverUrl && /^https?:\/\//i.test(downloadTarget.coverUrl)) {
+          directUrls = [downloadTarget.coverUrl];
+        }
+        const totalImages =
+          chaptersPayload.reduce((acc, ch) => acc + ch.urls.length, 0) + directUrls.length;
+        setDlProgress({
+          current: 0,
+          total: Math.max(1, totalImages),
+          saved: 0,
+          failed: 0,
+          phase: metadataOnly ? '正在生成 本地漫画资料包…' : `正在下载并打包 ${totalImages} 张图片…`,
+        });
+
+        let unlisten: (() => void) | null = null;
+        const win = window as unknown as {
+          __TAURI__?: {
+            event?: {
+              listen?: (ev: string, cb: (e: { payload?: unknown }) => void) => Promise<() => void>;
+            };
+          };
+        };
+        if (win.__TAURI__?.event?.listen) {
+          try {
+            unlisten = await win.__TAURI__.event.listen('manga-download-progress', (ev) => {
+              const p = ev.payload as Partial<MangaDownloadProgress> | undefined;
+              if (p && typeof p.current === 'number') {
+                setDlProgress({
+                  current: p.current,
+                  total: Math.max(1, p.total || totalImages),
+                  saved: p.saved || 0,
+                  failed: p.failed || 0,
+                  phase: `正在打包图片 (${p.current}/${p.total || totalImages})…`,
+                });
+              }
+            });
+          } catch {
+            // ignore listener error
+          }
+        }
+
+        try {
+          const saveRes = (await invoke('cmd_pack_manga_download', {
+            title: baseTitle,
+            format: dlFormat,
+            referer: dlUrl || downloadTarget.url,
+            customDir: dlCustomDir.trim() || null,
+            comicMetaJson: JSON.stringify(comicMeta),
+            chapters: chaptersPayload,
+            directUrls,
+          })) as MangaDownloadSaveResult;
+
+          const fileName = saveRes.filePath.split(/[\\/]/).pop() || `${baseTitle}.${dlFormat}`;
+          setDlResult({
+            fileName,
+            filePath: saveRes.filePath,
+            bytes: saveRes.bytes,
+            savedCount: saveRes.savedCount,
+            failedCount: saveRes.failedCount,
+          });
+          onToast(`打包完成：已保存至 ${saveRes.filePath}`);
+
+          if (dlAppendLinkOnSave && saveRes.filePath) {
+            const existing = sanitizeExtraLinks(downloadTarget.links);
+            if (!existing.some((lk) => lk.url === saveRes.filePath)) {
+              const updatedLinks: LinkItem[] = [
+                ...existing,
+                { label: `本地${dlFormat.toUpperCase()}`, url: saveRes.filePath },
+              ];
+              onUpdateItem({
+                ...downloadTarget,
+                links: updatedLinks,
+                updatedAt: Date.now(),
+              });
+              setDownloadTarget((prev) => (prev ? { ...prev, links: updatedLinks } : prev));
+            }
+          }
+        } finally {
+          if (unlisten) {
+            try {
+              unlisten();
+            } catch {
+              // ignore
+            }
+          }
+        }
+        return;
+      }
+
+      // Web browser mode: fetch via /api/manga-download-image and pack with JSZip
+      const zip = new JSZip();
+      zip.file('ComicInfo.xml', comicXml);
+
+      const tasks: Array<{ name: string; url: string }> = [];
+      for (const ch of chaptersPayload) {
+        const folder = sanitizeArchiveSegment(ch.folderName, 'chapter');
+        ch.urls.forEach((u, idx) => {
+          tasks.push({ name: `${folder}/${String(idx + 1).padStart(3, '0')}`, url: u });
+        });
+      }
+      directUrls.forEach((u, idx) => {
+        tasks.push({ name: String(idx + 1).padStart(3, '0'), url: u });
+      });
+
+      let savedCount = 0;
+      let failedCount = 0;
+
+      if (metadataOnly) {
+        const cid = downloadTarget.localCoverId || downloadTarget.id;
+        const cachedDataUrl = cid ? getCachedLocalCoverUrl(cid) || (await loadLocalCoverUrl(cid)) : '';
+        if (cachedDataUrl && cachedDataUrl.startsWith('data:image/')) {
+          const base64 = cachedDataUrl.split(',')[1] || '';
+          const extMatch = cachedDataUrl.match(/^data:image\/([a-z0-9+]+)/i);
+          const ext = extMatch?.[1]?.toLowerCase() === 'jpeg' ? 'jpg' : extMatch?.[1]?.toLowerCase() || 'webp';
+          if (base64) {
+            zip.file(`000_cover.${ext}`, base64, { base64: true });
+            savedCount += 1;
+          }
+        } else if (downloadTarget.coverUrl && /^https?:\/\//i.test(downloadTarget.coverUrl)) {
+          tasks.push({ name: '000_cover', url: downloadTarget.coverUrl });
+        }
+      }
+
+      for (let i = 0; i < tasks.length; i++) {
+        const task = tasks[i];
+        setDlProgress({
+          current: i + 1,
+          total: Math.max(1, tasks.length),
+          saved: savedCount,
+          failed: failedCount,
+          phase: `正在抓取图片 (${i + 1}/${tasks.length})…`,
+        });
+        try {
+          const resp = await fetch('/api/manga-download-image', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              url: task.url,
+              referer: dlUrl || downloadTarget.url,
+            }),
+          });
+          if (!resp.ok) {
+            failedCount += 1;
+            continue;
+          }
+          const ct = (resp.headers.get('content-type') || '').toLowerCase();
+          const buf = await resp.arrayBuffer();
+          if (buf.byteLength < 256) {
+            failedCount += 1;
+            continue;
+          }
+          const ext = ct.includes('png')
+            ? 'png'
+            : ct.includes('webp')
+              ? 'webp'
+              : ct.includes('gif')
+                ? 'gif'
+                : 'jpg';
+          zip.file(`${task.name}.${ext}`, buf);
+          savedCount += 1;
+        } catch {
+          failedCount += 1;
+        }
+      }
+
+      if (tasks.length > 0 && savedCount === 0 && !metadataOnly) {
+        onToast('未能抓取到有效图片（站点可能限制访问，可尝试浏览器纯净窗悬浮栏「打包CBZ」）');
+        return;
+      }
+
+      setDlProgress({
+        current: tasks.length,
+        total: Math.max(1, tasks.length),
+        saved: savedCount,
+        failed: failedCount,
+        phase: '正在生成本地压缩包…',
+      });
+
+      const blob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
+      const fileName = `${sanitizeArchiveSegment(baseTitle, 'manga')}.${dlFormat}`;
+      downloadBlobFile(fileName, blob);
+      setDlResult({
+        fileName,
+        bytes: blob.size,
+        savedCount,
+        failedCount,
+      });
+      onToast(`已导出本地压缩包 ${fileName}`);
+    } catch (err) {
+      onToast(`打包下载失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setDlPacking(false);
+    }
   };
 
   const handleAddSiteBookmark = () => {
@@ -2155,7 +2691,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
         <div className="flex items-center gap-1.5 flex-wrap pt-0.5 text-xs">
           <span className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 mr-0.5">
             <Compass className="w-3.5 h-3.5 text-pink-600" />
-            <span>常用网站{isTauriEnv ? '（点击纯净窗浏览并收录）' : ''}:</span>
+            <span>常用网站{isTauriEnv ? '（浏览器纯净窗 · 沿用插件与登录态）' : ''}:</span>
           </span>
 
           {savedSites.map((site) => (
@@ -2169,7 +2705,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                 className="inline-flex items-center gap-1.5 pl-2.5 pr-2 py-1 text-[11px] font-medium text-zinc-700 hover:text-pink-700"
                 title={
                   isTauriEnv
-                    ? `在纯净窗口中打开 ${site.name}（${site.url}），支持浮窗一键收录`
+                    ? `用主浏览器纯净窗打开 ${site.name}（${site.url}），保留浏览器插件与登录状态`
                     : `站内打开 ${site.name}（${site.url}）浏览作品`
                 }
               >
@@ -2195,6 +2731,21 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
             <Plus className="w-3 h-3" />
             <span>添加网站</span>
           </button>
+
+          {isTauriEnv && (
+            <button
+              type="button"
+              onClick={() => {
+                setCleanExtHelperOpen(true);
+                void handlePrepareCleanWindowExtension(false);
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 bg-white hover:border-pink-300 hover:bg-pink-50/50 text-[11px] font-medium text-zinc-600 hover:text-pink-700 transition-colors"
+              title="配置主浏览器纯净窗扩展：防新标签跳出 + 一键收录到纯漫画 + 打包本页为CBZ"
+            >
+              <Puzzle className="w-3 h-3 text-pink-600" />
+              <span>纯净窗插件助手</span>
+            </button>
+          )}
         </div>
 
         {/* Live Preview & Add Confirmation Form */}
@@ -2927,6 +3478,7 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                   setQuickLinkLabel('');
                   setQuickLinkUrl('');
                 }}
+                onOpenDownload={(it) => openDownloadModal(it)}
                 onOpenEdit={(it) => {
                   setEditRatio(coverRatios[it.id] || it.coverAspectRatio || 0.75);
                   setEditingItem({
@@ -3038,9 +3590,10 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                   onToast('请填写漫画名称');
                   return;
                 }
-                const primaryUrl = normalizeInputHttpUrl(editingItem.url);
+                const primaryRaw = editingItem.url.trim();
+                const primaryUrl = isLocalPath(primaryRaw) ? primaryRaw : normalizeInputHttpUrl(primaryRaw);
                 if (!primaryUrl || !safeHref(primaryUrl)) {
-                  onToast('请填写有效的主浏览网址');
+                  onToast('请填写有效的主浏览网址或本地路径');
                   return;
                 }
                 const cleanedExtras = sanitizeExtraLinks(editingItem.links).filter(
@@ -3851,17 +4404,18 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                     type="button"
                     onClick={() => {
                       setSiteBrowserOpen(false);
-                      void openTauriMangaCleanWindow(
+                      void openTauriBrowserWindow(
                         siteAddressInput,
-                        siteData?.siteName || '纯漫画纯净浏览',
-                        onToast
+                        onToast,
+                        { appMode: true, isolateCleanProfile: false },
+                        '纯净窗'
                       );
                     }}
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-xs font-medium shrink-0"
-                    title="切换为纯净窗口显示当前网站，可直接在网页中一键收录"
+                    title="使用主浏览器纯净窗打开当前网站（沿用浏览器插件与登录态）"
                   >
                     <Globe className="w-3.5 h-3.5" />
-                    <span>纯净窗打开</span>
+                    <span>浏览器纯净窗</span>
                   </button>
                 )}
 
@@ -4142,6 +4696,559 @@ export const PureMangaView: React.FC<PureMangaViewProps> = ({
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Browser-Profile Clean Window Extension Helper Modal */}
+      {cleanExtHelperOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => setCleanExtHelperOpen(false)}
+        >
+          <div
+            className="bg-white border border-zinc-200 rounded-2xl w-full max-w-xl shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-zinc-200 flex items-center justify-between">
+              <span className="inline-flex items-center gap-2 font-semibold text-sm text-zinc-900">
+                <Puzzle className="w-4 h-4 text-pink-600" />
+                <span>浏览器纯净窗插件助手（保留插件与登录态）</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setCleanExtHelperOpen(false)}
+                className="p-1 text-zinc-400 hover:text-zinc-800 rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs text-zinc-700 max-h-[80vh] overflow-y-auto">
+              <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 text-emerald-900 leading-relaxed">
+                <strong>已默认启用浏览器原生纯净窗：</strong> 点击常用网站或漫画卡片链接时，会直接以你主浏览器的{' '}
+                <code className="px-1 py-0.5 rounded bg-white/80 font-mono text-[11px]">--app</code>{' '}
+                无边框纯净窗打开，完整沿用浏览器的广告屏蔽、翻译、代理、油猴等插件及网站登录状态（Cookie），且绝不会干扰日常普通标签页。
+              </div>
+
+              <div className="border border-zinc-200 rounded-xl p-3.5 space-y-2.5 bg-zinc-50/50">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-zinc-900">
+                    方式一：加载本地扩展（推荐 · 防跳出 + 一键收录 + 打包当前页CBZ）
+                  </span>
+                  <button
+                    type="button"
+                    disabled={cleanExtPreparing}
+                    onClick={() => void handlePrepareCleanWindowExtension(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-pink-600 text-white font-medium text-[11px] transition-colors disabled:opacity-60 shrink-0"
+                  >
+                    {cleanExtPreparing ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <FolderOpen className="w-3 h-3" />
+                    )}
+                    <span>生成并打开文件夹</span>
+                  </button>
+                </div>
+
+                {cleanExtDir && (
+                  <div className="flex items-center gap-2 bg-white border border-zinc-200 rounded-lg px-2.5 py-1.5">
+                    <span className="font-mono text-[11px] text-zinc-600 truncate flex-1">{cleanExtDir}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyText(cleanExtDir, '扩展路径')}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-100 hover:bg-zinc-200 text-zinc-700 shrink-0"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>复制</span>
+                    </button>
+                  </div>
+                )}
+
+                <ol className="list-decimal list-inside space-y-1 text-[11px] text-zinc-600 leading-relaxed">
+                  <li>
+                    在浏览器地址栏打开扩展页：
+                    <button
+                      type="button"
+                      onClick={() => handleCopyText('edge://extensions', 'Edge 扩展页地址')}
+                      className="mx-1 px-1.5 py-0.5 rounded bg-white border border-zinc-200 hover:border-pink-300 font-mono text-zinc-800"
+                    >
+                      edge://extensions
+                    </button>
+                    或
+                    <button
+                      type="button"
+                      onClick={() => handleCopyText('chrome://extensions', 'Chrome 扩展页地址')}
+                      className="mx-1 px-1.5 py-0.5 rounded bg-white border border-zinc-200 hover:border-pink-300 font-mono text-zinc-800"
+                    >
+                      chrome://extensions
+                    </button>
+                    （点击即可复制）
+                  </li>
+                  <li>打开右上角「开发人员模式 / 开发者模式」，将上面的扩展文件夹直接拖入浏览器页面即可。</li>
+                  <li>此后在漫画纯净窗右下角会悬浮「★ 一键收录到纯漫画」与「打包CBZ」按钮。</li>
+                </ol>
+              </div>
+
+              <div className="border border-zinc-200 rounded-xl p-3.5 flex items-center justify-between gap-3 bg-white">
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-zinc-900">方式二：油猴 Tampermonkey / Violentmonkey 脚本</div>
+                  <div className="text-[11px] text-zinc-500">
+                    若浏览器已安装油猴扩展，可下载安装纯净窗脚本（支持防跳出 + 一键收录到纯漫画）
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    downloadTextFile(
+                      'anime-shelf-clean-window.user.js',
+                      buildCleanWindowUserscript(),
+                      'application/javascript;charset=utf-8'
+                    );
+                    onToast('已导出油猴脚本，可拖入 Tampermonkey 管理面板安装');
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-zinc-200 bg-zinc-50 hover:bg-pink-50 hover:border-pink-300 hover:text-pink-700 font-medium text-[11px] shrink-0 transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>下载脚本</span>
+                </button>
+              </div>
+
+              {savedSites.length > 0 && (
+                <div className="border-t border-zinc-100 pt-3 flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-[11px] text-zinc-500">若临时需要软件内置纯净窗（无浏览器插件），可点右侧快速启动：</span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {savedSites.slice(0, 4).map((s) => (
+                      <button
+                        key={`builtin-${s.id}`}
+                        type="button"
+                        onClick={() => {
+                          setCleanExtHelperOpen(false);
+                          void openTauriMangaCleanWindow(s.url, s.name, onToast);
+                        }}
+                        className="px-2 py-1 rounded-md border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-[11px] text-zinc-700"
+                      >
+                        内置窗：{s.name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Pack & Download Manga Locally (.cbz / .zip) Modal */}
+      {downloadTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => {
+            if (!dlPacking) setDownloadTarget(null);
+          }}
+        >
+          <div
+            className="bg-white border border-zinc-200 rounded-2xl w-full max-w-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-zinc-200 flex items-center justify-between">
+              <div className="min-w-0 flex items-center gap-2">
+                <Package className="w-4 h-4 text-pink-600 shrink-0" />
+                <span className="font-semibold text-sm text-zinc-900 truncate">
+                  打包下载到本地：《{downloadTarget.title}》
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={dlPacking}
+                onClick={() => setDownloadTarget(null)}
+                className="p-1 text-zinc-400 hover:text-zinc-800 rounded disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 overflow-y-auto text-xs flex-1">
+              {/* Target URL & Quick Switch from Extra Links */}
+              <div className="space-y-2">
+                <label className="block text-[11px] font-medium text-zinc-500">抓取地址（支持作品页、章节页、画廊页）</label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="url"
+                    value={dlUrl}
+                    onChange={(e) => setDlUrl(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void inspectMangaForDownload(dlUrl);
+                      }
+                    }}
+                    placeholder="https://..."
+                    className="flex-1 px-3 py-1.5 bg-zinc-50 border border-zinc-200 rounded-lg focus:outline-none focus:border-pink-400"
+                  />
+                  <button
+                    type="button"
+                    disabled={dlInspecting || dlPacking}
+                    onClick={() => void inspectMangaForDownload(dlUrl)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-pink-600 text-white font-medium shrink-0 disabled:opacity-50"
+                  >
+                    {dlInspecting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
+                    <span>解析章节/页图</span>
+                  </button>
+                </div>
+
+                {sanitizeExtraLinks(downloadTarget.links).some((l) => !isLocalPath(l.url)) && (
+                  <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+                    <span className="text-zinc-400">切换链接：</span>
+                    {[
+                      { label: downloadTarget.siteName || '主站', url: downloadTarget.url },
+                      ...sanitizeExtraLinks(downloadTarget.links).filter((l) => !isLocalPath(l.url)),
+                    ]
+                      .filter((l) => !isLocalPath(l.url))
+                      .map((l, i) => (
+                        <button
+                          key={`dl-lk-${i}`}
+                          type="button"
+                          onClick={() => void inspectMangaForDownload(l.url)}
+                          className={`px-2 py-0.5 rounded border transition-colors ${
+                            dlUrl === l.url
+                              ? 'bg-pink-50 border-pink-300 text-pink-700 font-medium'
+                              : 'bg-zinc-50 border-zinc-200 text-zinc-600 hover:border-pink-300'
+                          }`}
+                        >
+                          {l.label}
+                        </button>
+                      ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Title, Format & Save Dir */}
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                <div className="sm:col-span-7">
+                  <label className="block text-[11px] font-medium text-zinc-500 mb-1">压缩包文件名（不含后缀）</label>
+                  <input
+                    type="text"
+                    value={dlTitle}
+                    onChange={(e) => setDlTitle(e.target.value)}
+                    className="w-full px-3 py-1.5 bg-zinc-50 border border-zinc-200 rounded-lg focus:outline-none focus:border-pink-400 font-medium text-zinc-900"
+                  />
+                </div>
+                <div className="sm:col-span-5">
+                  <label className="block text-[11px] font-medium text-zinc-500 mb-1">打包格式（含 ComicInfo.xml）</label>
+                  <div className="grid grid-cols-2 gap-1.5 bg-zinc-50 p-1 rounded-lg border border-zinc-200">
+                    <button
+                      type="button"
+                      onClick={() => setDlFormat('cbz')}
+                      className={`py-1 rounded-md text-[11px] font-medium transition-colors ${
+                        dlFormat === 'cbz' ? 'bg-white text-pink-700 shadow-xs' : 'text-zinc-500'
+                      }`}
+                    >
+                      .cbz (推荐)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDlFormat('zip')}
+                      className={`py-1 rounded-md text-[11px] font-medium transition-colors ${
+                        dlFormat === 'zip' ? 'bg-white text-zinc-900 shadow-xs' : 'text-zinc-500'
+                      }`}
+                    >
+                      .zip 压缩包
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {isTauriEnv && (
+                <div className="flex items-center justify-between gap-2 flex-wrap bg-zinc-50 border border-zinc-200/80 rounded-xl px-3 py-2 text-[11px]">
+                  <div className="min-w-0 flex-1">
+                    <span className="text-zinc-500">保存位置：</span>
+                    <span className="font-mono text-zinc-800 break-all">
+                      {dlCustomDir.trim() || '软件数据目录/MangaDownloads（默认）'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {dlCustomDir && (
+                      <button
+                        type="button"
+                        onClick={() => setDlCustomDir('')}
+                        className="px-2 py-1 rounded border border-zinc-200 bg-white text-zinc-500 hover:text-zinc-800"
+                      >
+                        恢复默认
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleBrowseCustomDownloadDir()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-zinc-200 bg-white hover:border-pink-300 text-zinc-700 font-medium"
+                    >
+                      <FolderOpen className="w-3 h-3 text-pink-600" />
+                      <span>选择目录</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Inspect Result */}
+              {dlInspecting ? (
+                <div className="py-8 flex flex-col items-center justify-center gap-2 text-zinc-500 bg-zinc-50 rounded-xl border border-zinc-200">
+                  <Loader2 className="w-6 h-6 animate-spin text-pink-600" />
+                  <span>正在解析章节列表与页面图片…</span>
+                </div>
+              ) : (
+                <>
+                  {dlInspectError && (
+                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 flex items-center justify-between gap-2 flex-wrap">
+                      <span className="flex-1 min-w-[200px] leading-relaxed">{dlInspectError}</span>
+                      {safeHref(dlUrl) && (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenLink(dlUrl)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-amber-300 text-amber-900 font-medium hover:bg-amber-100 shrink-0"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          <span>浏览器纯净窗打开</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {dlInspectData?.ok && dlInspectData.chapters.length > 0 && (
+                    <div className="border border-zinc-200 rounded-xl overflow-hidden">
+                      <div className="px-3 py-2 bg-zinc-50 border-b border-zinc-200 flex items-center justify-between gap-2 flex-wrap">
+                        <span className="font-semibold text-zinc-800">
+                          检测到 {dlInspectData.chapters.length} 个章节（已选 {dlSelectedChapterIds.length}）
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDlSelectedChapterIds(dlInspectData.chapters.map((c) => c.id))
+                            }
+                            className="px-2 py-0.5 rounded bg-white border border-zinc-200 hover:border-pink-300 text-zinc-700"
+                          >
+                            全选
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDlSelectedChapterIds(
+                                dlInspectData.chapters.slice(0, 5).map((c) => c.id)
+                              )
+                            }
+                            className="px-2 py-0.5 rounded bg-white border border-zinc-200 hover:border-pink-300 text-zinc-700"
+                          >
+                            前5话
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDlSelectedChapterIds([])}
+                            className="px-2 py-0.5 rounded bg-white border border-zinc-200 text-zinc-500 hover:text-zinc-800"
+                          >
+                            清空
+                          </button>
+                        </div>
+                      </div>
+                      <div className="max-h-52 overflow-y-auto divide-y divide-zinc-100">
+                        {dlInspectData.chapters.map((ch) => {
+                          const checked = dlSelectedChapterIds.includes(ch.id);
+                          return (
+                            <div
+                              key={ch.id}
+                              className={`px-3 py-1.5 flex items-center justify-between gap-2 ${
+                                checked ? 'bg-pink-50/60' : 'hover:bg-zinc-50'
+                              }`}
+                            >
+                              <label className="flex items-center gap-2 min-w-0 flex-1 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() =>
+                                    setDlSelectedChapterIds((prev) =>
+                                      prev.includes(ch.id)
+                                        ? prev.filter((id) => id !== ch.id)
+                                        : [...prev, ch.id]
+                                    )
+                                  }
+                                  className="accent-pink-600 rounded shrink-0"
+                                />
+                                <span className="truncate text-zinc-800 font-medium">{ch.label}</span>
+                                {ch.lang && (
+                                  <span className="px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-500 text-[10px] shrink-0">
+                                    {ch.lang}
+                                  </span>
+                                )}
+                                {ch.pagesCount ? (
+                                  <span className="text-[10px] text-zinc-400 font-mono-num shrink-0">
+                                    {ch.pagesCount}P
+                                  </span>
+                                ) : null}
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() => void inspectMangaForDownload(ch.url)}
+                                className="px-2 py-0.5 rounded border border-zinc-200 bg-white hover:border-pink-300 text-[10px] text-zinc-600 shrink-0"
+                                title="单独查看并下载该话图片"
+                              >
+                                解析页图
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {dlInspectData?.ok && dlInspectData.images.length > 0 && (
+                    <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 flex items-center justify-between gap-2 flex-wrap">
+                      <div className="text-emerald-900">
+                        已检测到当前页 <strong className="font-mono-num">{dlInspectData.images.length}</strong> 张漫画页图
+                        {dlInspectData.nextPageUrl ? '（支持自动追踪后续分页）' : ''}
+                      </div>
+                      {dlInspectData.nextPageUrl && (
+                        <label className="inline-flex items-center gap-1.5 text-[11px] text-emerald-900 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={dlFollowNextPages}
+                            onChange={(e) => setDlFollowNextPages(e.target.checked)}
+                            className="accent-emerald-600"
+                          />
+                          <span>自动连续抓取下一页（最多15页）</span>
+                        </label>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* Manual Image URL List Fallback */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] font-medium text-zinc-500">
+                    手动补充 / 指定图片地址（每行一个 http/https 图片链接，留空则按上方解析结果下载）
+                  </label>
+                </div>
+                <textarea
+                  rows={2}
+                  value={dlManualUrlsText}
+                  onChange={(e) => setDlManualUrlsText(e.target.value)}
+                  placeholder="https://example.com/001.jpg&#10;https://example.com/002.jpg"
+                  className="w-full px-3 py-1.5 text-[11px] font-mono bg-zinc-50 border border-zinc-200 rounded-lg focus:outline-none focus:border-pink-400"
+                />
+              </div>
+
+              {isTauriEnv && (
+                <label className="inline-flex items-center gap-2 text-[11px] text-zinc-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={dlAppendLinkOnSave}
+                    onChange={(e) => setDlAppendLinkOnSave(e.target.checked)}
+                    className="accent-pink-600"
+                  />
+                  <span>打包保存成功后，自动将本地 {dlFormat.toUpperCase()} 文件路径添加到该漫画卡片链接中</span>
+                </label>
+              )}
+
+              {/* Live Progress Bar */}
+              {dlPacking && dlProgress && (
+                <div className="p-3 rounded-xl bg-zinc-50 border border-zinc-200 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-zinc-700 font-medium">{dlProgress.phase || '正在打包…'}</span>
+                    <span className="font-mono-num text-zinc-500">
+                      {dlProgress.current}/{dlProgress.total} · 成功 {dlProgress.saved}
+                      {dlProgress.failed > 0 ? ` · 失败 ${dlProgress.failed}` : ''}
+                    </span>
+                  </div>
+                  <div className="w-full h-1.5 bg-zinc-200 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-pink-600 transition-all duration-200"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.round((dlProgress.current / Math.max(1, dlProgress.total)) * 100)
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Completed Result */}
+              {dlResult && (
+                <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 space-y-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="font-semibold text-emerald-900">
+                      ✓ 已生成本地漫画包：{dlResult.fileName}
+                    </div>
+                    <span className="font-mono-num text-[11px] text-emerald-700">
+                      {(dlResult.bytes / (1024 * 1024)).toFixed(2)} MB · {dlResult.savedCount} 张图片
+                      {dlResult.failedCount > 0 ? `（${dlResult.failedCount} 张跳过）` : ''}
+                    </span>
+                  </div>
+                  {dlResult.filePath && (
+                    <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
+                      <span className="font-mono text-[11px] text-emerald-800 break-all flex-1">
+                        {dlResult.filePath}
+                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openLocalWithAction(dlResult.filePath!, 'reveal', openerCfg, onToast)
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-100 text-[11px] font-medium"
+                        >
+                          <FolderOpen className="w-3 h-3" />
+                          <span>打开目录</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openLocalWithAction(dlResult.filePath!, 'open', openerCfg, onToast)
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-medium"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          <span>立即阅读</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3 border-t border-zinc-200 bg-zinc-50/70 flex items-center justify-between gap-2 flex-wrap text-xs">
+              <button
+                type="button"
+                disabled={dlPacking}
+                onClick={() => void handleStartPackDownload(true)}
+                className="px-3 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 text-zinc-700 font-medium disabled:opacity-50"
+                title="仅打包本地封面与 ComicInfo.xml 归档"
+              >
+                仅打包封面与资料
+              </button>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={dlPacking}
+                  onClick={() => setDownloadTarget(null)}
+                  className="px-3 py-1.5 rounded-lg border border-zinc-200 bg-white text-zinc-600 disabled:opacity-50"
+                >
+                  关闭
+                </button>
+                <button
+                  type="button"
+                  disabled={dlPacking || dlInspecting}
+                  onClick={() => void handleStartPackDownload(false)}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white font-medium disabled:opacity-50 transition-colors"
+                >
+                  {dlPacking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                  <span>{dlPacking ? '打包下载中…' : `开始打包下载 (.${dlFormat})`}</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}
